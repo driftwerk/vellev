@@ -789,7 +789,7 @@ each day to 35 days, and none after. Off unless set, so an upgrade deletes
 nothing today's 35 days keeps; a tenant's newest backup, and its newest
 holding data, are kept whatever the tiers say. `VELLEV_BACKUP_SHIPPING=true` (off unless set) also ships every commit of
 the tenants a node serves to the backup store as it is made, while every
-node registered runs protocol 2 or later; it never delays or fails a write,
+node registered runs protocol 4 or later; it never delays or fails a write,
 and `vellev_shipping_lag_seconds` says how far behind it is (see the
 runbook). The claim hold
 (`VELLEV_BACKUP_CLAIM_SECS`) must be shorter than `VELLEV_BACKUP_EVERY_SECS`:
@@ -1532,9 +1532,9 @@ What holds on a local model:
   most texts nothing a model would have read is lost. A text's vector
   can differ from what the uncut text gave before where much of its
   first 51,200 characters is what a tokenizer makes one token of or
-  none: words longer than a hundred characters, as long runs of hex or
-  base64 and URLs without a break are, which are one token each
-  whatever their length; and white space, control characters and
+  none: unbroken runs of more than a hundred letters and digits, such
+  as long hex, which are one token each whatever their length; and
+  white space, control characters and
   characters of no width, which are dropped.
 
 What holds on Bedrock and HTTP endpoints:

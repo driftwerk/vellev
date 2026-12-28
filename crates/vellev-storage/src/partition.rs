@@ -3896,25 +3896,47 @@ impl Writer {
         restore: Restore,
         adopting: Option<Lineage>,
     ) -> Result<LogPosition> {
-        self.put_back(head, restore.from, Some(restore), adopting)
+        let to = Some((head, restore.from));
+        self.put_back(to, LogPosition(0), Some(restore), adopting)
             .await
+    }
+
+    /// Commit a checkpoint of the partition as it is, with nothing to
+    /// replay, at a position past `floor`, recording `restore` with it
+    /// (DW-1139). Nothing the partition holds changes: what it is put back
+    /// to is read with writes already refused. Returns the position the
+    /// commit was made at.
+    pub async fn checkpoint_past(
+        &self,
+        floor: LogPosition,
+        restore: Restore,
+    ) -> Result<LogPosition> {
+        self.put_back(None, floor, Some(restore), None).await
     }
 
     async fn put_back(
         &self,
-        head: Option<&ManifestRef>,
-        position: LogPosition,
+        // None for the partition as it is.
+        to: Option<(Option<&ManifestRef>, LogPosition)>,
+        floor: LogPosition,
         restore: Option<Restore>,
         adopting: Option<Lineage>,
     ) -> Result<LogPosition> {
         self.not_lost()?;
         let _restoring = Restoring::begun(self).await;
         self.abreast().await?;
+        let (position, head) = match to {
+            Some((head, position)) => (position, head.cloned()),
+            None => {
+                let (position, head) = self.partition.read(State::at);
+                (position, head.map(ManifestRef))
+            }
+        };
         let at = Committed {
             generation: self.lease.generation,
             incarnation: self.partition.incarnation,
             log_position: position,
-            manifest: head.cloned(),
+            manifest: head,
             epoch: Default::default(),
         };
         let loading = Loading {
@@ -3941,7 +3963,7 @@ impl Writer {
         // would be a young file there, and a clean would walk past it to
         // the checkpoint before, which an earlier clean may have deleted.
         let current = self.partition.read(State::position);
-        let restored = following(current.max(position))?;
+        let restored = following(current.max(position).max(floor))?;
         let segment = match target.read(State::snapshot) {
             Some(mut snapshot) => {
                 target.read(|state| state.copy_rows(&mut snapshot, usize::MAX));
@@ -5845,7 +5867,10 @@ impl Writer {
                 if let Some(build) = build {
                     let planned = reckoning.peak();
                     let reckoning = reckoning.gathered(copied, &vectors);
-                    if builds.gathered_over_plan(planned, reckoning.peak()) {
+                    // With no rows it may plan nothing, and the buffer of an
+                    // empty gathering is over 2.6 times that.
+                    if !file.rows.is_empty() && builds.gathered_over_plan(planned, reckoning.peak())
+                    {
                         tracing::error!(
                             partition = %key,
                             planned,
@@ -7953,6 +7978,42 @@ mod tests {
             "dropped, not built"
         );
         assert_eq!(writer.merge_builds.over_plan(), 1);
+    }
+
+    /// A merge of rows that have all been replaced, with no tombstones to
+    /// carry, plans no bytes: the buffer of its empty gathering is not
+    /// counted as over that.
+    #[tokio::test]
+    async fn a_merge_of_rows_all_replaced_is_not_counted_over_its_plan() {
+        let writer = writer().await.merging_with(MERGING);
+        writer.commit(vec![create()]).await.unwrap();
+        writer.commit((0..40).map(upsert).collect()).await.unwrap();
+        writer.flush().await.unwrap();
+        // Each row written again, changed: all that the segment holds is dead.
+        let replaced = (0..40).map(|n| match upsert(n) {
+            Mutation::Upsert {
+                collection,
+                id,
+                properties,
+                ..
+            } => Mutation::Upsert {
+                collection,
+                id,
+                properties,
+                vector: Some(vec![f32::from(n), 1.5]),
+                only_if_version: None,
+            },
+            other => other,
+        });
+        writer.commit(replaced.collect()).await.unwrap();
+        assert!(writer.merge().await.unwrap().is_some(), "no merge was due");
+        assert_eq!(writer.merge_builds.over_plan(), 0);
+        // The merged segment, with no rows, and after it the replacements,
+        // which the merge's commit flushed.
+        let rows: Vec<u64> = writer
+            .partition
+            .read(|state| state.segments().map(|segment| segment.rows).collect());
+        assert_eq!(rows, [0, 40]);
     }
 
     /// A commit of rows enough that a segment of them has a clustered index.
