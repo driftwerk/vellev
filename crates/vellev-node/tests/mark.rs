@@ -1340,12 +1340,17 @@ fn not_covered_naming<T: std::fmt::Debug>(refused: Result<T, NodeError>, named: 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn shipping_is_started_again_after_a_restored_database_leaves_the_store_ahead() {
-    started_again_and_restored_twice(false).await;
+    started_again_and_restored_twice(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn shipping_is_started_again_after_writes_to_a_restored_database_fork_the_run() {
-    started_again_and_restored_twice(true).await;
+    started_again_and_restored_twice(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn shipping_is_started_again_after_a_step_cut_before_the_re_base_is_asked_again() {
+    started_again_and_restored_twice(false, true).await;
 }
 
 fn shipping_to(backups: &Arc<dyn Blobs>) -> impl FnOnce(&mut Settings) {
@@ -1524,7 +1529,9 @@ impl Parted {
 /// DW-1139: the operator's step starts shipping again: nothing shipped is
 /// deleted or changed, and no restore answers for the positions between the
 /// histories. Then the database is restored a second time, to before both.
-async fn started_again_and_restored_twice(forked: bool) {
+/// With `cut`, the step is first cut before the run is based again, and then
+/// asked again under the same id.
+async fn started_again_and_restored_twice(forked: bool, cut: bool) {
     let Some(parted) = parted(forked).await else {
         return;
     };
@@ -1536,9 +1543,16 @@ async fn started_again_and_restored_twice(forked: bool) {
     let current = parted.written().await;
     let before = held(&parted.backups).await;
     let request = RequestId::generate();
+    let cut_at = match cut {
+        true => Some(parted.cut(request).await),
+        false => None,
+    };
     let made = parted.step(request).await.unwrap();
     assert_eq!(made.shared, restored_to);
     assert!(made.base > parted.newest, "{made:?}");
+    if let Some(cut_at) = cut_at {
+        assert_eq!(made.base, cut_at, "the cut step is finished");
+    }
     // Asked again, its answer lost: the same, and nothing more committed.
     let at = committed(parted.coordinator.as_ref()).await;
     assert_eq!(parted.step(request).await.unwrap(), made);
