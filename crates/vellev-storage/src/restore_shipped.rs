@@ -21,11 +21,20 @@
 //! at a break's `after` that the halving settles at or below `after` is
 //! therefore refused (DW-1285), not answered with the shared history. So is
 //! a moment at or before that commit if the first link at or above the
-//! break's `before` (the new history's base) is dated at or before it: which
-//! history the moment is in cannot be told, and a clear refusal is safer than
-//! the older state. With a clock far behind, the moments from the base's time
-//! up to the commit at `after` can then be asked for only by position, which
-//! the refusal names. A link missing at `after` refuses likewise. `Latest` proves
+//! break's `before` (the new history's base) is dated at or before it and the
+//! halving settles at or below `after`: which history the moment is in cannot
+//! be told, and a clear refusal is safer than the older state. Where the
+//! halving settles above `after` the moment may be answered from the new
+//! history, as the right answer. With a clock far behind, the moments from
+//! the base's time up to the commit at `after` that settle at or below it
+//! can then be asked for only by position, which the refusal names. A link
+//! missing at `after` refuses likewise. Limits: commits the restored database
+//! took before shipping started again have no link, so a moment between such
+//! a commit and the base can still be given the shared history (the store
+//! cannot show it); a moment before the oldest link, or before the base where
+//! the base is the oldest, finds nothing and is refused without naming a
+//! position; and a base link that cannot be read fails a restore by moment
+//! from before the break, loudly. `Latest` proves
 //! the chain of headers and the checkpoint's manifest, not that each
 //! checkpoint file is there and whole: that is found as each is read, which
 //! fails the restore and goes on to no older point.
@@ -339,12 +348,12 @@ pub async fn assemble(
                 if target > found.after {
                     continue;
                 }
-                // No link at `after` (gone from the store): its time is not
-                // known, so a moment is not answered from below the break.
-                let shared = match positions.binary_search(&found.after) {
-                    Ok(_) => Some(link_at(store, timeline, found.after).await?),
-                    Err(_) => None,
-                };
+                // `unbroken` has refused, for every break, a moment after the
+                // commit at `after` (or with no link there to say) unless the
+                // first link at or above `before` is dated at or before it. So
+                // a moment that is here and was not at or before the commit at
+                // `after` has `newer <= moment` already, and the one check
+                // below holds for both: do not drop the check in `unbroken`.
                 let from = positions.partition_point(|position| *position < found.before);
                 let newer = match positions.get(from) {
                     Some(&first) => {
@@ -352,9 +361,7 @@ pub async fn assemble(
                     }
                     None => None,
                 };
-                let after_shared =
-                    shared.map_or(true, |shared| moment > shared.header.committed_at);
-                if after_shared || newer.is_some_and(|at| at <= moment) {
+                if newer.is_some_and(|at| at <= moment) {
                     return Err(found.refusal("that moment", &breaks, &positions));
                 }
             }
