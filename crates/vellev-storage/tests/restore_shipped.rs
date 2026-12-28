@@ -1105,3 +1105,115 @@ async fn a_moment_after_a_break_with_the_clock_behind_is_not_put_back_as_the_com
         asked.map(|assembled| assembled.position)
     );
 }
+
+/// A break put on the timeline.
+async fn broken(backup: &Arc<dyn Blobs>, timeline: &Timeline, after: u64, before: u64) {
+    vellev_storage::breaks::put(
+        backup,
+        timeline,
+        vellev_storage::breaks::Break {
+            after: LogPosition(after),
+            before: LogPosition(before),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+fn told(error: StorageError) -> String {
+    match error {
+        StorageError::NotShipped { reason } => reason,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The link at the break's `after` is gone from the store: its time is not
+/// known, so a moment that the search settles below the break is refused, not
+/// answered with the shared history (DW-1285). Positions 3, 5 and 7 are
+/// shipped; the break is after 4 and before 6.
+#[tokio::test]
+async fn a_moment_below_a_break_whose_after_has_no_link_is_refused() {
+    let (cluster, writer) = written().await;
+    writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let at = |seconds: i64| {
+        chrono::Utc
+            .with_ymd_and_hms(2026, 12, 28, 10, 0, 0)
+            .unwrap()
+            + chrono::Duration::seconds(seconds)
+    };
+    for (position, seconds) in [(3, 0), (5, 120), (7, 30)] {
+        dated(&backup, &timeline, position, at(seconds)).await;
+    }
+    for gone in [4, 6] {
+        backup
+            .delete(&timeline.link(LogPosition(gone)))
+            .await
+            .unwrap();
+    }
+    broken(&backup, &timeline, 4, 6).await;
+    let asked = assemble(&backup, &timeline, Point::At(at(40))).await;
+    assert!(
+        matches!(asked, Err(StorageError::NotShipped { .. })),
+        "{:?}",
+        asked.map(|assembled| assembled.position)
+    );
+}
+
+/// A moment asked for while nothing is shipped from the break's `before` on
+/// is refused, and the refusal names no position that has no link (DW-1285).
+#[tokio::test]
+async fn a_moment_after_a_break_that_nothing_is_shipped_after_is_refused_naming_no_missing_link() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let at = |seconds: i64| {
+        chrono::Utc
+            .with_ymd_and_hms(2026, 12, 28, 10, 0, 0)
+            .unwrap()
+            + chrono::Duration::seconds(seconds)
+    };
+    dated(&backup, &timeline, 3, at(0)).await;
+    broken(&backup, &timeline, 3, 9).await;
+    let reason = told(
+        assemble(&backup, &timeline, Point::At(at(500)))
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        reason.contains("nothing is shipped from position 9"),
+        "{reason}"
+    );
+    assert!(!reason.contains("position 9 and later"), "{reason}");
+    // Asked for by name, a lost position is refused the same way.
+    let reason = told(
+        assemble(&backup, &timeline, Point::Position(LogPosition(5)))
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        reason.contains("nothing is shipped from position 9"),
+        "{reason}"
+    );
+}
+
+/// The latest with nothing shipped yet from the newest break's `before`
+/// says what can be asked for: stepping down under an earlier break whose
+/// lost run holds the newest's `after` (DW-1285).
+#[tokio::test]
+async fn the_latest_under_two_breaks_names_the_position_below_the_earlier_one() {
+    let (cluster, writer) = written().await;
+    writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    broken(&backup, &timeline, 3, 6).await;
+    broken(&backup, &timeline, 5, 9).await;
+    let reason = told(
+        assemble(&backup, &timeline, Point::Latest)
+            .await
+            .unwrap_err(),
+    );
+    assert!(reason.contains("position 3 can be asked for"), "{reason}");
+    assert!(!reason.contains("position 5 can be asked for"), "{reason}");
+}

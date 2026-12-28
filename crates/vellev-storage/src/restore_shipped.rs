@@ -330,10 +330,15 @@ pub async fn assemble(
         // asked for, and it is refused, not given.
         if let Point::At(moment) = point {
             for found in &breaks {
-                if target > found.after || positions.binary_search(&found.after).is_err() {
+                if target > found.after {
                     continue;
                 }
-                let shared = link_at(store, timeline, found.after).await?;
+                // No link at `after` (gone from the store): its time is not
+                // known, so a moment is not answered from below the break.
+                let shared = match positions.binary_search(&found.after) {
+                    Ok(_) => Some(link_at(store, timeline, found.after).await?),
+                    Err(_) => None,
+                };
                 let from = positions.partition_point(|position| *position < found.before);
                 let newer = match positions.get(from) {
                     Some(&first) => {
@@ -341,7 +346,9 @@ pub async fn assemble(
                     }
                     None => None,
                 };
-                if moment > shared.header.committed_at || newer.is_some_and(|at| at <= moment) {
+                let after_shared =
+                    shared.map_or(true, |shared| moment > shared.header.committed_at);
+                if after_shared || newer.is_some_and(|at| at <= moment) {
                     return Err(found.refusal("that moment", &breaks, &positions));
                 }
             }
