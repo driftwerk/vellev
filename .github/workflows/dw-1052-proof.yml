@@ -1,14 +1,17 @@
 # DW-1052 scratch. DO NOT MERGE.
-# The ticket's burst and speed comparison, on free standard runners only.
-# Old builds: the burst's is fbc81520, which the ticket records as killed in this
-# setup; the speed's is main just before #347 merged (2648b5e6). New: 13990b56.
+# One comparison that isolates the allocator setting, on free standard runners only.
+# old: main a3e91756. new: 13990b56, one commit ahead of it. gentle: the 13990b56
+# image with dirty decay 1000 ms from the environment (muzzy stays 0, as built).
+# gentle's confirm_conf:true only makes jemalloc print what it was given.
 # The speed limits are fixed in measure/judge_speed.py.
-name: DW-1052 proof
+name: DW-1052 setting comparison
 on:
   push:
-    branches: [dw-1052-purge-first-look]
+    branches: [dw-1052-setting-compare]
 permissions:
   contents: read
+env:
+  GENTLE: _RJEM_MALLOC_CONF=confirm_conf:true,dirty_decay_ms:1000
 jobs:
   build:
     name: Build ${{ matrix.name }}
@@ -18,8 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: burst-old, ref: fbc81520f9303b70554a08fcb0bfc63619734110}
-          - {name: speed-old, ref: 2648b5e64457f3f098dd42d78eb21d65e7429a4d}
+          - {name: old, ref: a3e91756e93a7afa4d46836e68a38fdb3ed548d6}
           - {name: new, ref: 13990b561fed3b6c53bbf7ac97711da550f2b51e}
     steps:
       # A runner to itself, or two builds can come out as one (DW-1094).
@@ -47,18 +49,39 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
+          name: image-old
+          path: images
+      - uses: actions/download-artifact@v4
+        with:
           name: image-new
           path: images
       - run: bash measure/neighbours.sh
+      - name: What jemalloc takes in each arm
+        run: |
+          set -euo pipefail
+          for arm in old new gentle; do
+            image=vellev:new
+            conf=confirm_conf:true,stats_print:true
+            [ $arm = old ] && image=vellev:old
+            [ $arm = gentle ] && conf=confirm_conf:true,dirty_decay_ms:1000,stats_print:true
+            echo "== $arm ($image)"
+            docker run --rm -e _RJEM_MALLOC_CONF=$conf $image --help > probe-$arm.txt 2>&1
+            grep -E "Set conf value|decay_ms" probe-$arm.txt
+          done
+          grep -q "Set conf value: dirty_decay_ms:1000" probe-gentle.txt
+          grep -Eq "opt\.dirty_decay_ms: 1000" probe-gentle.txt
+          grep -Eq "opt\.muzzy_decay_ms: 0" probe-gentle.txt
       - run: bash measure/check.sh vellev:new
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: check
-          path: measure/out/
+          path: |
+            measure/out/
+            probe-*.txt
 
   burst:
-    name: Burst ${{ matrix.arm }} run ${{ matrix.run }}
+    name: Burst gentle run ${{ matrix.run }}
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -66,28 +89,25 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        arm: [old, new]
         run: [1, 2, 3]
     steps:
       - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc && df -h / && free -g && nproc
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ matrix.arm == 'old' && 'image-burst-old' || 'image-new' }}
+          name: image-new
           path: images
       - run: bash measure/neighbours.sh
       - name: Burst, 10 minutes
         timeout-minutes: 160
-        run: |
-          if [ ${{ matrix.arm }} = old ]; then
-            bash measure/run.sh vellev:burst-old burst 600 old-${{ matrix.run }} control
-          else
-            bash measure/run.sh vellev:new burst 600 new-${{ matrix.run }} proof
-          fi
+        run: NODE_ENV="$GENTLE" bash measure/run.sh vellev:new burst 600 gentle-${{ matrix.run }} proof
+      - name: What the measured node's jemalloc took
+        if: always()
+        run: grep -H "Set conf value" measure/out/*.node.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: burst-${{ matrix.arm }}-${{ matrix.run }}
+          name: burst-gentle-${{ matrix.run }}
           path: measure/out/
 
   speed:
@@ -104,30 +124,52 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
-          name: image-speed-old
+          name: image-old
           path: images
       - uses: actions/download-artifact@v4
         with:
           name: image-new
           path: images
       - run: bash measure/neighbours.sh
-      - name: Three runs of each, alternating
+      - name: Three runs of each arm
         timeout-minutes: 330
         run: |
-          for run in old-1 new-1 new-2 old-2 old-3 new-3; do
+          for run in old-1 new-1 gentle-1 gentle-2 old-2 new-2 new-3 gentle-3 old-3; do
             image=vellev:new
-            [ ${run%-*} = old ] && image=vellev:speed-old
+            node_env=
+            [ ${run%-*} = old ] && image=vellev:old
+            [ ${run%-*} = gentle ] && node_env="$GENTLE"
             rc=0
-            bash measure/run.sh $image ${{ matrix.load }} 1500 $run load || rc=$?
+            NODE_ENV="$node_env" bash measure/run.sh $image ${{ matrix.load }} 1500 $run load || rc=$?
             echo $rc > measure/out/$run.rc
           done
-          python3 -I measure/judge_speed.py ${{ matrix.load }} measure/out | tee speed.txt
-          rc=${PIPESTATUS[0]}
-          { echo '```'; cat speed.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          cp speed.txt measure/out/
-          exit $rc
+      - name: Judge old against new, then old against gentle
+        if: always()
+        run: |
+          mkdir -p gentle-judge
+          for i in 1 2 3; do
+            for f in sum.json rc; do
+              cp measure/out/old-$i.$f gentle-judge/ || true
+              cp measure/out/gentle-$i.$f gentle-judge/new-$i.$f || true
+            done
+          done
+          failed=0
+          for pair in "new measure/out" "gentle gentle-judge"; do
+            set -- $pair
+            rc=0
+            python3 -I measure/judge_speed.py ${{ matrix.load }} $2 > $2/speed.txt || rc=$?
+            [ $rc = 0 ] || failed=1
+            { echo "OLD AGAINST ${1^^} (the judge calls the second arm 'new')"; cat $2/speed.txt; } | tee verdict.txt
+            { echo '```'; cat verdict.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit $failed
+      - name: What each measured node's jemalloc took
+        if: always()
+        run: grep -H "Set conf value" measure/out/gentle-*.node.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: speed-${{ matrix.load }}
-          path: measure/out/
+          path: |
+            measure/out/
+            gentle-judge/
