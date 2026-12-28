@@ -2534,8 +2534,8 @@ impl TenantWork {
         let went_on = after > 0 && (matches!(repaired, Ok(Some(_))) || after < before);
         // The one given up on waits now, so this comes to each in turn once
         // and then asks no more.
-        let next = self.writer.index_repairs_given_up() > given_up
-            && self.writer.index_repair_due();
+        let next =
+            self.writer.index_repairs_given_up() > given_up && self.writer.index_repair_due();
         if went_on || next {
             self.round_due.notify_one();
         }
@@ -3423,10 +3423,10 @@ static ROWS_PASSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1
 /// merge memory, as the repair's build does.
 static INDEX_REPAIRS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-/// The tenants that found [`INDEX_REPAIRS`] taken, first come first: as it
-/// is let go, the first that still lacks an index file is woken. One woken
-/// may end its round without coming to take it, so that the end of each
-/// round looks again: see [`pass_on`].
+/// The tenants that found [`INDEX_REPAIRS`] taken, first come first: the end
+/// of each round that finds it free wakes the first that still lacks an index
+/// file, the round that held it and one woken that did not come to take it
+/// alike: see [`pass_on`].
 static REPAIRS_WAITING: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
 
 type Waiting = (Weak<Writer>, Weak<tokio::sync::Notify>);
@@ -3437,20 +3437,21 @@ fn repairs_waiting() -> std::sync::MutexGuard<'static, VecDeque<Waiting>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The node's one index repair, held.
-struct RepairTurn(Option<tokio::sync::SemaphorePermit<'static>>);
+/// The node's one index repair, held. Dropping it wakes nobody: the end of
+/// the round that held it does, by [`pass_on`].
+struct RepairTurn(#[allow(dead_code)] tokio::sync::SemaphorePermit<'static>);
 
 impl RepairTurn {
     /// The turn for the tenant of `writer`, or `None`, the tenant noted to
     /// be woken through `round_due`, if another's repair has it. Both under
-    /// the queue's lock, so that none lets go between the two.
+    /// the queue's lock, so that no [`pass_on`] comes between the two.
     fn take(writer: &Arc<Writer>, round_due: &Arc<tokio::sync::Notify>) -> Option<Self> {
         let mut waiting = repairs_waiting();
         let of_this = |(other, _): &Waiting| std::ptr::eq(other.as_ptr(), Arc::as_ptr(writer));
         match INDEX_REPAIRS.try_acquire() {
             Ok(permit) => {
                 waiting.retain(|one| !of_this(one));
-                Some(Self(Some(permit)))
+                Some(Self(permit))
             }
             Err(_) => {
                 if !waiting.iter().any(of_this) {
@@ -3459,14 +3460,6 @@ impl RepairTurn {
                 None
             }
         }
-    }
-}
-
-impl Drop for RepairTurn {
-    fn drop(&mut self) {
-        let mut waiting = repairs_waiting();
-        drop(self.0.take());
-        wake_first(&mut waiting);
     }
 }
 
@@ -3542,7 +3535,9 @@ pub async fn hold_index_repair_turn() -> IndexRepairHeld {
 #[doc(hidden)]
 pub fn tenants_waiting_for_index_repair() -> usize {
     let waiting = repairs_waiting();
-    let there = waiting.iter().filter(|(writer, _)| writer.strong_count() > 0);
+    let there = waiting
+        .iter()
+        .filter(|(writer, _)| writer.strong_count() > 0);
     there.count()
 }
 

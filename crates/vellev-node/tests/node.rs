@@ -14202,7 +14202,7 @@ async fn an_idle_restored_tenant_is_given_every_index_it_lost() {
     node.restore(&acme, Point::Position(last), RequestId::generate())
         .await
         .unwrap();
-    until_repaired("segments still lack their index files", || {
+    until_repaired("an index file for every segment", || {
         node.segments().index_missing == 0
     })
     .await;
@@ -14365,13 +14365,13 @@ async fn a_tenant_waiting_for_a_repair_is_woken_when_it_ends() {
     // A flush, for a round, which finds the repair taken.
     let other = node.tenant(&beta).await.unwrap();
     written(&other, 5_000..5_100).await;
-    until_repaired("the other tenant never waited", || {
+    until_repaired("the other tenant's wait for the repair", || {
         vellev_node::tenants_waiting_for_index_repair() == 1
     })
     .await;
     assert_eq!(node.segments().index_missing, 2);
     gate.release.notify_one();
-    until_repaired("the tenant that waited was not woken", || {
+    until_repaired("a wake for the tenant that waited", || {
         node.segments().index_missing == 0
     })
     .await;
@@ -14408,13 +14408,13 @@ async fn a_tenant_woken_that_makes_no_repair_passes_the_turn_on() {
     // A flush each, for a round that finds the repair taken, in this order.
     let second = node.tenant(&tenants[1]).await.unwrap();
     written(&second, 5_000..5_100).await;
-    until_repaired("the second never waited", || {
+    until_repaired("the second's wait for the repair", || {
         vellev_node::tenants_waiting_for_index_repair() == 1
     })
     .await;
     let third = node.tenant(&tenants[2]).await.unwrap();
     written(&third, 5_000..5_100).await;
-    until_repaired("the third never waited", || {
+    until_repaired("the third's wait for the repair", || {
         vellev_node::tenants_waiting_for_index_repair() == 2
     })
     .await;
@@ -14422,7 +14422,7 @@ async fn a_tenant_woken_that_makes_no_repair_passes_the_turn_on() {
     second.writer().spare_merges();
     gate.release.notify_one();
     let lacking = |held: &Tenant| held.writer().partition().figures().index_missing;
-    until_repaired("the tenant behind was not woken", || lacking(&third) == 0).await;
+    until_repaired("a wake for the tenant behind", || lacking(&third) == 0).await;
     assert_eq!(lacking(&second), 1);
 }
 
@@ -14487,10 +14487,13 @@ async fn a_round_that_makes_no_repair_gives_up_the_place_kept_for_one() {
         // Another tenant's merge, held with the node's one turn.
         let merging = node.tenant(&gamma).await.unwrap();
         let merge = merging.hold_merges_at_plan();
-        for from in (0..400).step_by(100) {
+        for (flushes, from) in (1..).zip((0..400).step_by(100)) {
             let rows = (from..from + 100).map(|n| note(n, "owl", None));
             merging.write(rows.collect()).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            until_repaired("a flush", || {
+                merging.writer().partition().figures().unmerged == flushes
+            })
+            .await;
         }
         tokio::time::timeout(Duration::from_secs(30), merge.reached.notified())
             .await
@@ -14498,7 +14501,7 @@ async fn a_round_that_makes_no_repair_gives_up_the_place_kept_for_one() {
 
         let opened = node.tenant(&acme).await.unwrap();
         opened.write(others(20_000, 20_100)).await.unwrap();
-        until_repaired("no repair queued", || node.merge_builds().asking() == 1).await;
+        until_repaired("a queued repair", || node.merge_builds().asking() == 1).await;
         // A flush due, and held at its segment's write, so that the queued
         // repair gives way and no round follows yet.
         cluster.store.fault(Some(("segment", Fault::Gated)));
@@ -14519,7 +14522,7 @@ async fn a_round_that_makes_no_repair_gives_up_the_place_kept_for_one() {
         };
         cluster.store.fault(None);
         cluster.store.gate.add_permits(100);
-        until_repaired("the place was not given up", || {
+        until_repaired("the giving up of the place", || {
             node.merge_builds().asking() == 0
         })
         .await;
@@ -14563,7 +14566,7 @@ async fn a_failed_repair_asks_for_a_round_only_while_another_can_be_tried() {
         .unwrap();
     let opened = node.tenant(&acme).await.unwrap();
     let writer = opened.writer().clone();
-    until_repaired("the second segment was not tried", || {
+    until_repaired("a try at the second segment", || {
         writer.index_repairs_given_up() == 2
     })
     .await;
@@ -14622,8 +14625,5 @@ async fn a_repair_under_way_holds_up_no_other_tenants_rows_pass() {
     assert!(made, "no rows pass while another tenant's repair was held");
     assert_eq!(node.segments().index_missing, 1, "the repair was not held");
     gate.release.notify_one();
-    until_repaired("the repair never committed", || {
-        node.segments().index_missing == 0
-    })
-    .await;
+    until_repaired("the repair's commit", || node.segments().index_missing == 0).await;
 }

@@ -5035,6 +5035,19 @@ pub(crate) struct Together {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_note_on_a_segment_with_no_clustered_index_counts_nothing() {
+        let mut built = Built::new(&["notes"]);
+        built.commit(vec![upsert(0, 1, 1)]);
+        built.flush();
+        built.state.segments[0].not_taken = Some(NotTaken {
+            index: "index-1".to_string(),
+            tries: 1,
+            until: tokio::time::Instant::now(),
+        });
+        assert_eq!(built.state.index_missing(0), 0);
+    }
+
     /// Indexes held in memory alone, as of several collections, are all in
     /// the one file encoded, at what encoding holds at its peak.
     #[test]
@@ -7381,20 +7394,7 @@ mod tests {
             );
         }
 
-        #[test]
-    fn a_note_on_a_segment_with_no_clustered_index_counts_nothing() {
-        let mut built = Built::new(&["notes"]);
-        built.commit(vec![upsert(0, 1, 1)]);
-        built.flush();
-        built.state.segments[0].not_taken = Some(NotTaken {
-            index: "index-1".to_string(),
-            tries: 1,
-            until: tokio::time::Instant::now(),
-        });
-        assert_eq!(built.state.index_missing(0), 0);
-    }
-
-    /// Merge a run of segments if there is one to merge.
+        /// Merge a run of segments if there is one to merge.
         fn merge(&mut self) -> bool {
             let merging = Merging {
                 fanout: 2,

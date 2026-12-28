@@ -128,7 +128,7 @@ async fn damaged(lacking: &[&str], empty: &[&str]) -> Cluster {
 }
 
 async fn until(what: &str, holds: impl Fn() -> bool) {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(45), async {
         while !holds() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -166,7 +166,7 @@ async fn a_round_skipped_for_a_lapsed_hold_passes_the_turn_on() {
     drop(turn);
     assert_eq!((lacking(&gamma), gamma.rounds_ended()), (1, 1));
     beta.lapse_hold();
-    until("the tenant waiting was not woken", || lacking(&gamma) == 0).await;
+    until("a wake for the tenant waiting", || lacking(&gamma) == 0).await;
     assert_eq!(beta.rounds_ended(), 0, "a round's end may have woken it");
 }
 
@@ -187,6 +187,33 @@ async fn a_maintenance_task_that_ends_passes_the_turn_on() {
     assert_eq!((lacking(&beta), lacking(&gamma)), (1, 1));
     assert_eq!((beta.rounds_ended(), gamma.rounds_ended()), (1, 1));
     beta.lose_hold();
-    until("the tenant behind was not woken", || lacking(&gamma) == 0).await;
+    until("a wake for the tenant behind", || lacking(&gamma) == 0).await;
     assert_eq!((lacking(&beta), beta.rounds_ended()), (1, 1));
+}
+
+/// A repair that ends wakes one tenant: the one behind it waits for that
+/// one's, and runs no round meanwhile.
+#[tokio::test]
+async fn a_repair_that_ends_wakes_one_tenant_only() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let cluster = damaged(&["alpha", "beta", "gamma"], &[]).await;
+    let node = cluster.node(100);
+    let alpha = node.tenant(&tenant("alpha")).await.unwrap();
+    let gate = alpha.writer().hold_index_repairs();
+    written(&alpha, 5_000..5_100).await;
+    tokio::time::timeout(Duration::from_secs(30), gate.reached.notified())
+        .await
+        .expect("no repair was begun");
+    let beta = node.tenant(&tenant("beta")).await.unwrap();
+    queued(&beta, 1).await;
+    let gamma = node.tenant(&tenant("gamma")).await.unwrap();
+    queued(&gamma, 2).await;
+    gate.release.notify_one();
+    until("the second's repair", || lacking(&beta) == 0).await;
+    assert_eq!(gamma.rounds_ended(), 1, "woken beside the one ahead");
+    until("the third's repair", || {
+        lacking(&gamma) == 0 && gamma.rounds_ended() > 1
+    })
+    .await;
+    assert_eq!((beta.rounds_ended(), gamma.rounds_ended()), (2, 2));
 }

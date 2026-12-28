@@ -1078,7 +1078,9 @@ async fn a_read_copy_that_cannot_read_an_index_keeps_its_segment_and_tries_again
     follower.catch_up(&lost.committed().await).await.unwrap();
     assert_eq!(follower.partition().read(State::probes).rows, 0);
     assert_eq!(
-        follower.partition().read(|state| state.count(&name("notes"))),
+        follower
+            .partition()
+            .read(|state| state.count(&name("notes"))),
         ROWS as usize
     );
     store.fail_index_gets.store(false, Ordering::SeqCst);

@@ -1665,80 +1665,78 @@ impl Partition {
         let threads = Arc::new(threads.map_err(StorageError::Background)?);
         let open = decodes.open();
         let own = tokio::sync::Semaphore::new(FETCHED_AHEAD);
-        let segment = |meta: &SegmentMeta| {
-            let (decodes, own) = (decodes.clone(), &own);
-            let held = held.get(&meta.key).cloned();
-            let catalog = catalog.clone();
-            let meta = meta.clone();
-            let threads = threads.clone();
-            async move {
-                if let Some(mut loaded) = held {
-                    // One whose entry names another index file than it was
-                    // loaded with, as one given the file it lacked, takes up
-                    // that file alone: its other files never change.
-                    let named = meta.index.as_ref();
-                    let Some(index) = named.filter(|_| loaded.index_key != meta.index) else {
-                        loaded.not_taken = None;
-                        return Ok::<_, StorageError>(loaded);
-                    };
-                    let waits = loaded
-                        .not_taken
-                        .as_ref()
-                        .is_some_and(|note| note.index == *index && note.until > Instant::now());
-                    if waits {
-                        return Ok(loaded);
+        let segment =
+            |meta: &SegmentMeta| {
+                let (decodes, own) = (decodes.clone(), &own);
+                let held = held.get(&meta.key).cloned();
+                let catalog = catalog.clone();
+                let meta = meta.clone();
+                let threads = threads.clone();
+                async move {
+                    if let Some(mut loaded) = held {
+                        // One whose entry names another index file than it was
+                        // loaded with, as one given the file it lacked, takes up
+                        // that file alone: its other files never change.
+                        let named = meta.index.as_ref();
+                        let Some(index) = named.filter(|_| loaded.index_key != meta.index) else {
+                            loaded.not_taken = None;
+                            return Ok::<_, StorageError>(loaded);
+                        };
+                        let waits = loaded.not_taken.as_ref().is_some_and(|note| {
+                            note.index == *index && note.until > Instant::now()
+                        });
+                        if waits {
+                            return Ok(loaded);
+                        }
+                        let _fetching = decodes.fetching(own).await.ok_or_else(|| {
+                            StorageError::Background("no leave to fetch".to_string())
+                        })?;
+                        return self.taking_index(loaded, index, &meta.key, &catalog).await;
                     }
-                    let _fetching = decodes
-                        .fetching(own)
-                        .await
-                        .ok_or_else(|| StorageError::Background("no leave to fetch".to_string()))?;
-                    return self.taking_index(loaded, index, &meta.key, &catalog).await;
-                }
-                // Every segment's vectors are loaded at once, outside the
-                // bound on fetching ahead: a node maps them from its disk
-                // cache, and where a load fails on a slow disk, the checks
-                // under way run on and are remembered.
-                let vectors = async {
-                    match &meta.vectors {
-                        Some(key) => self.column_reloaded(key, reloading).await.map(Some),
-                        None => Ok(None),
-                    }
-                };
-                let files = async {
-                    let fetching = decodes
-                        .fetching(own)
-                        .await
-                        .ok_or_else(|| StorageError::Background("no leave to fetch".to_string()))?;
-                    let bytes = self.fetch(&meta.key).await?;
-                    let stored = match &meta.index {
-                        Some(index) => self.stored(index, &meta.key).await,
-                        None => Stored::default(),
+                    // Every segment's vectors are loaded at once, outside the
+                    // bound on fetching ahead: a node maps them from its disk
+                    // cache, and where a load fails on a slow disk, the checks
+                    // under way run on and are remembered.
+                    let vectors = async {
+                        match &meta.vectors {
+                            Some(key) => self.column_reloaded(key, reloading).await.map(Some),
+                            None => Ok(None),
+                        }
                     };
-                    Ok::<_, StorageError>((fetching, bytes, stored))
-                };
-                let (vectors, (fetching, bytes, stored)) = futures::try_join!(vectors, files)?;
-                let key = meta.key.clone();
-                let slot = decodes
-                    .slot(open)
-                    .await
-                    .ok_or_else(|| StorageError::Background("no slot to decode in".to_string()))?;
-                let working = decodes.clone();
-                let loaded = blocking(move || {
-                    // Held until the work ends, whoever stops waiting for it.
-                    let _slot = slot;
-                    working.held_here();
-                    threads.run(move || {
-                        let mut file: SegmentFile = decode(&key, Kind::Segment, &bytes)?;
-                        let vectors = vectors.unwrap_or_else(|| Column::taken_from(&mut file.rows));
-                        Loaded::fresh(file, vectors, stored).indexed_now(&key, &catalog)
+                    let files = async {
+                        let fetching = decodes.fetching(own).await.ok_or_else(|| {
+                            StorageError::Background("no leave to fetch".to_string())
+                        })?;
+                        let bytes = self.fetch(&meta.key).await?;
+                        let stored = match &meta.index {
+                            Some(index) => self.stored(index, &meta.key).await,
+                            None => Stored::default(),
+                        };
+                        Ok::<_, StorageError>((fetching, bytes, stored))
+                    };
+                    let (vectors, (fetching, bytes, stored)) = futures::try_join!(vectors, files)?;
+                    let key = meta.key.clone();
+                    let slot = decodes.slot(open).await.ok_or_else(|| {
+                        StorageError::Background("no slot to decode in".to_string())
+                    })?;
+                    let working = decodes.clone();
+                    let loaded = blocking(move || {
+                        // Held until the work ends, whoever stops waiting for it.
+                        let _slot = slot;
+                        working.held_here();
+                        threads.run(move || {
+                            let mut file: SegmentFile = decode(&key, Kind::Segment, &bytes)?;
+                            let vectors =
+                                vectors.unwrap_or_else(|| Column::taken_from(&mut file.rows));
+                            Loaded::fresh(file, vectors, stored).indexed_now(&key, &catalog)
+                        })
                     })
-                })
-                .await?;
-                // Held until it is decoded, unless the open ends first.
-                drop(fetching);
-                loaded
-            }
-        };
+                    .await?;
+                    // Held until it is decoded, unless the open ends first.
+                    drop(fetching);
+                    loaded
+                }
+            };
         let segments = match reloading {
             None => try_join_all(manifest.segments.iter().map(segment)).await?,
             Some(_) => {
