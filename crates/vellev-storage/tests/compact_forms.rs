@@ -4,8 +4,9 @@
 //!
 //! Every rule below was fixed before any run.
 //!
-//! The run counts only if today's median reload peak is within 406.4 to
-//! 421.1 at 5 segments and 379.1 to 405.5 at 11.
+//! The run counts only if today's arm rests (median) within 1 of 304.0 at 5
+//! segments and 332.3 at 11, and its median reload peak is within 10 of 418.4
+//! at 5 and within 15 of 388.2 at 11.
 //!
 //! For each way and layout:
 //! - T, text saved at rest, and R, rows saved at rest, weighed here;
@@ -25,9 +26,19 @@
 //! 4. a load is at most 5% slower; above 15% fails; 5 to 15% is undecided,
 //!    settled by the same repeat; still over 5% pooled fails;
 //! 5. both ways give the same lookups and finished size, and every word the
-//!    same rows, frequencies and lengths as today's form.
+//!    same rows, frequencies and lengths as today's form, in the weighed
+//!    text and in a small case of two properties.
+//!
+//! How the repeat is judged: a load's time is the median of 12 ratios, each
+//! reload against today's reload of the same round, so that seconds from two
+//! machines are never mixed (in one run, the median of its 6). The repeat
+//! must pass the validity check too; if it does not, undecided counts as not
+//! clearing. Every round's ratio is printed, to be pooled.
 //!
 //! This test starts no repeat: it says what is undecided.
+//!
+//! One real merge of a whole customer for each way is measured against its
+//! estimate. Reported only: it picks no way.
 
 mod common;
 
@@ -197,42 +208,62 @@ fn built(of: &Collection, objects: &[Object], way: Way) -> TextIndex {
     text
 }
 
-/// Each way's T for a customer in segments of `sizes`, and whether both ways match
-/// today's form and each other.
+/// What one segment's text takes in today's form, then converted and built
+/// directly; and whether both compact forms give what today's does and what
+/// each other does, `words` looked up in each of `properties`.
+fn compared(
+    of: &Collection,
+    rows: &[Object],
+    properties: &[&str],
+    words: &[String],
+) -> (usize, [usize; 2], bool) {
+    probe::drop_held();
+    let before = now();
+    let today = built(of, rows, Way::Today);
+    let today_held = now() - before;
+    let mut held = [0; 2];
+    let mut matched = true;
+    let mut made = Vec::new();
+    for (arm, way) in [Way::Convert, Way::Direct].into_iter().enumerate() {
+        probe::drop_held();
+        let before = now();
+        let kept = built(of, rows, way);
+        held[arm] = now() - before;
+        let mut compact = probe::take_held();
+        assert_eq!(compact.len(), 1, "one compact index a build");
+        let compact = compact.remove(0);
+        matched &= compact.same_as(&kept, &today);
+        // Looked up as a reader would.
+        for property in properties {
+            for token in words {
+                let expected: Vec<_> = today
+                    .field(property)
+                    .map(|field| field.holding(token).collect())
+                    .unwrap_or_default();
+                matched &= compact.holding(&kept, property, token) == expected;
+            }
+        }
+        made.push((kept, compact));
+    }
+    matched &= made[0] == made[1] && made[0].1.bytes() == made[1].1.bytes();
+    (today_held, held, matched)
+}
+
+/// Each way's T for a customer in segments of `sizes`, and whether both ways
+/// match today's form and each other.
 fn weighed_text(texts: &[String], sizes: &[usize]) -> ([f64; 2], bool) {
     let of = docs();
+    let words: Vec<String> = (0..20_000).map(|word| format!("w{word}")).collect();
     let (mut today_held, mut held) = (0, [0, 0]);
     let mut matched = true;
     let mut first = 0;
     for &size in sizes {
         let rows = objects(texts, first, size);
         first += size;
-        probe::drop_held();
-        let before = now();
-        let today = built(&of, &rows, Way::Today);
-        today_held += now() - before;
-        let mut made = Vec::new();
-        for (arm, way) in [Way::Convert, Way::Direct].into_iter().enumerate() {
-            probe::drop_held();
-            let before = now();
-            let kept = built(&of, &rows, way);
-            held[arm] += now() - before;
-            let mut compact = probe::take_held();
-            assert_eq!(compact.len(), 1, "one compact index a build");
-            let compact = compact.remove(0);
-            matched &= compact.same_as(&kept, &today);
-            // Every word of the text, looked up as a reader would.
-            for word in 0..20_000 {
-                let token = format!("w{word}");
-                let expected: Vec<_> = today
-                    .field("body")
-                    .map(|field| field.holding(&token).collect())
-                    .unwrap_or_default();
-                matched &= compact.holding(&kept, "body", &token) == expected;
-            }
-            made.push((kept, compact));
-        }
-        matched &= made[0] == made[1] && made[0].1.bytes() == made[1].1.bytes();
+        let (today, compact, same) = compared(&of, &rows, &["body"], &words);
+        today_held += today;
+        held = [held[0] + compact[0], held[1] + compact[1]];
+        matched &= same;
     }
     println!(
         "weigh text sizes={sizes:?} today_mib={:.1} convert_mib={:.1} direct_mib={:.1} same={matched}",
@@ -241,6 +272,57 @@ fn weighed_text(texts: &[String], sizes: &[usize]) -> ([f64; 2], bool) {
         mib(held[1]),
     );
     (held.map(|held| mib(today_held) - mib(held)), matched)
+}
+
+/// Checked, not weighed, for what the weighed text cannot show: two
+/// searchable properties, one a text array; rows with no text, so that a
+/// row's number is not its place; lengths that differ from block to block;
+/// and words held 254, 255 and 300 times by a row.
+fn small_case() -> bool {
+    let mut of = docs();
+    of.properties
+        .push(Property::new("tags", DataType::TextArray).searchable());
+    let repeated = |times: usize| "common ".repeat(times);
+    let rows: Vec<Object> = (0..2_000usize)
+        .map(|row| {
+            let mut properties = BTreeMap::new();
+            if row % 5 != 0 {
+                let body = match row {
+                    7 => repeated(300),
+                    11 => String::new(),
+                    1_203 => repeated(255),
+                    1_204 => repeated(254),
+                    _ => std::iter::once("common".to_string())
+                        .chain((0..row / 100 + row % 7).map(|n| format!("w{}", (row * 7 + n) % 50)))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                };
+                properties.insert("body".to_string(), Value::Text(body));
+            }
+            if row % 3 != 0 {
+                let tags = match row {
+                    8 => vec![repeated(150), repeated(150)],
+                    _ => (0..row % 3 + row / 500)
+                        .map(|n| format!("common w{}", (row + n) % 50))
+                        .collect(),
+                };
+                properties.insert("tags".to_string(), Value::TextArray(tags));
+            }
+            Object {
+                id: ObjectId(uuid::Uuid::new_v4()),
+                properties,
+                vector: None,
+            }
+        })
+        .collect();
+    let words: Vec<String> = (0..50)
+        .map(|word| format!("w{word}"))
+        .chain(["common".to_string(), "absent".to_string()])
+        .collect();
+    let (.., same) = compared(&of, &rows, &["body", "tags"], &words);
+    probe::drop_held();
+    println!("check small case: same={same}");
+    same
 }
 
 /// Properties as a boxed slice in name order, the last of a name winning.
@@ -373,9 +455,35 @@ struct Store {
     _cache: tempfile::TempDir,
 }
 
-/// One tenant flushed into segments of `sizes` rows; with `merged`, those
-/// then merged into one, the merge's estimate given as planned and reckoned.
-async fn written(sizes: &[usize], merged: bool) -> (Store, usize, usize) {
+/// Wait until the count stands still, as `flush_memory` does before it
+/// measures a merge: what was let go before is freed off the async threads.
+async fn count_settled() {
+    let (mut last, mut still) = (now(), 0);
+    for _ in 0..3_000 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let count = now();
+        still = match count.abs_diff(last) < 16 * 1024 {
+            true => still + 1,
+            false => 0,
+        };
+        last = count;
+        if still >= 5 {
+            return;
+        }
+    }
+    panic!("the count did not settle");
+}
+
+/// What a merge held at its highest above its start, and was estimated to.
+struct Merged {
+    highest: f64,
+    planned: f64,
+    reckoned: f64,
+}
+
+/// One tenant flushed into segments of `sizes` rows; with `merge`, those
+/// then merged into one that way, and the merge measured.
+async fn written(sizes: &[usize], merge: Option<Way>) -> (Store, Option<Merged>) {
     let dir = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let local = LocalFileSystem::new_with_prefix(dir.path()).unwrap();
@@ -384,7 +492,7 @@ async fn written(sizes: &[usize], merged: bool) -> (Store, usize, usize) {
     cluster.blobs = Arc::new(CachedBlobs::new(disk, cache.path()));
     let builds = MergeBuilds::new(1);
     let mut writer = cluster.writer().await;
-    if merged {
+    if merge.is_some() {
         writer = writer
             .merging_with(Merging {
                 fanout: sizes.len(),
@@ -425,17 +533,37 @@ async fn written(sizes: &[usize], merged: bool) -> (Store, usize, usize) {
         }
         writer.flush().await.unwrap();
     }
-    let (mut planned, mut reckoned) = (0, 0);
-    if merged {
-        writer.merge().await.unwrap().expect("the halves merge");
-        (planned, reckoned) = (builds.last_planned(), builds.last_reckoned());
+    let mut merged = None;
+    if let Some(way) = merge {
+        count_settled().await;
+        probe::drop_held();
+        probe::reset_decoded();
+        let before = now();
+        PEAK.store(before, Ordering::SeqCst);
+        probe::set(way);
+        let done = writer.merge().await;
+        probe::set(Way::Off);
+        let highest = PEAK.load(Ordering::SeqCst).saturating_sub(before);
+        done.unwrap().expect("the halves merge");
+        let compact = probe::held();
+        probe::drop_held();
+        assert_eq!(
+            compact > 0,
+            way != Way::Today,
+            "the switch did not take in the merge: {compact} held"
+        );
+        merged = Some(Merged {
+            highest: mib(highest),
+            planned: mib(builds.last_planned()),
+            reckoned: mib(builds.last_reckoned()),
+        });
     }
     let store = Store {
         cluster,
         _dir: dir,
         _cache: cache,
     };
-    (store, planned, reckoned)
+    (store, merged)
 }
 
 struct Reload {
@@ -524,10 +652,14 @@ async fn test_one() {
     drop(built(&docs(), &objects(&texts, 0, 1_000), Way::Today));
 
     // The finished forms, weighed.
-    let layouts: [(usize, Vec<usize>, usize, f64, (f64, f64)); 2] = [
-        (5, vec![18_700; 5], 16_384, 1446.0, (406.4, 421.1)),
-        (11, vec![8_500; 11], 8_500, 1418.0, (379.1, 405.5)),
+    // Segments, their rows, the rows' tokens held at once, the S to bear,
+    // and what today's arm must rest at and peak at, each with how near.
+    type Near = (f64, f64);
+    let layouts: [(usize, Vec<usize>, usize, f64, Near, Near); 2] = [
+        (5, vec![18_700; 5], 16_384, 1446.0, (304.0, 1.0), (418.4, 10.0)),
+        (11, vec![8_500; 11], 8_500, 1418.0, (332.3, 1.0), (388.2, 15.0)),
     ];
+    let small_same = small_case();
     let rows_saved = weighed_rows(&texts);
     let text_saved: Vec<([f64; 2], bool)> = layouts
         .iter()
@@ -542,9 +674,9 @@ async fn test_one() {
     let mut counts = true;
     let mut bears = [[Verdict::Holds; 2]; 2];
     let mut loads = [[Verdict::Holds; 2]; 2];
-    for (at, (segments, sizes, held, needed, today_range)) in layouts.iter().enumerate() {
+    for (at, (segments, sizes, held, needed, rests, peaks_at)) in layouts.iter().enumerate() {
         println!("layout {segments}: {sizes:?}");
-        let (store, ..) = written(sizes, false).await;
+        let (store, _) = written(sizes, None).await;
         // What a first open sets up for the process is not counted.
         reload(&store, Way::Today, *segments, *held).await;
         let mut measured: [Vec<Reload>; 3] = Default::default();
@@ -555,13 +687,15 @@ async fn test_one() {
             }
         }
         let peaks = |arm: usize| measured[arm].iter().map(|r| r.peak).collect::<Vec<_>>();
-        let seconds = |arm: usize| median(measured[arm].iter().map(|r| r.seconds).collect());
         let today = median(peaks(0));
-        let within = today >= today_range.0 && today <= today_range.1;
-        counts &= within;
+        let rest = median(measured[0].iter().map(|r| r.rest).collect());
+        let rest_holds = (rest - rests.0).abs() <= rests.1;
+        let peak_holds = (today - peaks_at.0).abs() <= peaks_at.1;
+        counts &= rest_holds && peak_holds;
         println!(
-            "median {segments} today peak={today:.1} within_{}_to_{}={within}",
-            today_range.0, today_range.1
+            "median {segments} today rest={rest:.1} within_{}_of_{}={rest_holds} \
+             peak={today:.1} within_{}_of_{}={peak_holds}",
+            rests.1, rests.0, peaks_at.1, peaks_at.0
         );
         let each_row = rows_saved / CUSTOMER as f64;
         for arm in [1, 2] {
@@ -593,7 +727,14 @@ async fn test_one() {
             } else {
                 Verdict::Undecided
             };
-            let slower = seconds(arm) / seconds(0) - 1.0;
+            // Each round's reload against today's of the same round.
+            let ratios: Vec<f64> = measured[arm]
+                .iter()
+                .zip(&measured[0])
+                .map(|(of, today)| of.seconds / today.seconds)
+                .collect();
+            println!("load {segments} {way:?} ratios_by_round={ratios:.3?}");
+            let slower = median(ratios) - 1.0;
             loads[arm - 1][at] = if slower <= 0.05 {
                 Verdict::Holds
             } else if slower > 0.15 {
@@ -614,31 +755,37 @@ async fn test_one() {
         }
     }
 
-    // One segment of a whole customer, made by a merge, against its estimate.
-    let (store, planned, reckoned) = written(&[46_750, 46_750], true).await;
+    // A merge of a whole customer into one segment, each way, against its
+    // estimate.
+    let mut merged_today = None;
+    for way in WAYS {
+        let (store, merged) = written(&[46_750, 46_750], Some(way)).await;
+        let of = merged.expect("the merge was measured");
+        println!(
+            "merge {way:?} highest_mib={:.1} merge_planned_mib={:.1} merge_reckoned_mib={:.1} \
+             over_the_estimate={}",
+            of.highest,
+            of.planned,
+            of.reckoned,
+            of.highest > of.reckoned
+        );
+        if way == Way::Today {
+            merged_today = Some(store);
+        }
+    }
+
+    // And that one segment reloaded.
+    let store = merged_today.expect("today's merge");
     reload(&store, Way::Today, 1, TOKENIZED_AT_ONCE).await;
     for way in WAYS {
         for _ in 0..2 {
             let of = reload(&store, way, 1, TOKENIZED_AT_ONCE).await;
-            let indexing = of
-                .stages
-                .iter()
-                .filter(|(rows, _)| *rows > 0)
-                .fold(0.0, |high, (_, of)| f64::max(high, *of));
-            println!(
-                "one segment {way:?} highest_while_indexing_mib={indexing:.1} \
-                 reload_peak_mib={:.1} merge_planned_mib={:.1} merge_reckoned_mib={:.1} \
-                 over_the_estimate={}",
-                of.peak,
-                mib(planned),
-                mib(reckoned),
-                indexing > mib(reckoned)
-            );
+            println!("one segment {way:?} reload_peak_mib={:.1}", of.peak);
         }
     }
 
     // The verdicts.
-    let same = text_saved.iter().all(|(_, same)| *same);
+    let same = small_same && text_saved.iter().all(|(_, same)| *same);
     println!("verdict run_counts: {counts}");
     for (arm, way) in [Way::Convert, Way::Direct].into_iter().enumerate() {
         let all: Vec<Verdict> = bears[arm].into_iter().chain(loads[arm]).collect();
@@ -666,6 +813,6 @@ async fn test_one() {
         );
     }
     if !counts {
-        println!("THE RUN DOES NOT COUNT: today's median peak is outside its range");
+        println!("THE RUN DOES NOT COUNT: today's arm is outside its resting or peak range");
     }
 }

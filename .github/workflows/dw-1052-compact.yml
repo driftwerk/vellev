@@ -17,7 +17,7 @@ permissions:
 jobs:
   compact:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - run: cargo test -p vellev-storage --release --locked --test compact_forms --no-run
