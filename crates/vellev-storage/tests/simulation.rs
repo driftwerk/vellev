@@ -56,6 +56,7 @@ mod common;
 
 use chrono::{DateTime, SubsecRound};
 use std::collections::VecDeque;
+use std::io::Write as _;
 use vellev_core::{RequestId, Version};
 use vellev_storage::coordinator::{
     Cleaned, Clock, KeyHash, Point, Restore, RestorePoint, Restored, TenantKey,
@@ -5080,6 +5081,9 @@ fn the_checker_passes_healthy_shipping_and_catches_a_broken_backup() {
     // More histories than a canary's run takes, for the counts below to
     // have room over their floors: what a stale node ships is rare.
     let (violation, made) = first_violation_in(shipping_histories(), 400, None);
+    // Written past the test harness's capture, so that a passing run shows
+    // how far over its floor each count is.
+    writeln!(std::io::stderr(), "healthy shipping: {made:?}").unwrap();
     assert_eq!(violation, None);
     // Shipping is done in earnest: commits and checkpoints shipped, the
     // watermark checked, and batches failed by the store and tried again.
