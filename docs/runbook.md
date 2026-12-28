@@ -560,9 +560,9 @@ claim, could take it. So a pass that has something no record lists lists the
 tenant's store first, and deletes no file if that listing fails or ends part
 way (the run logs "backed up; pruning failed" and counts
 `vellev_backup_failures_total{stage="prune"}`), nor forgets any record.
-While it keeps failing, a pass that has such a file prunes nothing at all. Copies therefore stay for as
-long as the tenant's store keeps the files, which is past the restore window
-and its grace, and go on the first pass after.
+While it keeps failing, a pass that has such a file prunes nothing at all.
+Copies therefore stay for as long as the tenant's store keeps the files, which
+is past the restore window and its grace, and go on the first pass after.
 
 A backup also confirms its claim with the coordinator just before it writes
 its complete record. One that cannot, the coordinator failing, not answering

@@ -3034,6 +3034,9 @@ struct Unrenewing {
     /// Once so many renewals have been asked for, each after finds the
     /// claim on a backup another's.
     disowned_after: std::sync::Mutex<Option<usize>>,
+    /// Whether, once a claim has been found another's, asking which tenant
+    /// of a name there is fails.
+    unknown_once_disowned: AtomicBool,
     /// Whether each renewal and release of a claim on a backup first looks
     /// for the claim having lapsed meanwhile, by taking it with an id of
     /// no one's.
@@ -3145,6 +3148,7 @@ impl Unrenewing {
             renewals_refused: AtomicBool::new(false),
             renewals_refused_after: std::sync::Mutex::new(None),
             disowned_after: std::sync::Mutex::new(None),
+            unknown_once_disowned: AtomicBool::new(false),
             watching: AtomicBool::new(false),
             lapsed: AtomicBool::new(false),
             disowning_on_commit: AtomicBool::new(false),
@@ -3588,6 +3592,11 @@ impl Coordinator for Unrenewing {
         &self,
         tenant: &TenantId,
     ) -> Result<Option<vellev_storage::coordinator::Identity>, CoordinatorError> {
+        let after = *self.disowned_after.lock().unwrap();
+        let disowned = after.is_some_and(|after| self.renewals.load(Ordering::SeqCst) > after);
+        if disowned && self.unknown_once_disowned.load(Ordering::SeqCst) {
+            return Err(CoordinatorError::Backend("connection reset".into()));
+        }
         self.inner.identity(tenant).await
     }
 
@@ -8083,6 +8092,27 @@ async fn a_backup_whose_confirmation_goes_unanswered_is_not_recorded_as_complete
         coordinator.renewals_answered.store(0, Ordering::SeqCst);
     })
     .await;
+}
+
+/// The confirmation finds the claim another's, and whether the tenant was
+/// removed cannot be asked: the claim lost is what is said.
+#[tokio::test]
+async fn a_claim_found_lost_is_said_when_a_removal_cannot_be_checked() {
+    let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let store = Arc::new(SlowStore::new(Duration::ZERO));
+    let node = backing_up_through(&cluster, coordinator.clone(), store.clone()).await;
+    let asked = coordinator.renewals.load(Ordering::SeqCst);
+    *coordinator.disowned_after.lock().unwrap() = Some(asked);
+    coordinator
+        .unknown_once_disowned
+        .store(true, Ordering::SeqCst);
+
+    let ended = node.back_up(&tenant("acme")).await;
+
+    assert!(matches!(ended, Err(NodeError::ClaimLost(_))), "{ended:?}");
+    let records = store.list("_backups/acme/records/").await.unwrap();
+    assert!(records.is_empty(), "{records:?}");
 }
 
 /// A store one kind of request to which, once told, takes `long`.
