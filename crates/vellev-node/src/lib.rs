@@ -105,14 +105,17 @@ const FORGOTTEN_AT_ONCE: usize = 10_000;
 /// proof of it. As a node is set up by default, and with every clock
 /// right, the grace must cover
 ///
-/// - the time a head file is in the store before its commit: its upload,
-///   one request to the store while the file is of one part, plus its
-///   copy to local disk, which is made once the store has it, plus three
-///   tries to commit, each a quarter of [`Settings::lease`] or the
-///   coordinator's bound if that is shorter, and the waits between them.
-///   Under four minutes by default, 3 minutes 51 seconds for a file of a
-///   whole part: 3 minutes 7 seconds for the request, 21.6 seconds for
-///   the disk, 22.5 for the tries and 150 ms between them;
+/// - the time a head file is in the store before its commit: the tries to
+///   put it while the store fails it, which begin within half
+///   [`Settings::lease`] or 15 seconds if that is shorter, its upload, one
+///   request to the store while the file is of one part, plus its copy to
+///   local disk, which is made once the store has it, plus three tries to
+///   commit, each a quarter of the lease or the coordinator's bound if that
+///   is shorter, and the waits between them. Just over four minutes by
+///   default, 4 minutes 6 seconds for a file of a whole part: 15 seconds
+///   for the earlier tries to put it, 3 minutes 7 seconds for the request,
+///   21.6 seconds for the disk, 22.5 for the tries to commit and 150 ms
+///   between them;
 /// - the time a restore that has found its target waits for a clean-up
 ///   under way to settle what it deletes: a minute at most, in which the
 ///   clean-up reads the clock and makes its list. The clean-up may keep

@@ -59,6 +59,15 @@ use vellev_index::stop::Stop;
 /// How many times a commit whose outcome is unknown is tried. Repeating is
 /// safe because the coordinator accepts an identical commit twice.
 const COMMIT_ATTEMPTS: u32 = 3;
+/// The longest after the first try to put a head file that another is begun,
+/// half the lease if that is shorter (DW-1170). It is under the time a node
+/// waits for another it forwarded a write to, and under the time a stop
+/// leaves the requests it admitted.
+const PUT_AGAIN_WITHIN: Duration = Duration::from_secs(15);
+/// The wait before the second try to put a head file, doubled before each
+/// try after it, up to [`PUT_AGAIN_MOST`].
+const PUT_AGAIN_FIRST: Duration = Duration::from_millis(500);
+const PUT_AGAIN_MOST: Duration = Duration::from_secs(4);
 /// How many rows a flush copies from memory while commits wait.
 const COPIED_AT_ONCE: usize = 4_096;
 /// How many segments a restore from another store is copying at once.
@@ -6611,21 +6620,56 @@ impl Writer {
         self.lease.ttl / (COMMIT_ATTEMPTS + 1)
     }
 
-    /// The most a publish of a head file of `bytes` takes: its upload and
-    /// its copy to local disk, then every try to commit and the waits
-    /// between them.
+    /// How long after the first try to put a head file another may begin.
+    fn put_again_within(&self) -> Duration {
+        PUT_AGAIN_WITHIN.min(self.lease.ttl / 2)
+    }
+
+    /// Put the head file under `key`, again while the store fails it, so
+    /// that a store that throttles for some seconds costs a write time and
+    /// not the writer (DW-1170). Every try puts the same bytes under the
+    /// same key, which no other writer has, so one that landed and reported
+    /// an error is only written over by the next. No try begins later than
+    /// [`Self::put_again_within`] after the first, and the last one's error
+    /// is given back.
+    async fn put_head(&self, key: &str, frame: Bytes) -> Result<()> {
+        let began = Instant::now();
+        let mut step = PUT_AGAIN_FIRST;
+        loop {
+            let error = match self.partition.blobs.put(key, frame.clone()).await {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            let wait = jittered(step);
+            if !worth_another_put(&error) || began.elapsed() + wait > self.put_again_within() {
+                return Err(error);
+            }
+            tracing::warn!(
+                partition = %self.lease.key,
+                %error,
+                "a head file was not put; trying again"
+            );
+            tokio::time::sleep(wait).await;
+            step = (step * 2).min(PUT_AGAIN_MOST);
+        }
+    }
+
+    /// The most a publish of a head file of `bytes` takes: the tries to put
+    /// it, the last one's upload and its copy to local disk, then every try
+    /// to commit and the waits between them.
     fn publish_within(&self, bytes: usize) -> Duration {
         let waits = (1..COMMIT_ATTEMPTS)
             .map(|tries| COMMIT_RETRY_DELAY * tries)
             .sum();
         let head = self.transfers.upload_within(bytes) + Disk::shared().answers_within(bytes);
-        head + self.commit_within() * COMMIT_ATTEMPTS + waits
+        self.put_again_within() + head + self.commit_within() * COMMIT_ATTEMPTS + waits
     }
 
     /// Upload the head file under `key` and commit it at `position`, with
     /// the restore it makes if it makes one, and the lineage it is
-    /// `adopting` if it takes a backup up. The upload is given up as the
-    /// store says, and each try to commit after [`Self::commit_within`];
+    /// `adopting` if it takes a backup up. The upload is tried as
+    /// [`Self::put_head`] says, each try given up as the store says, and
+    /// each try to commit after [`Self::commit_within`];
     /// one given up is as unknown as one whose answer was lost. Once the
     /// commit is made the turn has only what it does in memory left to do,
     /// and is allowed no longer for the upload and the tries to commit
@@ -6644,7 +6688,7 @@ impl Writer {
             position,
         } = filed;
         turn.allow(self.publish_within(frame.len()));
-        self.partition.blobs.put(key, frame).await?;
+        self.put_head(key, frame).await?;
         // The state this was built on, which nothing has changed since: the
         // writer is held from before it was read until this is applied.
         let (was_at, head) = self.partition.read(State::at);
@@ -6685,6 +6729,30 @@ impl Writer {
             }
         }
     }
+}
+
+/// Whether a put that failed with `error` is worth making again: the store
+/// failed it, and not by refusing whoever asked. A failure that cannot be
+/// told apart from one that passes is taken for one.
+fn worth_another_put(error: &StorageError) -> bool {
+    let StorageError::Blob { source, .. } = error else {
+        return false;
+    };
+    !matches!(
+        source.downcast_ref::<object_store::Error>(),
+        Some(
+            object_store::Error::PermissionDenied { .. }
+                | object_store::Error::Unauthenticated { .. }
+        )
+    )
+}
+
+/// A wait drawn at random from the upper half of `step`, so that writers
+/// refused together do not all come back together.
+fn jittered(step: Duration) -> Duration {
+    let half = step / 2;
+    let drawn = (uuid::Uuid::new_v4().as_u128() % 1_000) as u32;
+    half + half * drawn / 1_000
 }
 
 /// A head file as it is committed: its kind, and where, and what it holds.
