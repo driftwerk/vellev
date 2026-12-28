@@ -4244,7 +4244,8 @@ impl Node {
                 // A node shutting down empties the map, and gives up itself
                 // what it takes out of it. An entry that left the map before
                 // that, as by a drop, it does not take: no release is sent
-                // for that lease, which is left to run out.
+                // here for that lease, which runs out unless whatever took
+                // the entry out released it.
                 let (refused, kept, why) = match open.stopped {
                     true => (NodeError::Stopped, NodeError::Stopped, Lost::Shutdown),
                     false => (
