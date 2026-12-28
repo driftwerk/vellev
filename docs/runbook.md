@@ -550,6 +550,37 @@ hold a slot for ever.
 - Not guarded: that a backup pass is running on the node. The plan takes no
   claim, so it can read beside one; it reads only.
 
+## What a backup clean-up deletes (DW-1244)
+
+A file in the backup store goes once no backup record lists it **and** the
+tenant's own store has not got it either. A point restore names old files by
+the keys they had, so a later backup can list one again and reuse its copy;
+a delete sent before then, by a node that had since lost or given up its
+claim, could take it. So a pass that has something no record lists lists the
+tenant's store first, and deletes no file if that listing fails or ends part
+way (the run logs "backed up; pruning failed" and counts
+`vellev_backup_failures_total{stage="prune"}`). Copies therefore stay for as
+long as the tenant's store keeps the files, which is past the restore window
+and its grace, and go on the first pass after.
+
+A backup also confirms its claim with the coordinator just before it writes
+its complete record. One that cannot, the coordinator failing, not answering
+or saying another node has the claim, fails and is not recorded.
+
+Two things this does not close:
+
+- **Until every node runs a release with this, an older node can still
+  delete a newer node's file.** The same holds for as long as an older
+  release runs after a rollback.
+- **A node paused between that confirmation and the write.** The record is
+  then written whatever happened meanwhile. Harm takes a machine frozen with
+  its clocks, for longer than a pending record is kept (24 hours) and past
+  the restore window and its grace, so that another node's clean-up has taken
+  a file this backup reuses and the tenant's store has deleted it too. The
+  look made just after the record is written forgets such a backup; if that
+  look cannot be made (the node stops, or a store fails it), the backup stays
+  recorded and lacks the file. This is read from the code, not reproduced.
+
 ## What a backup pass costs (DW-667)
 
 Measured on made-up data with `crates/vellev-storage/tests/backup_scale.rs`
@@ -570,8 +601,9 @@ listings, 3 puts and 1 delete whatever `R` is; the mend is 1 listing of
 the files; prune lists the records, reads those it does not remember, 8 at
 a time, and, only when it has something to delete, reads again the records
 it always keeps (the newest, and the newest holding data: 1 to 3 gets) and
-lists the records a second time, then deletes. A listing is a call for each
-1,000 keys. Which records it remembers (DW-1005, "Reading every record"
+lists the records a second time, then deletes. Since DW-1244, a pass that
+has a file no record lists also lists the tenant's own store, once, whether
+or not anything then goes. A listing is a call for each 1,000 keys. Which records it remembers (DW-1005, "Reading every record"
 below) sets what a pass costs:
 
 - **A node's first turn at a tenant reads every record kept** (`R` + 1
@@ -700,6 +732,9 @@ keep node clocks on NTP, and watch for clock steps on database failover.
   hazard: a delete landing late can take a file the restored head names.
   Upgrade every node before asking for a restore, and ask for none while
   the deploy runs.
+- **During a rolling deploy** of the DW-1244 release, an older node's backup
+  clean-up can still delete a file a newer node's backup has reused (see
+  "What a backup clean-up deletes").
 - **Rollback** to a release before DW-680 reads everything this release
   wrote: a restored tenant's files differ only in their names. It brings
   the old hazard back for as long as the older release runs.
