@@ -516,7 +516,8 @@ impl Case {
 }
 
 /// Test A, with the claim gone before any delete is sent: the renewal asked
-/// before each batch is what has to catch it.
+/// before each batch is what has to catch it, before the first, of records.
+/// The files are still in the tenant's store, so no file of them is to go.
 #[tokio::test]
 async fn a_claim_that_changes_hands_after_the_second_listing_loses_no_file() {
     let case = Case::new().await;
@@ -544,18 +545,20 @@ async fn a_claim_that_changes_hands_after_the_second_listing_loses_no_file() {
 }
 
 /// Test A, with a delete already sent as the claim changes hands, as a node
-/// paused between asking for the claim and the store doing what it sent.
+/// paused between asking for the claim and the store doing what it sent. The
+/// delete is of a file the primary has not got, the only kind sent: the files
+/// the next backup reuses are in the primary, and none is sent for them.
 #[tokio::test]
 async fn a_delete_in_flight_as_the_claim_changes_hands_loses_no_file() {
     let case = Case::new().await;
+    let gone = case.leftover("0/gone/1", false).await;
     case.store.deleting(Deletes::Held);
     let node = case.pruning.clone();
     let mut pruning = tokio::spawn(async move { node.back_up(&acme()).await });
-    // Until a delete of a file is held, or the run ends having sent none.
-    let ended = tokio::select! {
-        () = case.store.held.notified() => None,
-        ended = &mut pruning => Some(ended),
-    };
+    tokio::select! {
+        () = case.store.held.notified() => {}
+        ended = &mut pruning => panic!("it never deleted a file: {ended:?}"),
+    }
     case.store.deleting(Deletes::Done);
 
     case.restore(case.with).await;
@@ -563,11 +566,7 @@ async fn a_delete_in_flight_as_the_claim_changes_hands_loses_no_file() {
     let third = case.other.back_up(&acme()).await.unwrap();
     case.store.land().await;
     case.store.answers.add_permits(1_000);
-    let ended = match ended {
-        Some(ended) => ended,
-        None => pruning.await,
-    };
-    let second = ended.unwrap().unwrap();
+    let second = pruning.await.unwrap().unwrap();
 
     case.reused(&second, &third);
     assert!(
@@ -575,12 +574,15 @@ async fn a_delete_in_flight_as_the_claim_changes_hands_loses_no_file() {
         "nothing was pruned"
     );
     assert_eq!(case.faults().await, Vec::<String>::new());
+    assert_eq!(*case.store.sent.lock().unwrap(), BTreeSet::from([gone]));
 }
 
 /// A delete given up on, the claim let go, the delete done later: before the
-/// next backup looks at its files again, or after.
+/// next backup looks at its files again, or after. The one delete given up on
+/// is of a file the primary has not got.
 async fn timed_out(lands_before_the_look: bool) {
     let case = Case::new().await;
+    let gone = case.leftover("0/gone/1", false).await;
     case.store.deleting(Deletes::TimeOut);
     let second = case.pruning.back_up(&acme()).await.unwrap();
     case.store.deleting(Deletes::Done);
@@ -599,6 +601,7 @@ async fn timed_out(lands_before_the_look: bool) {
 
     case.reused(&second, &third);
     assert_eq!(case.faults().await, Vec::<String>::new());
+    assert_eq!(*case.store.sent.lock().unwrap(), BTreeSet::from([gone]));
 }
 
 /// Test B, landing in time for the new backup to put the file back.
@@ -615,7 +618,8 @@ async fn a_timed_out_delete_that_lands_after_the_new_backup_looked_again_loses_n
 
 /// What the primary still has stays, though no record lists it, as what a run
 /// that failed left behind: in several partitions, and more than a thousand
-/// files. Once the primary has deleted it, it goes.
+/// files. Once the primary has deleted it, it goes. A store in memory lists
+/// all at once; the storage tests list more than a page from S3.
 #[tokio::test]
 async fn an_unlisted_file_is_kept_while_the_primary_has_it_and_deleted_once_it_has_not() {
     let case = Case::new().await;
@@ -660,6 +664,10 @@ async fn a_pass_without_the_primary_listing_deletes_no_file(listing: Listing) {
     let kept = case.kept_files().await;
     let deleted: Vec<&String> = before.difference(&kept).collect();
     assert!(deleted.is_empty(), "deleted: {deleted:?}");
+    assert!(
+        case.kept_ids().await.contains(&case.first.id),
+        "a record was forgotten"
+    );
     assert!(
         case.own.asked.load(Ordering::SeqCst) > 0,
         "the primary was never listed"

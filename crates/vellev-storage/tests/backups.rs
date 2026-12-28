@@ -2840,9 +2840,8 @@ async fn a_backup_killed_part_way_on_local_disk_is_not_one_and_is_finished() {
     killed_part_way(store, 4_000, 64, 8).await;
 }
 
-#[tokio::test]
-#[ignore = "needs VELLEV_TEST_S3_ENDPOINT and VELLEV_TEST_S3_BUCKET"]
-async fn a_backup_killed_part_way_on_s3_is_not_one_and_is_finished() {
+/// The S3 the tests that ask for one are given.
+fn on_s3() -> ObjectBlobs {
     let from = |name: &str| std::env::var(name).expect(name);
     let s3 = object_store::aws::AmazonS3Builder::new()
         .with_endpoint(from("VELLEV_TEST_S3_ENDPOINT"))
@@ -2853,10 +2852,65 @@ async fn a_backup_killed_part_way_on_s3_is_not_one_and_is_finished() {
         .with_secret_access_key("made-up")
         .build()
         .unwrap();
+    ObjectBlobs::new(Arc::new(s3))
+}
+
+#[tokio::test]
+#[ignore = "needs VELLEV_TEST_S3_ENDPOINT and VELLEV_TEST_S3_BUCKET"]
+async fn a_backup_killed_part_way_on_s3_is_not_one_and_is_finished() {
     // S3 takes no part under 5 MiB but the last.
     let part = 5 * 1024 * 1024;
-    let store = in_parts_of(part, ObjectBlobs::new(Arc::new(s3)));
+    let store = in_parts_of(part, on_s3());
     killed_part_way(store, 12 * 1024 * 1024, 1024 * 1024, 7).await;
+}
+
+/// DW-1244: pruning keeps what no record lists while `primary` has it, more
+/// files than one page of a listing holds, and deletes what it has not got.
+async fn kept_while_the_primary_has_them(primary: Arc<dyn Blobs>) {
+    let cluster = Cluster::new().await;
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    written(&cluster).await;
+    take(&backups, &cluster).await;
+    let owner = owner(&cluster).await;
+    let files = files(&owner);
+    // Named apart from whatever else a bucket shared by tests holds.
+    let under = format!("{}/0/left/{}", cluster.key.tenant, uuid::Uuid::new_v4());
+    let left: Vec<String> = (0..1_100).map(|n| format!("{under}/{n}")).collect();
+    for key in &left {
+        primary.put(key, Bytes::from("left")).await.unwrap();
+        let copy = format!("{files}{key}");
+        store.put(&copy, Bytes::from("left")).await.unwrap();
+    }
+    let gone = format!("{files}{under}/gone");
+    store.put(&gone, Bytes::from("left")).await.unwrap();
+
+    backups
+        .prune(&primary, &owner, Duration::ZERO, &Claimed(true))
+        .await
+        .unwrap();
+
+    let kept = keys(&store, &files).await;
+    let lost = left
+        .iter()
+        .filter(|key| !kept.contains(&format!("{files}{key}")))
+        .count();
+    assert_eq!(lost, 0, "deleted though the primary has them");
+    assert!(!kept.contains(&gone));
+    for key in &left {
+        primary.delete(key).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pruning_keeps_what_the_tenants_store_has() {
+    kept_while_the_primary_has_them(memory()).await;
+}
+
+#[tokio::test]
+#[ignore = "needs VELLEV_TEST_S3_ENDPOINT and VELLEV_TEST_S3_BUCKET"]
+async fn pruning_keeps_what_a_tenants_store_lists_in_pages_on_s3() {
+    kept_while_the_primary_has_them(Arc::new(on_s3())).await;
 }
 
 #[tokio::test]

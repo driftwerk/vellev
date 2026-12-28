@@ -559,7 +559,8 @@ a delete sent before then, by a node that had since lost or given up its
 claim, could take it. So a pass that has something no record lists lists the
 tenant's store first, and deletes no file if that listing fails or ends part
 way (the run logs "backed up; pruning failed" and counts
-`vellev_backup_failures_total{stage="prune"}`). Copies therefore stay for as
+`vellev_backup_failures_total{stage="prune"}`), nor forgets any record.
+While it keeps failing, nothing is pruned at all. Copies therefore stay for as
 long as the tenant's store keeps the files, which is past the restore window
 and its grace, and go on the first pass after.
 
@@ -567,19 +568,27 @@ A backup also confirms its claim with the coordinator just before it writes
 its complete record. One that cannot, the coordinator failing, not answering
 or saying another node has the claim, fails and is not recorded.
 
-Two things this does not close:
+Three things this does not close:
 
 - **Until every node runs a release with this, an older node can still
   delete a newer node's file.** The same holds for as long as an older
   release runs after a rollback.
 - **A node paused between that confirmation and the write.** The record is
-  then written whatever happened meanwhile. Harm takes a machine frozen with
-  its clocks, for longer than a pending record is kept (24 hours) and past
-  the restore window and its grace, so that another node's clean-up has taken
-  a file this backup reuses and the tenant's store has deleted it too. The
-  look made just after the record is written forgets such a backup; if that
-  look cannot be made (the node stops, or a store fails it), the backup stays
-  recorded and lacks the file. This is read from the code, not reproduced.
+  then written whatever happened meanwhile. Harm takes a pause that outlasts
+  the pending record (24 hours from when the backup was taken, its copying
+  included) and the restore window and its grace, so that another node's
+  clean-up has taken a file this backup reuses and the tenant's store has
+  deleted it too; a pause before the node's last look at its own clock does
+  this only if that clock stopped with it, as a frozen virtual machine's may.
+  The look made just after the record is written may forget such a backup,
+  but cannot be relied on: if the node has by then found its claim lost, or
+  stops, or a store fails it, the backup stays recorded and lacks the file.
+  This is read from the code, not reproduced.
+- **A tenant's store that does not have what it should.** A node pointed at
+  an empty or wrong bucket, or a store that has lost the files, lists
+  nothing, and every copy no record lists is deleted, as before this release.
+  Files undeleted in the tenant's store after a pass listed it without them
+  can lose a copy to a delete sent before.
 
 ## What a backup pass costs (DW-667)
 
@@ -603,7 +612,12 @@ a time, and, only when it has something to delete, reads again the records
 it always keeps (the newest, and the newest holding data: 1 to 3 gets) and
 lists the records a second time, then deletes. Since DW-1244, a pass that
 has a file no record lists also lists the tenant's own store, once, whether
-or not anything then goes. A listing is a call for each 1,000 keys. Which records it remembers (DW-1005, "Reading every record"
+or not anything then goes, which for a tenant written to is most passes. The
+keys listed are held in memory while the pass sorts them, outside the memory
+budget, so this grows with the tenant's files, its log among them. Neither
+the time nor the memory is in the figures below: they are measured with a
+tenant's store that is empty and not counted. A listing is a call for each
+1,000 keys. Which records it remembers (DW-1005, "Reading every record"
 below) sets what a pass costs:
 
 - **A node's first turn at a tenant reads every record kept** (`R` + 1
