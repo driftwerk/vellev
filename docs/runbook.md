@@ -560,7 +560,7 @@ claim, could take it. So a pass that has something no record lists lists the
 tenant's store first, and deletes no file if that listing fails or ends part
 way (the run logs "backed up; pruning failed" and counts
 `vellev_backup_failures_total{stage="prune"}`), nor forgets any record.
-While it keeps failing, nothing is pruned at all. Copies therefore stay for as
+While it keeps failing, a pass that has such a file prunes nothing at all. Copies therefore stay for as
 long as the tenant's store keeps the files, which is past the restore window
 and its grace, and go on the first pass after.
 
@@ -580,10 +580,10 @@ Three things this does not close:
   clean-up has taken a file this backup reuses and the tenant's store has
   deleted it too; a pause before the node's last look at its own clock does
   this only if that clock stopped with it, as a frozen virtual machine's may.
-  The look made just after the record is written may forget such a backup,
-  but cannot be relied on: if the node has by then found its claim lost, or
-  stops, or a store fails it, the backup stays recorded and lacks the file.
-  This is read from the code, not reproduced.
+  The looks made just after the record is written may forget such a backup,
+  but cannot be relied on: if the node stops, or the coordinator or a store
+  fails them, or it has by then found its claim lost, the backup may stay
+  recorded and lack the file. This is read from the code, not reproduced.
 - **A tenant's store that does not have what it should.** A node pointed at
   an empty or wrong bucket, or a store that has lost the files, lists
   nothing, and every copy no record lists is deleted, as before this release.

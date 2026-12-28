@@ -1245,9 +1245,10 @@ impl Inner {
             Ok(backup) => backup,
             Err(error) => {
                 // A tenant removed takes its claim with it: that is what is
-                // to be said of it, not that the claim was lost.
+                // to be said of it, not that the claim was lost. Where it
+                // cannot be told, the claim lost is what is said.
                 let lost = matches!(error, NodeError::ClaimLost(_));
-                if lost && !self.unchanged(&owner, &copy).await? {
+                if lost && matches!(self.unchanged(&owner, &copy).await, Ok(false)) {
                     return Err(NodeError::UnknownTenant(tenant));
                 }
                 return Err(error);
