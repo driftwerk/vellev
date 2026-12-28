@@ -1,0 +1,40 @@
+diff --git a/crates/vellev-node/src/lib.rs b/crates/vellev-node/src/lib.rs
+index 7175e89f..fc653ad6 100644
+--- a/crates/vellev-node/src/lib.rs
++++ b/crates/vellev-node/src/lib.rs
+@@ -5355,6 +5355,7 @@ impl Inner {
+             }
+         };
+         let load = self.loads.of(|| Box::pin(opening));
++        tracing::info!(%tenant, "diag: load begins");
+         let opened = match self.watched(tenant, &hold, &admission, load).await {
+             Ok(opened) => opened,
+             Err(error) => {
+@@ -5367,6 +5368,7 @@ impl Inner {
+         let writer = match opened {
+             Ok(writer) if !self.opened().stopped && still_held => {
+                 self.writers_opened.fetch_add(1, Ordering::Relaxed);
++                tracing::info!(%tenant, "diag: load done");
+                 Arc::new(writer)
+             }
+             _ if self.opened().stopped => {
+diff --git a/crates/vellev-node/src/reading.rs b/crates/vellev-node/src/reading.rs
+index 089a74eb..cbdac454 100644
+--- a/crates/vellev-node/src/reading.rs
++++ b/crates/vellev-node/src/reading.rs
+@@ -483,6 +483,7 @@ impl Inner {
+             .committed(&key(tenant))
+             .await?
+             .ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))?;
++        tracing::info!(%tenant, "diag: copy load begins");
+         let follower = self
+             .loads
+             .of(|| {
+@@ -496,6 +497,7 @@ impl Inner {
+             .await?;
+         follower.loading_into(self.loads.clone());
+         self.copies_opened.fetch_add(1, Ordering::Relaxed);
++        tracing::info!(%tenant, "diag: copy load done");
+         let followed = Arc::new(Followed {
+             follower,
+             embedders: self.embedders.clone(),
