@@ -14,7 +14,7 @@ use vellev_storage::format::SegmentCurve;
 use vellev_storage::link::{self, Before, Sum, Timeline};
 use vellev_storage::restore_shipped::{assemble, Point};
 use vellev_storage::shipper::{Batch, Begin, Shipper};
-use vellev_storage::{MergeBuilds, MergesEnded, Room};
+use vellev_storage::{MergeBuilds, MergesEnded, Partition, Room};
 use vellev_storage::{Merging, Transfers};
 
 struct Always;
@@ -1189,6 +1189,73 @@ async fn a_stopped_repair_does_not_hold_up_the_segment_behind_it() {
         lost.open().await.partition().read(indexed),
         [false, true, false]
     );
+}
+
+#[tokio::test]
+async fn a_repair_whose_lease_is_taken_never_commits() {
+    let (lost, writer) = restored_without_index(a_backup(), false, clustered).await;
+    let writer = Arc::new(writer);
+    let gate = writer.hold_index_repairs();
+    let repairing = writer.clone();
+    let repair = tokio::spawn(async move { repairing.rows_pass().await });
+    gate.reached.notified().await;
+    let successor = clustered(lost.writer().await);
+    let taken = lost.committed().await;
+    gate.release.notify_one();
+    let outcome = repair.await.unwrap();
+    assert!(!matches!(outcome, Ok(Some(_))), "{outcome:?}");
+    // Anything the old writer deletes, it deletes on a task of its own.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let committed = lost.committed().await;
+    assert_eq!(committed.manifest, taken.manifest, "nothing is published");
+    let files = Partition::files(lost.key.clone(), lost.blobs.clone(), &committed);
+    for key in files.await.unwrap() {
+        lost.blobs.get(&key).await.expect("a file in use");
+    }
+    assert_eq!(notes(&successor), ROWS as usize);
+    assert_eq!(missing(&successor), 1);
+    assert!(successor.rows_pass().await.unwrap().is_some());
+    assert_eq!(missing(&successor), 0);
+}
+
+#[tokio::test]
+async fn an_index_commit_of_unclear_outcome_closes_the_writer_and_keeps_the_file() {
+    for landed in [true, false] {
+        let store = Flaky::new();
+        let (lost, writer) = restored_without_index(store.clone(), false, clustered).await;
+        drop(writer);
+        let unreliable = Arc::new(Unreliable::over(lost.coordinator.clone()));
+        let writer = clustered(lost.writer_on(unreliable.clone()).await);
+        // The waits for an answer pass at once.
+        tokio::time::pause();
+        match landed {
+            true => unreliable.hang_after_commit.store(true, Ordering::SeqCst),
+            false => unreliable
+                .refuse_commits
+                .store(usize::MAX, Ordering::SeqCst),
+        }
+        writer.rows_pass().await.unwrap_err();
+        assert!(writer.is_closed(), "landed: {landed}");
+        unreliable.hang_after_commit.store(false, Ordering::SeqCst);
+        unreliable.refuse_commits.store(0, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let uploaded = store.last_index.lock().unwrap().clone();
+        store
+            .inner
+            .get(&uploaded)
+            .await
+            .expect("kept for a later clean");
+        tokio::time::resume();
+        drop(writer);
+        let successor = clustered(lost.writer().await);
+        assert_eq!(notes(&successor), ROWS as usize);
+        assert!(held(&successor, 1) && held(&successor, ROWS));
+        assert_eq!(missing(&successor), usize::from(!landed));
+        if !landed {
+            assert!(successor.rows_pass().await.unwrap().is_some());
+            assert_eq!(missing(&successor), 0);
+        }
+    }
 }
 
 #[tokio::test]
