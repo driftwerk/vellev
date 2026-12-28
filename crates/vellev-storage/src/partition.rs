@@ -262,6 +262,9 @@ pub struct Partition {
     commits: Option<Arc<dyn Coordinator>>,
     /// What replaying commits into this copy has done.
     replayed: std::sync::Mutex<Replayed>,
+    /// Segments held behind the index file their manifest names, it having
+    /// not been taken: tried again at the next load.
+    index_behind: std::sync::Mutex<HashSet<String>>,
 }
 
 /// A weak, read-only look at a partition: it does not keep the partition in
@@ -977,6 +980,7 @@ impl Partition {
             replaying: std::sync::Mutex::new(None),
             commits: None,
             replayed: std::sync::Mutex::default(),
+            index_behind: std::sync::Mutex::default(),
         }
     }
 
@@ -1667,18 +1671,21 @@ impl Partition {
         let own = tokio::sync::Semaphore::new(FETCHED_AHEAD);
         let segment = |meta: &SegmentMeta| {
             let (decodes, own) = (decodes.clone(), &own);
-            // One whose entry names another index file than it was loaded
-            // with, as one given the file it lacked, is read afresh.
-            let held = held
-                .get(&meta.key)
-                .filter(|loaded| meta.index.is_none() || loaded.index_key == meta.index)
-                .cloned();
+            let held = held.get(&meta.key).cloned();
             let catalog = catalog.clone();
             let meta = meta.clone();
             let threads = threads.clone();
             async move {
                 if let Some(loaded) = held {
-                    return Ok::<_, StorageError>(loaded);
+                    // One whose entry names another index file than it was
+                    // loaded with, as one given the file it lacked, takes up
+                    // that file alone: its other files never change.
+                    let named = meta.index.is_none() || loaded.index_key == meta.index;
+                    let behind = !named || lock(&self.index_behind).contains(&meta.key);
+                    return Ok::<_, StorageError>(match behind {
+                        true => self.taking_index(loaded, &meta, &catalog).await?,
+                        false => loaded,
+                    });
                 }
                 // Every segment's vectors are loaded at once, outside the
                 // bound on fetching ahead: a node maps them from its disk
@@ -1765,6 +1772,43 @@ impl Partition {
         .await??;
         self.replayed_together(together);
         Ok(state)
+    }
+
+    /// `loaded`, held of the segment `meta` names, searching with the
+    /// clustered indexes of the file `meta` names, if that file is of this
+    /// segment and fits its rows. Otherwise as it is held, and noted to be
+    /// tried again at the next load.
+    async fn taking_index(
+        &self,
+        loaded: Loaded,
+        meta: &SegmentMeta,
+        catalog: &Arc<Catalog>,
+    ) -> Result<Loaded> {
+        let Some(index) = &meta.index else {
+            lock(&self.index_behind).remove(&meta.key);
+            return Ok(loaded);
+        };
+        let stored = match self.read_index(index, &meta.key).await {
+            Ok(stored) => stored,
+            Err(error) => {
+                tracing::warn!(key = %index, %error, "a segment's index file is not taken up");
+                lock(&self.index_behind).insert(meta.key.clone());
+                return Ok(loaded);
+            }
+        };
+        let (catalog, index, held) = (catalog.clone(), index.clone(), loaded.clone());
+        let taken = blocking(move || held.with_index(&stored, index, &catalog)).await?;
+        match taken {
+            Some(taken) => {
+                lock(&self.index_behind).remove(&meta.key);
+                Ok(taken)
+            }
+            None => {
+                tracing::warn!(key = %meta.key, "a segment's index file does not fit it");
+                lock(&self.index_behind).insert(meta.key.clone());
+                Ok(loaded)
+            }
+        }
     }
 
     /// Counts in [`Replayed`] how many threads made what logs applied

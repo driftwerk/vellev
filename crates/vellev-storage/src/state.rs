@@ -540,6 +540,41 @@ impl Loaded {
         }
     }
 
+    /// The segment, its indexes built already, searching with the clustered
+    /// indexes of `stored`, read from the file under `index_key`: `None` if
+    /// any of them does not fit its rows.
+    pub fn with_index(
+        &self,
+        stored: &Stored,
+        index_key: String,
+        catalog: &Catalog,
+    ) -> Option<Self> {
+        let mut indexes = Indexes::clone(self.indexes.as_deref()?);
+        for (collection, clustered) in stored {
+            // One of a collection dropped since is of no use, and no fault.
+            let Some(schema) = catalog.schema(*collection) else {
+                continue;
+            };
+            let rows: Vec<(u32, &[f32])> = self
+                .file
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.collection == *collection)
+                .filter_map(|(row, _)| Some((row as u32, self.vectors.get(row)?)))
+                .collect();
+            clustered.fit(schema.distance, &rows).ok()?;
+            indexes.get_mut(collection)?.vectors = Some(Vectors::Clustered(clustered.clone()));
+        }
+        Some(Self {
+            indexes: Some(Arc::new(indexes)),
+            // Worked out again, of the indexes it has now.
+            parts: None,
+            index_key: Some(index_key),
+            ..self.clone()
+        })
+    }
+
     /// The segment with its indexes built, under the collections of
     /// `catalog`, so that building them need not wait for other segments.
     pub fn indexed_now(self, key: &str, catalog: &Catalog) -> Result<Self> {

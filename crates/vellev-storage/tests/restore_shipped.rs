@@ -519,6 +519,8 @@ struct Flaky {
     /// An index put is never answered, and its write lands a while later,
     /// given up or not.
     late_index_puts: AtomicBool,
+    /// Every key read, in the order asked for.
+    read: Mutex<Vec<String>>,
 }
 
 impl Flaky {
@@ -532,6 +534,7 @@ impl Flaky {
             hang_index_puts: AtomicBool::new(false),
             hung: tokio::sync::Notify::new(),
             late_index_puts: AtomicBool::new(false),
+            read: Mutex::default(),
         })
     }
 
@@ -617,6 +620,7 @@ impl Blobs for Flaky {
         self.inner.size(key).await
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.read.lock().unwrap().push(key.to_string());
         Self::refused(key, &self.fail_index_gets)?;
         self.inner.get(key).await
     }
@@ -964,6 +968,72 @@ async fn a_read_copy_picks_up_the_index_and_its_curve() {
     follower.catch_up(&lost.committed().await).await.unwrap();
     let probes = follower.partition().read(State::probes);
     assert_eq!((probes.rows, probes.queries, probes.unfit), (1, 0, 0));
+}
+
+/// How often `store` was asked for `key`.
+fn reads(store: &Flaky, key: &str) -> usize {
+    let read = store.read.lock().unwrap();
+    read.iter().filter(|read| *read == key).count()
+}
+
+#[tokio::test]
+async fn a_read_copy_takes_the_index_without_reading_its_segment_again() {
+    let store = Flaky::new();
+    let (lost, writer) = restored_without_index(store.clone(), false, clustered).await;
+    let segment = largest(&lost).await.key;
+    let follower = lost.open().await;
+    let before = reads(&store, &segment);
+    assert!(writer.rows_pass().await.unwrap().is_some());
+    follower.catch_up(&lost.committed().await).await.unwrap();
+    assert_eq!(follower.partition().read(State::probes).rows, 1);
+    assert_eq!(reads(&store, &segment), before, "read again");
+}
+
+/// Another checkpoint, for a read copy to load.
+async fn checkpointed(writer: &Writer, lost: &Cluster, follower: &Follower, n: u32) {
+    writer.commit(vec![upsert("notes", n, 1)]).await.unwrap();
+    writer.flush().await.unwrap();
+    follower.catch_up(&lost.committed().await).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_read_copy_that_cannot_read_an_index_keeps_its_segment_and_tries_again() {
+    let store = Flaky::new();
+    let (lost, writer) = restored_without_index(store.clone(), false, clustered).await;
+    let segment = largest(&lost).await.key;
+    let follower = lost.open().await;
+    let before = reads(&store, &segment);
+    assert!(writer.rows_pass().await.unwrap().is_some());
+    store.fail_index_gets.store(true, Ordering::SeqCst);
+    follower.catch_up(&lost.committed().await).await.unwrap();
+    assert_eq!(follower.partition().read(State::probes).rows, 0);
+    assert_eq!(
+        follower.partition().read(|state| state.count(&name("notes"))),
+        ROWS as usize
+    );
+    store.fail_index_gets.store(false, Ordering::SeqCst);
+    checkpointed(&writer, &lost, &follower, 2).await;
+    assert_eq!(follower.partition().read(State::probes).rows, 1);
+    assert_eq!(reads(&store, &segment), before, "read again");
+}
+
+#[tokio::test]
+async fn a_read_copy_takes_no_index_that_is_another_segments() {
+    let store = Flaky::new();
+    let (lost, writer) = restored_without_indexes(store.clone(), 2, false, clustered).await;
+    let follower = lost.open().await;
+    assert!(writer.rows_pass().await.unwrap().is_some());
+    let first = store.last_index.lock().unwrap().clone();
+    assert!(writer.rows_pass().await.unwrap().is_some());
+    let second = store.last_index.lock().unwrap().clone();
+    let right = store.inner.get(&second).await.unwrap();
+    let wrong = store.inner.get(&first).await.unwrap();
+    store.inner.put(&second, wrong).await.unwrap();
+    follower.catch_up(&lost.committed().await).await.unwrap();
+    assert_eq!(follower.partition().read(State::probes).rows, 1);
+    store.inner.put(&second, right).await.unwrap();
+    checkpointed(&writer, &lost, &follower, 2).await;
+    assert_eq!(follower.partition().read(State::probes).rows, 2);
 }
 
 #[tokio::test]
