@@ -5077,7 +5077,9 @@ fn caught_shipping(canary: Canary) -> String {
 
 #[test]
 fn the_checker_passes_healthy_shipping_and_catches_a_broken_backup() {
-    let (violation, made) = first_violation_in(shipping_histories(), 200, None);
+    // More histories than a canary's run takes, for the counts below to
+    // have room over their floors: what a stale node ships is rare.
+    let (violation, made) = first_violation_in(shipping_histories(), 400, None);
     assert_eq!(violation, None);
     // Shipping is done in earnest: commits and checkpoints shipped, the
     // watermark checked, and batches failed by the store and tried again.
