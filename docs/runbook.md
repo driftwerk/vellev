@@ -783,7 +783,11 @@ covered. So is a moment after the commit at `shared` and before the first
 commit shipped at `base` or past it; until one is shipped, that is every
 moment after the commit at `shared`. Where `shared` is 0, it is every moment
 before that first commit. `shared` and earlier, and `base` and later,
-restore as before, unless an earlier break covers them.
+restore as before, unless an earlier break covers them. If the restored
+database's clock was behind, some moments up to the time of the latest lost
+commit are refused too, even at or before the commit at `shared`, because
+which history they are in cannot be told: the refusal names what can be
+restored, and `--shipped-position` is the way to ask then.
 
 A step that failed part way is finished by asking over the API again with
 the same `x-vellev-request`, **within a day**: after that the id is forgotten
