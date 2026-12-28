@@ -1029,3 +1029,79 @@ async fn shipping_goes_on_from_the_restore_over_the_commits_that_were_lost() {
         ]
     );
 }
+
+/// Link `position`'s commit time set to `at`, as the clock of a restored
+/// database that is behind would have dated it.
+async fn dated(
+    backup: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    position: u64,
+    at: chrono::DateTime<chrono::Utc>,
+) {
+    let key = timeline.link(LogPosition(position));
+    let link = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
+    let header = link::Header {
+        committed_at: at,
+        ..link.header
+    };
+    let bytes = link::encode(&header, link.frame.as_deref()).unwrap();
+    backup.put(&key, bytes).await.unwrap();
+}
+
+/// A moment asked for after a restore whose database clock was behind:
+/// shipped positions 3 to 7, a break after 3 and before 6, the commits of 4
+/// and 5 made before the restore and lost, 6 and 7 made after it, by a clock
+/// that was behind. By the clocks of the links:
+///
+/// | position | time     | history                    |
+/// |----------|----------|----------------------------|
+/// | 3        | 10:00:00 | shared                     |
+/// | 4        | 10:01:00 | lost                       |
+/// | 5        | 10:02:00 | lost                       |
+/// | 6        | 10:00:30 | new, the run's base        |
+/// | 7        | 10:00:50 | new                        |
+///
+/// Asked for 10:00:40, the restore may not settle on position 3: commits
+/// were lost after it, and those of the new history that are at or before
+/// the moment are not what the halving over the times finds. It is refused,
+/// as a moment where commits were lost is.
+#[tokio::test]
+async fn a_moment_after_a_break_with_the_clock_behind_is_not_put_back_as_the_commit_before_it() {
+    let (cluster, writer) = written().await;
+    writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
+    assert_eq!(cluster.committed().await.log_position, LogPosition(7));
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let at = |seconds: i64| {
+        chrono::Utc
+            .with_ymd_and_hms(2026, 12, 28, 10, 0, 0)
+            .unwrap()
+            + chrono::Duration::seconds(seconds)
+    };
+    for (position, seconds) in [(3, 0), (4, 60), (5, 120), (6, 30), (7, 50)] {
+        dated(&backup, &timeline, position, at(seconds)).await;
+    }
+    vellev_storage::breaks::put(
+        &backup,
+        &timeline,
+        vellev_storage::breaks::Break {
+            after: LogPosition(3),
+            before: LogPosition(6),
+        },
+    )
+    .await
+    .unwrap();
+
+    // At the commit before the break, it is that commit.
+    let exactly = assemble(&backup, &timeline, Point::At(at(0)))
+        .await
+        .unwrap();
+    assert_eq!(exactly.position, LogPosition(3));
+    // After it, by the clock of the new history, it is not position 3.
+    let asked = assemble(&backup, &timeline, Point::At(at(40))).await;
+    assert!(
+        matches!(asked, Err(StorageError::NotShipped { .. })),
+        "{:?}",
+        asked.map(|assembled| assembled.position)
+    );
+}
