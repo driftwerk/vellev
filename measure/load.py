@@ -1,0 +1,362 @@
+"""Load for DW-1052 against one local vellev node, made-up data only.
+
+load.py MODE BASE METRICS SECONDS CONTAINER OUT.json
+MODE: burst | steady | production   make the load; writes OUT.json and OUT.sum.json
+      verify                        every row checked against OUT.json
+      drop | alter                  spoil one acknowledged row, to show verify sees it
+
+507 and 413 are final: the batch is not sent again and must not be held.
+429 and 503 are sent again under the same name. A write whose reply never
+came (timed out or cut off, so it may still have been in flight) is counted,
+and so is its being sent again.
+"""
+import array, base64, http.client, json, math, random, struct, subprocess, sys, threading, time
+import urllib.error, urllib.request, uuid
+
+mode, BASE, METRICS, SECONDS, CONTAINER, OUT = sys.argv[1:7]
+SECONDS = float(SECONDS)
+KEY = "dev-key"
+DIMS = 768
+DOCUMENTED = {200, 429, 503, 507, 413}
+FINAL = {507, 413}
+
+
+def call(method, path, body=None, timeout=60, named=None):
+    headers = {"authorization": "Bearer " + KEY, "content-type": "application/json"}
+    # Every write is named, the same name on every try, as the client does.
+    if named:
+        headers["x-vellev-request"] = named
+    req = urllib.request.Request(BASE + path, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read(), r.headers
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), e.headers
+
+
+WORDS = [f"w{i}" for i in range(20000)]
+
+
+def text(rng):
+    return " ".join(rng.choice(WORDS) for _ in range(110))
+
+
+def vector(rng):
+    return base64.b64encode(struct.pack(f"<{DIMS}f", *(rng.uniform(-1, 1) for _ in range(DIMS)))).decode()
+
+
+# Everything sent follows from this seed, so verify makes the same rows again.
+rng = random.Random(1)
+ROWS = [(text(rng), vector(rng)) for _ in range(1000)]
+# Row bodies made once; only ids differ between requests.
+POOL = [json.dumps({"body": t}) + ',"vector":"' + v + '"' for t, v in ROWS]
+QUERY = vector(rng)
+EMB_TEXTS = [text(rng) for _ in range(8)]
+
+
+def uid(tenant, n):
+    return f"{tenant:08x}-0000-4000-8000-{n:012x}"
+
+
+def upsert(tenant, n, properties):
+    return '{"op":"upsert","collection":"docs","id":"%s","properties":%s}' % (uid(tenant, n), properties)
+
+
+def batch(tenant, start, count):
+    changes = ",".join(upsert(tenant, n, POOL[n % len(POOL)]) for n in range(start, start + count))
+    return ('{"changes":[' + changes + ']}').encode()
+
+
+SCHEMA = {"name": "docs", "properties": [{"name": "body", "data_type": "text", "searchable": True}],
+          "embedding": {"provider": "none", "model": "client", "dimensions": DIMS}}
+
+
+def pages(name):
+    """Every row the collection holds, vector included."""
+    after = None
+    while True:
+        ask = {"limit": 1000, "vectors": True, "vector_format": "base64", **({"after": after} if after else {})}
+        for _ in range(600):
+            status, body, headers = call("POST", f"/v1/tenants/{name}/collections/docs/list", json.dumps(ask).encode(), 600)
+            if status not in (429, 503):
+                break
+            time.sleep(float(headers.get("retry-after") or 1))
+        assert status == 200, (status, body[:300])
+        answer = json.loads(body)
+        yield from answer["objects"]
+        after = answer.get("next")
+        if not after:
+            return
+
+
+def floats(b64):
+    a = array.array("f")
+    a.frombytes(base64.b64decode(b64))
+    return a
+
+
+def same_vector(held, sent):
+    """The same bits, or the same direction where the store keeps unit length."""
+    if held == sent:
+        return True
+    a, b = floats(held or ""), floats(sent)
+    if len(a) != len(b):
+        return False
+    la, lb = math.sqrt(sum(x * x for x in a)), math.sqrt(sum(x * x for x in b))
+    return la > 0 and lb > 0 and all(abs(x / la - y / lb) < 1e-5 for x, y in zip(a, b))
+
+
+def numbers(spans):
+    return {i for start, n in spans for i in range(start, start + n)}
+
+
+if mode == "verify":
+    state = json.load(open(OUT))
+    bad = 0
+    for name, acked_spans in state["acked"].items():
+        t = int(name[1:])
+        # Every batch of a run holds the same number of rows, so a row's batch
+        # is found by its number without listing every number sent.
+        spans = acked_spans + state["refused"][name] + state["unknown"][name]
+        per = spans[0][1] if spans else 1
+        kind = {first: "refused" for first, _ in state["refused"][name]}
+        kind.update({first: "unknown" for first, _ in state["unknown"][name]})
+        kind.update({first: "acked" for first, _ in acked_spans})
+        acked = sum(c for _, c in acked_spans)
+        unknown = sum(c for _, c in state["unknown"][name])
+        seen = set()
+        acked_held = unknown_held = wrong = refused_held = unsent = 0
+        for row in pages(name):
+            i = int(row["id"][-12:], 16)
+            was = kind.get(i - i % per)
+            if was is None or row["id"] != uid(t, i) or i in seen:
+                unsent += 1
+                continue
+            seen.add(i)
+            words, sent = ROWS[i % len(ROWS)]
+            if row["properties"] != {"body": words} or not same_vector(row.get("vector_base64"), sent):
+                wrong += 1
+            acked_held += was == "acked"
+            unknown_held += was == "unknown"
+            refused_held += was == "refused"
+        missing = acked - acked_held
+        print(f"{name}: acked {acked} held {len(seen) + unsent} missing {missing} wrong {wrong} "
+              f"refused_yet_held {refused_held} never_sent_yet_held {unsent} "
+              f"unanswered {unknown} of which held {unknown_held}", flush=True)
+        bad += missing + wrong + refused_held + unsent
+    # The embedding tenant writes the same eight ids over and over, a number in
+    # front of each text: each holds the last acknowledged write or a later one.
+    emb = state["emb"]
+    held = {row["id"]: row for row in pages("emb")}
+    missing = wrong = 0
+    for i, words in enumerate(EMB_TEXTS):
+        row = held.get(uid(9, i))
+        if row is None:
+            missing += 1
+            continue
+        first, _, rest = row["properties"].get("body", "").partition(" ")
+        number_ok = first.isdigit() and emb["acked"] <= int(first) <= emb["sent"] if emb["acked"] else True
+        if not (rest == words if emb["acked"] else row["properties"]["body"] == words) or not number_ok or not row.get("vector_base64"):
+            wrong += 1
+    print(f"emb: held {len(held)} missing {missing} wrong {wrong}", flush=True)
+    bad += missing + wrong
+    print("VERIFY", "FAILED" if bad else "OK")
+    sys.exit(1 if bad else 0)
+
+if mode in ("drop", "alter"):
+    state = json.load(open(OUT))
+    start, _ = state["acked"]["t1"][0 if mode == "drop" else -1]
+    if mode == "drop":
+        change = '{"op":"delete","collection":"docs","id":"%s"}' % uid(1, start)
+    else:
+        words, sent = ROWS[start % len(ROWS)]
+        change = upsert(1, start, json.dumps({"body": words + " altered"}) + ',"vector":"' + sent + '"')
+    status, reply, _ = call("POST", "/v1/tenants/t1/changes", ('{"changes":[' + change + ']}').encode(), 600, str(uuid.uuid4()))
+    print(mode, uid(1, start), status, reply[:200])
+    sys.exit(0 if status == 200 else 1)
+
+tenants, per_request, pause, search_rate = {
+    "burst": (3, 250, 0.0, 5), "steady": (3, 250, 250 * 3 / 860, 5), "production": (1, 100, 1.0, 20)}[mode]
+limit = {"production": 64000, "steady": 280000 // 3}.get(mode)
+
+for t in range(1, tenants + 1):
+    assert call("PUT", f"/v1/tenants/t{t}")[0] < 300
+    s, b, _ = call("PUT", f"/v1/tenants/t{t}/collections/docs", json.dumps(SCHEMA).encode())
+    assert s < 300, b
+assert call("PUT", "/v1/tenants/emb")[0] < 300
+local = dict(SCHEMA, embedding={"provider": "local", "model": "BAAI/bge-base-en-v1.5", "dimensions": DIMS, "properties": ["body"]})
+s, b, _ = call("PUT", "/v1/tenants/emb/collections/docs", json.dumps(local).encode())
+assert s < 300, b
+EMB = ('{"changes":[' + ",".join(upsert(9, i, json.dumps({"body": w})) for i, w in enumerate(EMB_TEXTS)) + ']}').encode()
+# The model is fetched and loaded before the clock starts.
+for _ in range(60):
+    s, b, _ = call("POST", "/v1/tenants/emb/changes", EMB, 600, str(uuid.uuid4()))
+    if s == 200:
+        break
+    print("warming", s, b[:200])
+    time.sleep(2)
+assert s == 200, "the model never answered"
+
+stop = threading.Event()
+done = threading.Event()
+lock = threading.Lock()
+names = [f"t{t}" for t in range(1, tenants + 1)]
+acked = {n: [] for n in names}
+refused = {n: [] for n in names}
+unknown = {n: [] for n in names}
+emb = {"acked": 0, "sent": 0}
+status_counts = {"write": {}, "search": {}, "embed": {}}
+lost = {"write_no_reply": 0, "write_sent_again_after_no_reply": 0, "search_no_reply": 0, "embed_no_reply": 0}
+events = []
+latency, search_latency = [], []
+ended = []
+
+
+def counted(kind, status):
+    with lock:
+        status_counts[kind][str(status)] = status_counts[kind].get(str(status), 0) + 1
+
+
+def writer(t):
+    name, n, named, no_reply = f"t{t}", 0, None, False
+    while not stop.is_set() and (limit is None or n < limit):
+        if named is None:
+            named, no_reply = str(uuid.uuid4()), False
+        elif no_reply:
+            with lock:
+                lost["write_sent_again_after_no_reply"] += 1
+        body = batch(t, n, per_request)
+        began = time.time()
+        try:
+            status, reply, headers = call("POST", f"/v1/tenants/{name}/changes", body, named=named)
+        except (OSError, http.client.HTTPException) as e:
+            no_reply = True
+            with lock:
+                lost["write_no_reply"] += 1
+                events.append({"at": began, "tenant": name, "first_row": n, "waited": round(time.time() - began, 2), "error": repr(e)[:200]})
+            time.sleep(0.5)
+            continue
+        counted("write", status)
+        took = time.time() - began
+        if status == 200 or status in FINAL:
+            if status == 200:
+                acked[name].append((n, per_request))
+                latency.append(took)
+            else:
+                refused[name].append((n, per_request))
+            n += per_request
+            named = None
+            stop.wait(max(0, pause - (time.time() - began)))
+        elif status in (429, 503):
+            stop.wait(float(headers.get("retry-after") or 1))
+        else:
+            print("write", status, reply[:200], flush=True)
+            stop.wait(1)
+    if named is not None:
+        unknown[name].append((n, per_request))
+    ended.append(time.time())
+
+
+def searcher():
+    body = ('{"text":"w1 w2 w3","vector":"%s","limit":10}' % QUERY).encode()
+    i = 0
+    while not stop.is_set():
+        i += 1
+        began = time.time()
+        try:
+            status, _, _ = call("POST", f"/v1/tenants/t{i % tenants + 1}/collections/docs/hybrid", body)
+            counted("search", status)
+            if status == 200:
+                search_latency.append(time.time() - began)
+        except (OSError, http.client.HTTPException):
+            lost["search_no_reply"] += 1
+        stop.wait(max(0, 1 / search_rate - (time.time() - began)))
+
+
+def embedder():
+    n = 0
+    while not stop.is_set():
+        n += 1
+        # New text each time, or nothing is embedded.
+        body = EMB.replace(b'"body": "', b'"body": "%d ' % n)
+        assert body != EMB
+        emb["sent"] = n
+        try:
+            s, _, _ = call("POST", "/v1/tenants/emb/changes", body, named=str(uuid.uuid4()))
+            counted("embed", s)
+            if s == 200:
+                emb["acked"] = n
+            else:
+                stop.wait(1)
+        except (OSError, http.client.HTTPException):
+            lost["embed_no_reply"] += 1
+            stop.wait(1)
+
+
+samples = []
+
+
+def sample():
+    began = time.time()
+    keep = ("unflushed", "memory", "writes_", "flush_build", "resident", "hard_line", "merge", "segment", "cache", "allocator", "tenants")
+    while not done.is_set():
+        row = {"t": round(time.time() - began, 1)}
+        try:
+            with urllib.request.urlopen(METRICS + "/metrics", timeout=2) as r:
+                for line in r.read().decode().splitlines():
+                    if not line.startswith("#") and any(k in line for k in keep) and "_bucket" not in line:
+                        key, value = line.rsplit(" ", 1)
+                        row[key.removeprefix("vellev_")] = float(value)
+        except (OSError, http.client.HTTPException):
+            pass
+        got = subprocess.run(["docker", "exec", CONTAINER, "cat", "/sys/fs/cgroup/memory.stat"], capture_output=True, text=True)
+        for line in got.stdout.splitlines():
+            if line.split()[0] in ("anon", "file", "file_dirty", "file_mapped", "kernel"):
+                row["cg_" + line.split()[0]] = int(line.split()[1])
+        samples.append(row)
+        if subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER], capture_output=True, text=True).stdout.strip() != "true":
+            print("CONTAINER STOPPED at", row["t"], flush=True)
+            stop.set()
+            done.set()
+        done.wait(1)
+
+
+writers = [threading.Thread(target=writer, args=(t,)) for t in range(1, tenants + 1)]
+others = [threading.Thread(target=f) for f in (searcher, embedder, sample)]
+began = time.time()
+for th in writers + others:
+    th.start()
+while time.time() - began < SECONDS and not stop.is_set() and any(w.is_alive() for w in writers):
+    time.sleep(0.5)
+took = time.time() - began
+stop.set()
+for th in writers:
+    th.join()
+done.set()
+for th in others:
+    th.join()
+writing = max(ended) - began
+
+
+def pct(values, p):
+    values = sorted(values)
+    return values[int(p * (len(values) - 1))] if values else None
+
+
+rows = {n: sum(c for _, c in spans) for n, spans in acked.items()}
+peak = max((s.get("cg_anon", 0) for s in samples), default=0) >> 20
+undocumented = {k: {s: c for s, c in v.items() if int(s) not in DOCUMENTED} for k, v in status_counts.items()}
+summary = {
+    "mode": mode, "took": took, "rows": sum(rows.values()), "rows_per_s": sum(rows.values()) / writing,
+    "planned_per_tenant": limit, "rows_per_tenant": rows, "peak_anon_mib": peak,
+    "statuses": status_counts, "lost": lost,
+    "write_p50": pct(latency, .5), "write_p99": pct(latency, .99),
+    "search_p50": pct(search_latency, .5), "search_p99": pct(search_latency, .99),
+}
+json.dump({"acked": acked, "refused": refused, "unknown": unknown, "emb": emb, "events": events, "samples": samples}, open(OUT, "w"))
+json.dump(summary, open(OUT.removesuffix(".json") + ".sum.json", "w"))
+print("SUMMARY", json.dumps(summary), flush=True)
+# A status nobody documented, or a load that never searched or embedded.
+if any(undocumented.values()) or not search_latency or not emb["acked"]:
+    print("LOAD FAILED", json.dumps(undocumented), "searches", len(search_latency), "embeds", emb["acked"])
+    sys.exit(3)
