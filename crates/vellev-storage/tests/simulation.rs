@@ -214,9 +214,11 @@ struct Faults {
 }
 
 /// A store that fails on command and records every file it was ever given,
-/// deleted since or not, so a second write to one key is noticed. Whoever
-/// asks anything of it waits a moment for the answer, as of any store, so
-/// that what is done at once takes turns.
+/// deleted since or not, so a second write to one key is noticed: one is
+/// let be only where it is another try of the put of a head file (see
+/// [`SimBlobs::note_written`]). Whoever asks anything of it waits a moment
+/// for the answer, as of any store, so that what is done at once takes
+/// turns.
 #[derive(Debug)]
 struct SimBlobs {
     clean: Arc<dyn Blobs>,
@@ -263,6 +265,8 @@ struct SimBlobs {
     /// position as it was when it was last asked.
     record: Arc<Mutex<Option<u64>>>,
     asked_under: Mutex<BTreeMap<String, Option<u64>>>,
+    /// The key of every head the coordinator has recorded.
+    named: Arc<Mutex<BTreeSet<String>>>,
     /// Whether a checkpoint's next uploads are to wait, and where:
     /// `waiting` is told when they do, and they go on once `resumed` is.
     pausing: Mutex<Option<Pause>>,
@@ -317,10 +321,42 @@ const WINDOW: usize = 6;
 const GRACE: usize = WINDOW + 2;
 
 impl SimBlobs {
-    async fn land(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
-        if !self.written.lock().unwrap().insert(key.to_string()) {
+    /// Note that `bytes` are written under `key`, and, if a file was
+    /// written there before, whether that is a second write.
+    ///
+    /// A writer puts a head file again, under the same key, while the store
+    /// fails it (DW-1170). Such a try is let be only if its bytes are the
+    /// ones first written, no head has ever named the key, and no delete of
+    /// it was ever asked for.
+    ///
+    /// `late` is a request the store makes after whoever sent it gave it
+    /// up. A later try has then written the key already, and may have had
+    /// it committed, and a clean may have asked for its delete or made it.
+    /// The late one is let be if its bytes are the ones first written,
+    /// whatever became of the key since. A head that names it loads as it
+    /// did. A file put back after its delete is one no head needs, young
+    /// and under an old position, which a clean walks past (DW-681) and
+    /// deletes once it is old.
+    fn note_written(&self, key: &str, bytes: &Bytes, late: bool) {
+        if self.written.lock().unwrap().insert(key.to_string()) {
+            return;
+        }
+        let head = key.ends_with(".log") || key.ends_with(".manifest");
+        let same = self.shadow.lock().unwrap().get(key) == Some(bytes);
+        let unused = !self.named.lock().unwrap().contains(key)
+            && !self.asked_under.lock().unwrap().contains_key(key);
+        if !(head && same && (late || unused)) {
             self.rewritten.lock().unwrap().push(key.to_string());
         }
+    }
+
+    async fn land(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.note_written(key, &bytes, false);
+        self.store_landed(key, bytes).await
+    }
+
+    /// Store what was noted written under `key`.
+    async fn store_landed(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         {
             let mut landed = self.landed.lock().unwrap();
             let before = landed.len();
@@ -350,7 +386,8 @@ impl SimBlobs {
     async fn deliver_delayed(&self) {
         let delayed = std::mem::take(&mut *self.delayed.lock().unwrap());
         for (key, bytes) in delayed {
-            self.land(&key, bytes).await.unwrap();
+            self.note_written(&key, &bytes, true);
+            self.store_landed(&key, bytes).await.unwrap();
         }
     }
 
@@ -1203,6 +1240,8 @@ struct SimCoordinator {
     /// The record of what cleans deleted below, as the store sees it when
     /// each delete is asked for.
     record: Arc<Mutex<Option<u64>>>,
+    /// The key of every head recorded, as the store sees it.
+    named: Arc<Mutex<BTreeSet<String>>>,
     /// Every record a clean asked for, and whether it was made.
     records: Mutex<Vec<(Cleaned, bool)>>,
     /// What the coordinator answers a reading of the record with instead
@@ -1293,6 +1332,9 @@ impl Coordinator for SimCoordinator {
                 self.recorded.fetch_add(1, Ordering::SeqCst);
                 let restores = usize::from(commit.restore.is_some());
                 self.restores.fetch_add(restores, Ordering::SeqCst);
+                if let Some(key) = &commit.manifest {
+                    self.named.lock().unwrap().insert(key.0.clone());
+                }
                 let mut heads = self.heads.lock().unwrap();
                 let newest = heads.last().map(|head: &Head| head.position);
                 if let Some(key) = commit
@@ -2527,6 +2569,7 @@ impl World {
         let faults = Arc::new(Mutex::new(Faults::default()));
         let sent = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::new(Mutex::new(None));
+        let named = Arc::new(Mutex::new(BTreeSet::new()));
         let coordinator = Arc::new(SimCoordinator {
             clean: cluster.coordinator.clone(),
             clock: cluster.clock.clone(),
@@ -2538,6 +2581,7 @@ impl World {
             unfenced: Mutex::default(),
             sent: sent.clone(),
             record: record.clone(),
+            named: named.clone(),
             records: Mutex::default(),
             answering: Mutex::default(),
             above_cap: Mutex::default(),
@@ -2564,6 +2608,7 @@ impl World {
             sent,
             record,
             asked_under: Mutex::default(),
+            named,
             pausing: Mutex::default(),
             waiting: tokio::sync::Notify::new(),
             resumed: tokio::sync::Notify::new(),
@@ -4560,7 +4605,8 @@ impl World {
     /// are every head a restore may go to and some more. A clean with no
     /// grace, which no node makes, was to keep only the newest.
     ///
-    /// A file once written is never written again, so a head that loaded
+    /// A file once written is never written again with other bytes, so a
+    /// head that loaded
     /// loads until the store deletes something: each is loaded when it is
     /// first seen and again whenever a delete has been made since. The
     /// newest is `committed`, read already as the truth.
@@ -5378,6 +5424,59 @@ fn the_store_holds_a_delete_it_gave_up_and_makes_it_later() {
             blobs.clean.get("held").await.is_err() && blobs.clean.get("dropped").await.is_err()
         );
         assert_eq!(blobs.deliver_held_deletes().await, (0, 0));
+    });
+}
+
+/// What `SimBlobs::note_written` lets be, and what it still takes for a
+/// second write (DW-1170).
+#[test]
+fn a_head_file_put_again_is_let_be_only_as_another_try_of_its_put() {
+    paused().block_on(async {
+        let world = World::new(None).await;
+        let blobs = &world.blobs;
+        let first = || Bytes::from_static(b"A");
+        let other = || Bytes::from_static(b"B");
+        let caught = || std::mem::take(&mut *blobs.rewritten.lock().unwrap());
+        let name = |key: &str| blobs.named.lock().unwrap().insert(key.to_string());
+        assert!(caught().is_empty());
+
+        // The same bytes, under a key no head named and no delete asked for.
+        blobs.put("again.log", first()).await.unwrap();
+        blobs.put("again.log", first()).await.unwrap();
+        assert!(caught().is_empty());
+        // Other bytes.
+        blobs.put("again.log", other()).await.unwrap();
+        assert_eq!(caught(), ["again.log"]);
+        // A key a head has named.
+        blobs.put("named.manifest", first()).await.unwrap();
+        name("named.manifest");
+        blobs.put("named.manifest", first()).await.unwrap();
+        assert_eq!(caught(), ["named.manifest"]);
+        // A key whose delete was asked for.
+        blobs.put("gone.log", first()).await.unwrap();
+        blobs.delete("gone.log").await.unwrap();
+        blobs.put("gone.log", first()).await.unwrap();
+        assert_eq!(caught(), ["gone.log"]);
+        // A file that is no head file, which is put once.
+        blobs.put("once.segment", first()).await.unwrap();
+        blobs.put("once.segment", first()).await.unwrap();
+        assert_eq!(caught(), ["once.segment"]);
+
+        // A try given up that lands after the next was committed and its
+        // delete made, and one that does so with other bytes.
+        for (key, late, found) in [
+            ("late.log", first(), vec![]),
+            ("other.log", other(), vec!["other.log".to_string()]),
+        ] {
+            let delay = PutFault::Delay;
+            blobs.faults.lock().unwrap().puts.push_back(delay);
+            assert!(blobs.put(key, late).await.is_err());
+            blobs.put(key, first()).await.unwrap();
+            name(key);
+            blobs.delete(key).await.unwrap();
+            blobs.deliver_delayed().await;
+            assert_eq!(caught(), found);
+        }
     });
 }
 
@@ -6319,11 +6418,12 @@ fn a_chain_manifest_lost_above_what_was_recorded_fails_the_clean_and_deletes_not
 }
 
 /// DW-681 trigger A, a put that lands late, with one grace throughout. A
-/// writer's put of a log is given up and the writer closed; the next
-/// writes, flushes, writes and flushes; fourteen hours on a clean deletes
-/// below the newest checkpoint, the one before it among them. Then the
-/// put lands, young and under an old position, and the next clean walks
-/// past the newest checkpoint to the one deleted. On a node the put would
+/// writer's first try to put a log is given up and its next lands
+/// (DW-1170); then it writes, flushes, writes and flushes; fourteen hours
+/// on a clean deletes below the newest checkpoint, the one before it and
+/// that log among them. Then the first try lands, young and under an old
+/// position, and the next clean walks past the newest checkpoint to the
+/// one deleted. On a node the put would
 /// have to land more than a grace late, past what `LANDED_AFTER` allows;
 /// a caller of `Writer::clean` with a short grace meets it.
 #[test]
