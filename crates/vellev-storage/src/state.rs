@@ -2235,6 +2235,11 @@ pub(crate) fn indexed_stopping<'a>(
     on: OnPool<'_>,
 ) -> Option<Indexed> {
     use rayon::prelude::*;
+    use vellev_index::text::probe;
+    // DW-1052 scratch: which form this build leaves the text in, read once.
+    let way = probe::way();
+    probe::decoded_segment(rows.len());
+    let mut direct: HashMap<CollectionId, probe::Builder> = HashMap::new();
     let threads = Threads::default();
     let asked = |row: usize| {
         row.is_multiple_of(ROWS_BETWEEN_ASKING) && stopping.stopped(MergeStage::Indexing)
@@ -2295,10 +2300,15 @@ pub(crate) fn indexed_stopping<'a>(
                         }
                         if let Some(tokenized) = tokenized {
                             held -= 1;
-                            texts
-                                .entry(*collection)
-                                .or_default()
-                                .insert_tokenized(row as u32, tokenized);
+                            if way == probe::Way::Direct {
+                                let builder = direct.entry(*collection).or_default();
+                                builder.push(row as u32, tokenized);
+                            } else {
+                                texts
+                                    .entry(*collection)
+                                    .or_default()
+                                    .insert_tokenized(row as u32, tokenized);
+                            }
                         }
                     }
                 },
@@ -2310,6 +2320,17 @@ pub(crate) fn indexed_stopping<'a>(
     }
     for (collection, text) in texts {
         indexes.entry(collection).or_default().text = text;
+    }
+    // DW-1052 scratch: the compact forms, walked as the estimate walks.
+    let mut tokens = vec![0; rows.len().div_ceil(ROWS_IN_BLOCK)];
+    for (collection, builder) in direct {
+        let text = builder.finish(ROWS_IN_BLOCK, &mut tokens);
+        indexes.entry(collection).or_default().text = text;
+    }
+    if way == probe::Way::Convert {
+        for index in indexes.values_mut() {
+            probe::convert(&mut index.text, ROWS_IN_BLOCK, &mut tokens);
+        }
     }
     let stop = stopping.stop();
     for (collection, vectors) in vectors.iter().filter(|(_, v)| v.len() > SHORTLIST_ABOVE) {

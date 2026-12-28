@@ -11,6 +11,10 @@ use vellev_core::{Bm25, Collection, Object, Value};
 
 use crate::heap;
 
+/// DW-1052 scratch, not for main.
+#[path = "text_probe.rs"]
+pub mod probe;
+
 /// The words too common to be worth matching on, in the list Lucene and the
 /// engines built on it use for English. Sorted, to be searched.
 const STOPWORDS: [&str; 33] = [

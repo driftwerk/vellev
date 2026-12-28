@@ -1,0 +1,28 @@
+# DW-1052 scratch, not for main.
+name: DW-1052 compact forms
+
+on:
+  push:
+    branches: [dw-1052-index-size]
+    paths:
+      - .github/workflows/dw-1052-compact.yml
+      - crates/vellev-storage/tests/compact_forms.rs
+      - crates/vellev-storage/src/state.rs
+      - crates/vellev-index/src/text.rs
+      - crates/vellev-index/src/text_probe.rs
+
+permissions:
+  contents: read
+
+jobs:
+  compact:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo test -p vellev-storage --release --locked --test compact_forms --no-run
+      - run: |
+          set -o pipefail
+          taskset -c 0-2 cargo test -p vellev-storage --release --locked --test compact_forms -- --nocapture | tee "$RUNNER_TEMP/test.log"
+          # Fails unless exactly one test ran.
+          grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$RUNNER_TEMP/test.log"
