@@ -1,22 +1,28 @@
 //! DW-1052 scratch, not for main: what the text index of the steady load takes.
 //!
-//! The choices below were written before any figure was seen. The limits do
-//! not change after.
+//! These rules were set by Desk at about 20:45 UTC on 2026-12-28, before any
+//! figure of this test was seen. They do not change after.
 //!
-//! What the limits are held to: the bytes counted at the allocator
-//! (`measured`), not `TextIndex::resident()` (`estimate`), which is worked out
-//! from capacities and is printed beside it. Counted bytes are jemalloc's
-//! size classes; fragmentation and pages not yet given back are not in them.
+//! Judged: the bytes counted at the allocator (`measured`) for three
+//! tenants, in MiB, unscaled. 5 segments a tenant against the 407 MiB
+//! unnamed in the saved steady run new-1, and 11 against the 498 MiB
+//! unnamed in old-1:
+//!  - both within 15%: the text index is the main part;
+//!  - both under 225: the explanation is wrong;
+//!  - anything else: partial.
 //!
-//! Which segment count: none is picked. The saved steady runs do not show how
-//! many segments a tenant had: their summaries and node log lines record no
-//! flush or segment count. So the three totals are read together:
-//!  - under 350 MiB in all three: the text index is not the whole of the
-//!    unnamed 450 to 500 MiB;
-//!  - 450 MiB or more in all three: big enough to account for it, which does
-//!    not prove what a node holds;
-//!  - under 225 MiB in any: the floor of 235 MiB reckoned on paper is wrong;
-//!  - otherwise: no answer at that limit.
+//! `TextIndex::resident()` (`estimate`) is printed beside it, and so is each
+//! measured figure scaled to the rows its run held (278,750 and 265,750 of
+//! 280,500), for information only. So is one uneven layout, which does not
+//! count towards the verdict.
+//!
+//! The segment counts came from Desk, which read the saved samples; this
+//! session has not: `segments{index="plain"}` ends at 16 in new-1 and 34 in
+//! old-1, for all tenants together, so about 5 and 11 each. The unnamed and
+//! row figures came from Desk too.
+//!
+//! Counted bytes are jemalloc's size classes; fragmentation and pages not yet
+//! given back are not in them.
 //!
 //! An index loaded from storage is not measured apart: vellev-index cannot
 //! write a `TextIndex` or read one back. A node saves no text index, and
@@ -65,6 +71,52 @@ static COUNTING: Counting = Counting;
 const ROWS: usize = 93_500;
 const TENANTS: f64 = 3.0;
 
+/// Builds one tenant's segments of `sizes` rows, prints what the three
+/// tenants' come to, and returns the measured MiB.
+fn three_tenants(layout: &str, sizes: &[usize], collection: &Collection, texts: &[String]) -> f64 {
+    assert_eq!(sizes.iter().sum::<usize>(), ROWS, "{layout}");
+    let mut kept = Vec::with_capacity(sizes.len());
+    let (mut measured, mut estimate, mut postings) = (0isize, 0usize, 0usize);
+    let mut first = 0;
+    for &size in sizes {
+        let before = HELD.with(Cell::get);
+        let mut index = TextIndex::default();
+        for row in first..first + size {
+            let body = Value::Text(texts[row % texts.len()].clone());
+            let object = Object {
+                id: ObjectId(uuid::Uuid::nil()),
+                properties: [("body".to_string(), body)].into(),
+                vector: None,
+            };
+            index.insert(collection, (row - first) as u32, &object);
+        }
+        // The rows made above are gone again: what is left is the index.
+        measured += HELD.with(Cell::get) - before;
+        estimate += index.resident();
+        postings += index.tallies().map(|tally| tally.holders).sum::<usize>();
+        kept.push(index);
+        first += size;
+    }
+    let mib = |bytes: f64| TENANTS * bytes / f64::from(1 << 20);
+    let measured = mib(measured as f64);
+    println!(
+        "layout={layout} segments={} postings_one_tenant={postings} \
+         three_tenants_measured_mib={measured:.1} three_tenants_estimate_mib={:.1}",
+        kept.len(),
+        mib(estimate as f64)
+    );
+    measured
+}
+
+/// `ROWS` in `segments` of one size, the last taking what is left.
+fn even(segments: usize) -> Vec<usize> {
+    let each = ROWS.div_ceil(segments);
+    (0..ROWS)
+        .step_by(each)
+        .map(|first| each.min(ROWS - first))
+        .collect()
+}
+
 #[test]
 fn the_text_index_of_the_steady_load() {
     let mut collection: Collection = serde_json::from_value(serde_json::json!({
@@ -85,38 +137,28 @@ fn the_text_index_of_the_steady_load() {
         .map(|_| (0..110).map(|_| word()).collect::<Vec<_>>().join(" "))
         .collect();
 
-    for segments in [1, 8, 32] {
-        let each = ROWS.div_ceil(segments);
-        let mut kept = Vec::with_capacity(segments);
-        let (mut measured, mut estimate, mut postings) = (0isize, 0usize, 0usize);
-        for first in (0..ROWS).step_by(each) {
-            let before = HELD.with(Cell::get);
-            let mut index = TextIndex::default();
-            for row in first..ROWS.min(first + each) {
-                let body = Value::Text(texts[row % texts.len()].clone());
-                let object = Object {
-                    id: ObjectId(uuid::Uuid::nil()),
-                    properties: [("body".to_string(), body)].into(),
-                    vector: None,
-                };
-                index.insert(&collection, (row - first) as u32, &object);
-            }
-            // The rows made above are gone again: what is left is the index.
-            measured += HELD.with(Cell::get) - before;
-            estimate += index.resident();
-            postings += index.tallies().map(|tally| tally.holders).sum::<usize>();
-            kept.push(index);
-        }
-        let mib = |bytes: f64| bytes / f64::from(1 << 20);
-        let measured = mib(measured as f64);
-        let estimate = mib(estimate as f64);
-        println!(
-            "segments={segments} built={} postings={postings} \
-             one_tenant_measured_mib={measured:.1} one_tenant_estimate_mib={estimate:.1} \
-             three_tenants_measured_mib={:.1} three_tenants_estimate_mib={:.1}",
-            kept.len(),
-            TENANTS * measured,
-            TENANTS * estimate
-        );
-    }
+    let five = three_tenants("even", &even(5), &collection, &texts);
+    let eleven = three_tenants("even", &even(11), &collection, &texts);
+    // Reported only.
+    let uneven = [
+        40_000, 25_000, 15_000, 3_000, 2_700, 2_400, 2_100, 1_800, 1_500,
+    ];
+    three_tenants("uneven", &uneven, &collection, &texts);
+
+    // For information only.
+    println!(
+        "scaled_to_rows_held: segments_5={:.1} segments_11={:.1}",
+        five * 278_750.0 / 280_500.0,
+        eleven * 265_750.0 / 280_500.0
+    );
+
+    let within = |mib: f64, of: f64| (mib - of).abs() <= 0.15 * of;
+    let verdict = if within(five, 407.0) && within(eleven, 498.0) {
+        "the text index is the main part"
+    } else if five < 225.0 && eleven < 225.0 {
+        "the explanation is wrong"
+    } else {
+        "partial"
+    };
+    println!("verdict: {verdict}");
 }
