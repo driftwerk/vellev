@@ -40,9 +40,14 @@ For each of throttle10 and throttle30, every run of `change`: not killed for
 memory in any phase, running when the load ends, peak under the line, and every
 acknowledged write read back. Every kill is reported, on either build.
 
-line60 is not held to the memory figure. It passes if no run of `change` is
-killed or loses an acknowledged write, and at least one of them met the point
-below; if none did, it is not a pass.
+line60 is not held to the 1,741 MiB figure. It passes if no run of `change` is
+killed or loses an acknowledged write, every run of `change` has a load peak of
+anon less than 307 MiB over its own line (60%, about 1,229 MiB), and at least
+one of them met the point below; if none did, it is not a pass, and the pull
+request is not cleared on that fault whatever the other two arms say. 307 MiB is
+the room the real line leaves under the 2 GiB limit; a line at 60% leaves about
+819 MiB, so a run could live through it and still be killed at the real line.
+The same figure is recorded for `main`, where it judges nothing.
 
 ## A run proves nothing, and the arm is not a pass, if
 
@@ -64,10 +69,15 @@ The same holds for runs of `main`.
 A merge stopped at the memory line, then its tenant let go. Nothing forces it
 in throttle10 and throttle30: a run reaches it if its memory climbs to the line
 with a merge planned. line60 lowers the line with the node's own setting
-(`VELLEV_MEMORY_HARD_LINE_PERCENT`), no patch, so that it is met sooner. Every
-run says whether both `at the memory line: a merge is stopped` and `let go of a
-tenant at the memory line` were logged. If none did, the point was not tested,
-and the report says so.
+(`VELLEV_MEMORY_HARD_LINE_PERCENT`), no patch, so that it is met sooner.
+
+A run reached it only if `at the memory line: a merge is stopped` is followed by
+`let go of a tenant at the memory line`, both logged while the load is running:
+not during the row check, and not after a restart. The first line names no
+tenant, so the two are matched by order and time, not by tenant. Each run also
+says whether that happened while the throttle was on or within 15 s after it
+ended; that is reported and decides nothing. If no run reached it, the point was
+not tested, and the report says so.
 
 ## Kills and rows
 

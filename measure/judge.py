@@ -3,15 +3,28 @@
 judge.py record FILE key=value...
 judge.py table OUT ARM RUNS_PER_BUILD : the verdict; exit 0 pass, 1 fail, 2 not a pass
 """
-import glob, json, os, re, sys
+import datetime, glob, json, os, re, sys
 
-# As the node's own line: MemoryFiles::hard_line, 85% of a 2 GiB memory.max.
 LIMIT = 2 << 30
-PASS_LINE = LIMIT // 100 * 85 + LIMIT % 100 * 85 // 100
+
+
+def node_line(percent):
+    """As the node works its own line out of memory.max (MemoryFiles::hard_line)."""
+    return LIMIT // 100 * percent + LIMIT % 100 * percent // 100
+
+
+PASS_LINE = node_line(85)
+# line60: how far over its own line a run of the change may not go. It is the
+# room the real line leaves under the limit.
+OVER_AT_MOST = 307 << 20
+# How long after the throttle a stop and let-go still count as met under it.
+AFTER_THROTTLE = 15
+STOPPED = "at the memory line: a merge is stopped"
+LET_GO = "let go of a tenant at the memory line"
 LOG_LINES = {
     "put_again": "a head file was not put; trying again",
-    "merge_stopped_at_line": "at the memory line: a merge is stopped",
-    "let_go_at_line": "let go of a tenant at the memory line",
+    "merge_stopped_at_line": STOPPED,
+    "let_go_at_line": LET_GO,
 }
 # One put by the store client is at most 1 + STORE_RETRIES requests, so a key
 # refused this often that then landed, landed on a later try of the node's own.
@@ -36,6 +49,47 @@ def count_logs(out, name):
     return counts
 
 
+def stops_then_let_go(path, began, ended):
+    """(stopped at, let go at) for each stop followed by a let-go, both logged
+    between began and ended. The stop's line names no tenant: the two are
+    matched by order and time, not by tenant."""
+    events = []
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                stopped = STOPPED in line
+                if not stopped and LET_GO not in line:
+                    continue
+                try:
+                    at = datetime.datetime.fromisoformat(json.loads(line)["timestamp"]).timestamp()
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if began <= at <= ended:
+                    events.append((at, stopped))
+    except OSError:
+        return []
+    pairs, stop = [], None
+    # A stable sort: lines of one instant keep the order they were logged in.
+    for at, stopped in sorted(events, key=lambda event: event[0]):
+        if stopped:
+            stop = at
+        elif stop is not None:
+            pairs.append((stop, at))
+            stop = None
+    return pairs
+
+
+def under_throttle(pairs, windows):
+    """Whether a pair lies within a throttle or the seconds just after it."""
+    return any(on <= stopped and let_go <= off + AFTER_THROTTLE
+               for stopped, let_go in pairs for on, off in windows)
+
+
+def over_line(run, load):
+    """Bytes the load's peak anon went past the run's own line; less than 0 under it."""
+    return load["peak_anon"] - node_line(int(run.get("line", 85)))
+
+
 def judge_run(run, load, proxy, logs):
     """(failures, reasons the run proves nothing) of one run."""
     failed, nothing = [], []
@@ -52,6 +106,9 @@ def judge_run(run, load, proxy, logs):
         nothing.append("rows not checked")
     if not load or load.get("cgroup_samples", 0) < 100:
         nothing.append("no memory samples")
+    elif run.get("arm") == "line60":
+        if over_line(run, load) >= OVER_AT_MOST:
+            failed.append(f"peak anon went {over_line(run, load) / 2**20:.1f} MiB over its line, 307 or more")
     elif load["peak_anon"] >= PASS_LINE:
         failed.append(f"peak anon {load['peak_anon']} at or over the line {PASS_LINE}")
     wanted = float(run.get("throttle", 0))
@@ -90,19 +147,23 @@ def table(out, arm, wanted_runs):
         seen[run.get("build")] += 1
         statuses = load.get("statuses", {}).get("write", {})
         restarts = sum(1 for key in run if re.match("restart_", key))
-        reached = bool(logs["merge_stopped_at_line"] and logs["let_go_at_line"])
+        began = load.get("began", 0)
+        pairs = stops_then_let_go(f"{out}/{name}.node.log", began, began + load.get("took", 0)) if began else []
+        reached = bool(pairs)
         reached_by_change += reached and run.get("build") == "change"
         leases_lost = [v for k, v in load.get("last_metrics", {}).items() if 'change="lost"' in k]
         print(f"{name}: leases lost {leases_lost}, peak anon {load.get('peak_anon', 0) / 2**20:.0f} MiB (line {PASS_LINE / 2**20:.0f}), "
               f"killed {any('oomkilled=true' in str(v) for v in run.values())}, restarts {restarts}, "
               f"rows {run.get('rows')}, acked rows {load.get('rows')}, 429s {statuses.get('429', 0)}, "
               f"write statuses {statuses}, log puts refused {proxy.get('refused_log')}, {logs}, "
-              f"line point reached {reached}")
+              f"line point reached {reached}, under the throttle or {AFTER_THROTTLE} s after "
+              f"{under_throttle(pairs, proxy.get('windows') or [])}")
+        if arm == "line60" and load.get("peak_anon"):
+            print(f"  peak anon over its own line ({node_line(int(run.get('line', 85))) / 2**20:.0f} MiB) by "
+                  f"{over_line(run, load) / 2**20:.1f} MiB")
         # main is what the change is compared with: what it does is reported,
         # and a run of it that proves nothing still spoils the comparison.
-        if run.get("build") == "change" and failed and arm != "line60":
-            verdict = 1
-        elif run.get("build") == "change" and arm == "line60" and any("peak anon" not in f for f in failed):
+        if run.get("build") == "change" and failed:
             verdict = 1
         if nothing and verdict == 0:
             verdict = 2

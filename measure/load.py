@@ -382,7 +382,7 @@ def pct(values, p):
 
 
 summary = {
-    "took": took, "rows": sum(c for spans in acked.values() for _, c in spans),
+    "began": began, "took": took, "rows": sum(c for spans in acked.values() for _, c in spans),
     "batch_bytes": len(batch(1, 0, PER_REQUEST)), "throttle": throttle,
     "peak_anon": max((s.get("cg_anon", 0) for s in cgroup), default=0),
     "peak_current": max((s.get("cg_current", 0) for s in cgroup), default=0),
