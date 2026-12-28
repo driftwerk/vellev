@@ -256,7 +256,11 @@ async fn resolved(
             }
             match low {
                 0 => Err(StorageError::NotShipped {
-                    reason: "nothing was shipped as early as that".into(),
+                    reason:
+                        "no shipped commit is dated at or before that moment: it is before the \
+                             oldest link, or the commit times after a break are behind it, and a \
+                             position can be asked for instead"
+                            .into(),
                 }),
                 low => {
                     // Commits were lost between this one and the next, and
