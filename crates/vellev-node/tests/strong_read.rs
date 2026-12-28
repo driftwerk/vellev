@@ -142,7 +142,8 @@ async fn a_strong_read_held_while_the_lease_moves_returns_what_was_committed_bef
     writer.write(vec![note(2)]).await.unwrap();
 
     let (reached, release) = counting.hold_next_held();
-    let reading = a.reader(&id("acme"), Freshness::Strong);
+    let acme = id("acme");
+    let reading = a.reader(&acme, Freshness::Strong);
     tokio::pin!(reading);
     tokio::select! {
         _ = &mut reading => panic!("the read was not held after the coordinator answered"),
@@ -161,6 +162,7 @@ async fn a_strong_read_held_while_the_lease_moves_returns_what_was_committed_bef
 
     release.notify_one();
     let read = reading.await.unwrap();
+    assert!(!read.follows(), "the writer answered, not a copy");
     assert!(
         read.read(count) >= 2,
         "everything committed before the read arrived"
