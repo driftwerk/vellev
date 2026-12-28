@@ -1266,11 +1266,13 @@ impl Backups {
         let listed = primary.list(&format!("{}/", home.tenant)).await?;
         let present: HashSet<String> = listed.into_iter().map(|listed| listed.key).collect();
         let prefix = home.files();
+        // A partial backup keeps a file under a marked name: the primary is
+        // asked by the name it has it under.
         Ok(unlisted
             .into_iter()
             .filter(|key| {
                 let file = key.strip_prefix(&prefix);
-                !file.is_some_and(|file| present.contains(file))
+                !file.is_some_and(|file| present.contains(lean::original(file)))
             })
             .collect())
     }
