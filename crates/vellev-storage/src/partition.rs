@@ -5215,7 +5215,7 @@ impl Writer {
     /// rewrite has no room and no other merge is made in its place, as a
     /// merge last found. A repair that fits then goes ahead.
     fn reclaim_holds_repairs(&self) -> bool {
-        self.partition.state.reclaiming() && !self.reclaim_short.load(Ordering::SeqCst)
+        self.partition.state.reclaiming()
     }
 
     /// Try no index repair for a while, one having been refused for memory:
