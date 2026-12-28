@@ -2088,9 +2088,6 @@ pub struct Writer {
     index_held_off: std::sync::Mutex<Option<Instant>>,
     /// How many index repair passes in a row have found no room.
     index_short: AtomicU64,
-    /// Whether the rewrite of dead rows had no room when a merge last
-    /// planned, and no other merge was chosen in its place.
-    reclaim_short: AtomicBool,
     /// See [`Self::index_repairs_given_up`].
     index_given_up: AtomicU64,
     /// The segments an index repair leaves as they are, each said once:
@@ -2998,7 +2995,6 @@ impl Writer {
             index_failed: std::sync::Mutex::default(),
             index_held_off: std::sync::Mutex::new(None),
             index_short: AtomicU64::new(0),
-            reclaim_short: AtomicBool::new(false),
             index_given_up: AtomicU64::new(0),
             index_left: std::sync::Mutex::default(),
             flushes_asked: AtomicUsize::new(0),
@@ -5182,7 +5178,7 @@ impl Writer {
         let held = self.restoring.load(Ordering::SeqCst)
             || self.is_primary_lost()
             || self.is_closed()
-            || self.reclaim_holds_repairs()
+            || self.partition.state.reclaiming()
             || self.merges_closed.load(Ordering::SeqCst)
             || self.merges_spared.load(Ordering::SeqCst);
         let now = Instant::now();
@@ -5199,23 +5195,6 @@ impl Writer {
                 && !failed.contains_key(&unindexed.key)
                 && unindexed.peak() <= most
         })
-    }
-
-    /// How many bytes the repair of the oldest segment to repair is reckoned
-    /// to hold at its peak. For tests.
-    #[doc(hidden)]
-    pub fn index_repair_peak(&self) -> Option<usize> {
-        let above = self.merging.clustered_above;
-        let found = self.partition.read(|state| state.unindexed(above));
-        found.first().map(|unindexed| unindexed.peak())
-    }
-
-    /// Whether index repairs wait for dead rows to be cleared: those come
-    /// first, writes being refused until they are, but not while their
-    /// rewrite has no room and no other merge is made in its place, as a
-    /// merge last found. A repair that fits then goes ahead.
-    fn reclaim_holds_repairs(&self) -> bool {
-        self.partition.state.reclaiming() && !self.reclaim_short.load(Ordering::SeqCst)
     }
 
     /// Try no index repair for a while, one having been refused for memory:
@@ -5268,7 +5247,7 @@ impl Writer {
             return Ok(None);
         }
         // Dead rows come first: writes are refused until they are cleared.
-        if self.reclaim_holds_repairs() {
+        if self.partition.state.reclaiming() {
             return Ok(None);
         }
         // Not beside this writer's own merge, which may replace the segment,
@@ -5356,7 +5335,7 @@ impl Writer {
         let merge_was_due = self.partition.figures().merge_due;
         let gives_way = || {
             flush_due()
-                || self.reclaim_holds_repairs()
+                || self.partition.state.reclaiming()
                 || !merge_was_due && self.partition.figures().merge_due
         };
         let Some(build) = self.merge_turn(&stopping, &gives_way, bytes).await? else {
@@ -5364,7 +5343,7 @@ impl Writer {
                 self.wait_after_stopped_repair(&unindexed.key);
             }
             // Its place is not kept for the merge that clears them.
-            if self.reclaim_holds_repairs() {
+            if self.partition.state.reclaiming() {
                 lock(&self.merge_place).take();
             } else if !stopping.is_stopped() {
                 self.place_is_repairs.store(true, Ordering::SeqCst);
@@ -5376,7 +5355,7 @@ impl Writer {
         // Dropped before `unmerging` is, past which the next repair may
         // note its own stop, which is not this one's to clear.
         let stoppable = Stoppable::by(&self.repair_stop, stopping.stop().clone());
-        if self.reclaim_holds_repairs() {
+        if self.partition.state.reclaiming() {
             return Ok(None);
         }
         // A place kept from before may have been asked for fewer bytes.
@@ -5879,8 +5858,6 @@ impl Writer {
                 if reclaiming && merge.is_none() && !passed_over {
                     self.partition.state.stop_reclaiming(state);
                 }
-                let short = reclaiming && merge.is_none() && passed_over;
-                self.reclaim_short.store(short, Ordering::SeqCst);
                 let reckoned = merge.map(|merge| match limited {
                     true => {
                         let above = merging.clustered_above;
@@ -6014,12 +5991,7 @@ impl Writer {
     pub fn reclaim_dead(&self) {
         self.partition.state.start_reclaiming();
         // An index repair building or uploading would hold up the merges
-        // that clear them for as long: stopped, and tried again later. Not
-        // where their rewrite has no room, or every write refused would stop
-        // the repair that fits.
-        if !self.reclaim_holds_repairs() {
-            return;
-        }
+        // that clear them for as long: stopped, and tried again later.
         if let Some(stop) = lock(&self.repair_stop).as_ref() {
             stop.stop();
         }
