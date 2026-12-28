@@ -1240,7 +1240,19 @@ impl Inner {
             .ok_or_else(|| NodeError::Empty(tenant.clone()))?;
         // Not the claim's to stop once begun: a complete record written is
         // a backup made, whatever happens to the claim after.
-        let backup = backups.complete(copied, &*claim).await.map_err(claimed)?;
+        let copy = copied.backup().clone();
+        let backup = match backups.complete(copied, &*claim).await.map_err(claimed) {
+            Ok(backup) => backup,
+            Err(error) => {
+                // A tenant removed takes its claim with it: that is what is
+                // to be said of it, not that the claim was lost.
+                let lost = matches!(error, NodeError::ClaimLost(_));
+                if lost && !self.unchanged(&owner, &copy).await? {
+                    return Err(NodeError::UnknownTenant(tenant));
+                }
+                return Err(error);
+            }
+        };
         if !self.unchanged(&owner, &backup).await? {
             backups.forget(&backup).await?;
             tracing::info!(%tenant, backup = %backup.id, "a backup of a tenant removed meanwhile was forgotten");
