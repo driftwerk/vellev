@@ -4,6 +4,7 @@ pub mod account;
 mod answers;
 pub mod backups;
 pub mod blobs;
+pub mod breaks;
 pub mod budget;
 pub mod cache_counts;
 mod catalog;
@@ -60,6 +61,8 @@ pub use merge_builds::{
 pub use mutation::{
     Batch, Condition, Mutation, Outcome, Receipt, Unembedded, Vectorize, Weight, DELETED_AT_MOST,
 };
+#[doc(hidden)]
+pub use partition::RECLAIMED_STALE;
 pub use partition::{backlog, Backlog};
 pub use partition::{
     BuildingHeld, Embedded, FlushFirst, Follower, MergeGate, MergeOutcome, MergesEnded, Observer,

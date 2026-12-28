@@ -146,6 +146,12 @@ pub trait Blobs: fmt::Debug + Send + Sync {
     fn lands_within(&self) -> Duration {
         Duration::ZERO
     }
+    /// Whether what is put here has a copy on local disk, so that a flushed
+    /// segment's vectors are read in place there and no longer held in
+    /// memory. By default not. A store over another forwards this.
+    fn keeps_local(&self) -> bool {
+        false
+    }
     /// The copy of the file on local disk, if the store has one there now.
     /// Nothing is fetched for it: a store that keeps copies makes one of
     /// each file as it is read or written. The copy is never written again
@@ -1345,7 +1351,14 @@ impl ObjectBlobs {
                 within,
                 reading.more(self.store.as_ref(), path, upto),
             );
-            match asked.await.and_then(|()| reading.reached(key, upto)) {
+            // An answer of the wrong length is a try the store failed too,
+            // which `bounded` cannot see (VEL-89).
+            let read = asked.await.and_then(|()| {
+                reading.reached(key, upto).inspect_err(|_| {
+                    Failures::process().store_failed(StoreOp::Get, StoreFault::Other)
+                })
+            });
+            match read {
                 Err(StorageError::Missing { key }) => return Err(StorageError::Missing { key }),
                 Err(error) if tries < RANGE_TRIES => {
                     tracing::warn!(key, %error, at = reading.at(), "a range of a file is asked for again");
@@ -1957,6 +1970,10 @@ impl Blobs for ObjectBlobs {
             Ok(()) | Err(StorageError::Missing { .. }) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    fn keeps_local(&self) -> bool {
+        cfg!(unix) && self.root.is_some()
     }
 
     async fn local(&self, key: &str) -> Result<Option<Local>> {
@@ -2935,6 +2952,10 @@ impl Blobs for CachedBlobs {
 
     fn lands_within(&self) -> Duration {
         self.inner.lands_within()
+    }
+
+    fn keeps_local(&self) -> bool {
+        cfg!(unix)
     }
 
     async fn local(&self, key: &str) -> Result<Option<Local>> {

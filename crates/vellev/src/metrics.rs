@@ -1543,6 +1543,41 @@ impl Collector for Counted {
                 "Writes refused as the node had no memory for them",
                 flushing.full,
             ),
+            (
+                "writes_held_at_memory_line",
+                "Those of writes_held_for_memory refused as the whole node's memory was at its line, whatever their own tenant held",
+                flushing.full_at_line,
+            ),
+            (
+                "writes_held_for_vectors",
+                "Writes refused while as many waited for their vectors to be made as may",
+                flushing.vectors_full,
+            ),
+            (
+                "writes_held_for_unflushable",
+                "Writes refused as rows that could not be flushed, their tenant's flushes failing or its hold out, held as much as they may",
+                flushing.unflushable,
+            ),
+            (
+                "writes_over_capacity",
+                "Writes refused for good as their tenant's data would not fit its share of the node",
+                flushing.over_capacity,
+            ),
+            (
+                "writes_held_for_own_writes",
+                "Writes refused for now as they would fit their tenant's share of the node but for its writes not yet flushed or still being made",
+                flushing.own_writes,
+            ),
+            (
+                "writes_held_for_dead_rows",
+                "Writes refused for now while rows deleted or replaced take their tenant past its share of the node",
+                flushing.full_of_dead,
+            ),
+            (
+                "writes_never_fitting",
+                "Writes refused for good as their tenant holds dead rows that no merge on this node can give back",
+                flushing.never_fit,
+            ),
         ] {
             let counter = ConstCounter::new(count);
             counter.encode(encoder.encode_descriptor(
