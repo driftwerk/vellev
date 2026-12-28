@@ -828,8 +828,13 @@ the tenant still in use on the node, the tenant still being opened, or an
 opening given up because it got no further: ask again.
 A `503` saying `openings given up hold the memory this one needs` means that
 work left over from openings the node gave up on leaves no room to open this
-tenant there: it clears as that work ends, which nothing guarantees, so if it
-does not, restart the node.
+tenant there. It can clear as that work ends, or as other tenants' failing
+flushes go through; nothing guarantees either. `vellev_opens_abandoned_bytes`
+shows what the work holds. If it does not clear, ask another node that serves
+the tenant, if there is one. Otherwise check that the store takes uploads, then
+restart the node once. If it logs `vellev stopped` and does not exit, kill it.
+Do not restart it again and again: after nodes die three times within 24 hours
+replaying the same backlog, the next replays it with no bound on memory.
 A `500` gives no reason in its answer: it is in the node's log. A damaged
 link, break or log is answered so.
 
