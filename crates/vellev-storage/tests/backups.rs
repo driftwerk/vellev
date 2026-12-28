@@ -144,7 +144,7 @@ async fn pruning_keeps_the_newest_backup_holding_data_whatever_is_newer() {
 
     assert_eq!(
         backups
-            .prune(&owner, Duration::ZERO, &Claimed(true))
+            .prune(&cleaned(), &owner, Duration::ZERO, &Claimed(true))
             .await
             .unwrap(),
         0
@@ -222,7 +222,7 @@ async fn tiers_thin_old_backups_but_never_the_newest_or_the_newest_holding_data(
 
     assert_eq!(
         backups
-            .prune(&owner, tiers.clone(), &Claimed(true))
+            .prune(&cleaned(), &owner, tiers.clone(), &Claimed(true))
             .await
             .unwrap(),
         1
@@ -233,7 +233,10 @@ async fn tiers_thin_old_backups_but_never_the_newest_or_the_newest_holding_data(
     );
     assert!(!backups.list(&owner).await.unwrap().contains(&older));
     assert_eq!(
-        backups.prune(&owner, tiers, &Claimed(true)).await.unwrap(),
+        backups
+            .prune(&cleaned(), &owner, tiers, &Claimed(true))
+            .await
+            .unwrap(),
         0
     );
 }
@@ -265,7 +268,10 @@ async fn tiers_keep_one_a_stretch_of_the_backups_not_yet_past_them() {
             every: Duration::from_secs(86_400 * 30),
         },
     ]);
-    let pruned = backups.prune(&owner, tiers, &Claimed(true)).await.unwrap();
+    let pruned = backups
+        .prune(&cleaned(), &owner, tiers, &Claimed(true))
+        .await
+        .unwrap();
     // `c` is the newest and kept whatever; of the rest, one stretch
     // holds one: the oldest, `base`.
     assert_eq!(pruned, 2);
@@ -398,7 +404,12 @@ async fn pruning_keeps_the_newest_and_every_file_a_kept_backup_lists() {
 
     assert_eq!(
         backups
-            .prune(&owner, Duration::from_secs(3_600), &Claimed(true))
+            .prune(
+                &cleaned(),
+                &owner,
+                Duration::from_secs(3_600),
+                &Claimed(true)
+            )
             .await
             .unwrap(),
         0
@@ -406,7 +417,7 @@ async fn pruning_keeps_the_newest_and_every_file_a_kept_backup_lists() {
     assert_eq!(backups.list(&owner).await.unwrap().len(), 2);
     assert_eq!(
         backups
-            .prune(&owner, Duration::ZERO, &Claimed(true))
+            .prune(&cleaned(), &owner, Duration::ZERO, &Claimed(true))
             .await
             .unwrap(),
         1
@@ -428,7 +439,7 @@ async fn pruning_keeps_the_newest_and_every_file_a_kept_backup_lists() {
         .any(|key| !left.contains(&format!("{files}{key}"))));
     assert_eq!(
         backups
-            .prune(&owner, Duration::ZERO, &Claimed(true))
+            .prune(&cleaned(), &owner, Duration::ZERO, &Claimed(true))
             .await
             .unwrap(),
         0,
@@ -567,7 +578,7 @@ async fn pruning_leaves_a_backup_under_way_and_its_files_alone() {
     writer.clean(Duration::ZERO).await.unwrap();
     take(&backups, &cluster).await;
     backups
-        .prune(&owner, Duration::ZERO, &Claimed(true))
+        .prune(&cleaned(), &owner, Duration::ZERO, &Claimed(true))
         .await
         .unwrap();
     assert!(keys(&store, &records).await.contains(&pending));
@@ -686,7 +697,7 @@ async fn pruning_deletes_nothing_while_a_record_cannot_be_used() {
         let before = keys(&store, "").await;
 
         let refused = backups
-            .prune(&owner, Duration::ZERO, &Claimed(true))
+            .prune(&cleaned(), &owner, Duration::ZERO, &Claimed(true))
             .await
             .expect_err(how);
         assert!(
@@ -712,7 +723,7 @@ async fn every_record_that_cannot_be_used_is_named() {
         store.put(key, Bytes::from("{")).await.unwrap();
     }
     let refused = backups
-        .prune(&owner, Duration::ZERO, &Claimed(true))
+        .prune(&cleaned(), &owner, Duration::ZERO, &Claimed(true))
         .await
         .unwrap_err();
     let StorageError::UnusableRecords { records, .. } = &refused else {
@@ -739,7 +750,7 @@ async fn a_pending_record_that_cannot_be_used_blocks_pruning_only_while_it_may_b
     let young = pending(Utc::now());
     store.put(&young, Bytes::from("{")).await.unwrap();
     let refused = backups
-        .prune(&owner, Duration::ZERO, &Claimed(true))
+        .prune(&cleaned(), &owner, Duration::ZERO, &Claimed(true))
         .await
         .unwrap_err();
     assert!(
@@ -752,7 +763,7 @@ async fn a_pending_record_that_cannot_be_used_blocks_pruning_only_while_it_may_b
     store.put(&stale, Bytes::from("{")).await.unwrap();
     assert_eq!(
         backups
-            .prune(&owner, Duration::ZERO, &Claimed(true))
+            .prune(&cleaned(), &owner, Duration::ZERO, &Claimed(true))
             .await
             .unwrap(),
         2,
@@ -781,7 +792,7 @@ async fn a_pending_record_that_cannot_be_used_and_says_no_time_blocks_pruning() 
     store.put(&timeless, Bytes::from("{")).await.unwrap();
     let before = keys(&store, "").await;
     let refused = backups
-        .prune(&owner, Duration::ZERO, &Claimed(true))
+        .prune(&cleaned(), &owner, Duration::ZERO, &Claimed(true))
         .await
         .unwrap_err();
     assert!(
@@ -820,7 +831,7 @@ async fn a_record_written_before_records_had_a_version_reads_as_the_first() {
     assert!(listed[0].keys.is_empty());
     assert_eq!(
         backups
-            .prune(&owner, Duration::ZERO, &Claimed(true))
+            .prune(&cleaned(), &owner, Duration::ZERO, &Claimed(true))
             .await
             .unwrap(),
         1
@@ -834,7 +845,7 @@ async fn nothing_is_deleted_once_the_claim_is_lost() {
     let before = keys(&store, "").await;
 
     let refused = backups
-        .prune(&owner, Duration::ZERO, &Claimed(false))
+        .prune(&cleaned(), &owner, Duration::ZERO, &Claimed(false))
         .await
         .unwrap_err();
     assert!(matches!(refused, StorageError::Unheld(_)), "{refused}");
@@ -1084,7 +1095,7 @@ async fn deleting_asks_the_coordinator_again_before_each_batch() {
     }
     let held = RenewedOnce(AtomicUsize::new(0));
     let refused = backups
-        .prune(&owner(&cluster).await, Duration::ZERO, &held)
+        .prune(&cleaned(), &owner(&cluster).await, Duration::ZERO, &held)
         .await
         .unwrap_err();
     assert!(matches!(refused, StorageError::Unheld(_)), "{refused}");
@@ -1247,7 +1258,9 @@ async fn a_tenant_made_again_under_a_name_has_nothing_of_the_backups_of_the_one_
     assert_ne!(again.lineage, before.lineage);
     assert_eq!(backups.list(&again).await.unwrap(), []);
     assert_eq!(backups.find(&again, old.id).await.unwrap(), None);
-    let pruned = backups.prune(&again, Duration::ZERO, &Claimed(true)).await;
+    let pruned = backups
+        .prune(&cleaned(), &again, Duration::ZERO, &Claimed(true))
+        .await;
     assert_eq!(pruned.unwrap(), 0);
     assert!(!backups.any_kept(&again).await.unwrap());
     let purged = backups.purge(&again, &Claimed(true)).await;
@@ -1352,7 +1365,9 @@ async fn a_cluster_restores_from_what_another_took_of_its_tenant_and_deletes_non
     );
 
     // It prunes, and purges, only what it took.
-    let pruned = backups.prune(&drill, Duration::ZERO, &Claimed(true)).await;
+    let pruned = backups
+        .prune(&cleaned(), &drill, Duration::ZERO, &Claimed(true))
+        .await;
     assert_eq!(pruned.unwrap(), 0, "its newest is its one");
     assert_eq!(keys(&store, "").await.len(), theirs.len() + ours.len());
     assert!(backups.any_kept(&drill).await.unwrap());
@@ -1398,7 +1413,9 @@ async fn a_record_that_says_no_lineage_or_cluster_is_nobodys() {
         "it is not there to be taken up"
     );
     assert_eq!(backups.find(&own, backup.id).await.unwrap(), Some(backup));
-    let pruned = backups.prune(&own, Duration::ZERO, &Claimed(true)).await;
+    let pruned = backups
+        .prune(&cleaned(), &own, Duration::ZERO, &Claimed(true))
+        .await;
     assert_eq!(pruned.unwrap(), 0);
     assert_eq!(keys(&store, "").await, kept);
     backups.purge(&own, &Claimed(true)).await.unwrap();
@@ -1467,7 +1484,7 @@ async fn nothing_this_release_keeps_lies_where_the_release_before_looks() {
     backups.find(&own, backup.id).await.unwrap();
     assert_eq!(listings.listed(), [format!("{listed_records}{lineage}/")]);
     backups
-        .prune(&own, Duration::ZERO, &Claimed(true))
+        .prune(&cleaned(), &own, Duration::ZERO, &Claimed(true))
         .await
         .unwrap();
     backups.any_kept(&own).await.unwrap();
@@ -2409,7 +2426,7 @@ async fn a_backup_pass_lists_the_files_it_keeps_no_more_than_three_times() {
         .unwrap()
         .is_empty());
     backups
-        .prune(&owner, Duration::from_secs(3_600), &held)
+        .prune(&cleaned(), &owner, Duration::from_secs(3_600), &held)
         .await
         .unwrap();
     let files = files(&owner);

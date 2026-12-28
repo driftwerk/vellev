@@ -1187,7 +1187,7 @@ impl Inner {
             [] => Retention::Age(self.settings.backups_kept),
             tiers => Retention::Tiers(tiers.to_vec()),
         };
-        let pruning = backups.prune(&owner, retention, &*claim);
+        let pruning = backups.prune(&self.blobs, &owner, retention, &*claim);
         let pruned = match self.database_sound().await {
             Ok(()) => claim.during(async { Ok(pruning.await?) }).await,
             Err(refused) => Err(refused),
@@ -1993,6 +1993,26 @@ impl Held for Claim {
             Err(_) => {}
         }
         Ok(self.still().is_ok())
+    }
+
+    /// Renew the claim now: only the coordinator saying it is still this
+    /// node's confirms it. One that does not answer for as long as the
+    /// claim is held confirms nothing, whatever a renewal under way says
+    /// meanwhile, and nor is a claim past its deadline asked about.
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        if Claim::still(self).is_err() {
+            return Ok(false);
+        }
+        let asked = self.of.clock.now();
+        let until = *self.deadline.borrow();
+        let renewal = tokio::time::timeout(until.saturating_sub(asked), self.of.renewal());
+        match renewal.await {
+            Ok(Ok(true)) => extended(&self.deadline, self.of.held_until(asked)),
+            Ok(Ok(false)) => lost(&self.deadline, self.of.clock.now()),
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => return Ok(false),
+        }
+        Ok(Claim::still(self).is_ok())
     }
 
     fn still(&self) -> bool {
