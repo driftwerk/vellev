@@ -14527,7 +14527,9 @@ async fn a_round_that_makes_no_repair_gives_up_the_place_kept_for_one() {
             node.merge_builds().asking() == 0
         })
         .await;
-        // Counted afresh only as segments change, as by the flush let go.
+        // A commit alone leaves the count: it is made afresh as segments
+        // change, as by the flush let go, by every round, and as reclaiming
+        // starts or ends.
         if !taken {
             assert_eq!(node.segments().index_missing, 0);
         }

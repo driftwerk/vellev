@@ -842,6 +842,93 @@ fn deleting(rows: std::ops::RangeInclusive<u32>) -> Vec<Mutation> {
     .collect()
 }
 
+/// A writer with a segment to repair and, in another, deleted rows that only
+/// a rewrite far larger than the repair gives back; its builds are among
+/// `builds`.
+async fn dead_rows_beside_a_repair(
+    store: Arc<Flaky>,
+    builds: &Arc<MergeBuilds>,
+) -> (Cluster, Writer) {
+    let among = builds.clone();
+    let (lost, writer) = restored_without_index(store, false, move |writer| {
+        clustered(writer).merging_among(among)
+    })
+    .await;
+    writer.commit(vec![create("other")]).await.unwrap();
+    let text = "x".repeat(32 << 10);
+    let rows: Vec<u32> = (1..=1_200).collect();
+    for batch in rows.chunks(100) {
+        let row = |n: &u32| Mutation::Upsert {
+            collection: name("other"),
+            id: ObjectId(uuid::Uuid::from_u128(u128::from(*n))),
+            properties: json!({ "text": text }).as_object().unwrap().clone(),
+            vector: None,
+            only_if_version: None,
+        };
+        let batch: Vec<Mutation> = batch.iter().map(row).collect();
+        writer.commit(batch).await.unwrap();
+    }
+    writer.flush().await.unwrap();
+    let delete = |n| Mutation::Delete {
+        collection: name("other"),
+        id: ObjectId(uuid::Uuid::from_u128(n)),
+        only_if_version: None,
+    };
+    writer
+        .commit((1..=300).map(delete).collect())
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    (lost, writer)
+}
+
+/// Dead rows come first, but not where their rewrite has no room: a repair
+/// that fits is then made, and the next write refused does not stop it.
+#[tokio::test]
+async fn a_repair_that_fits_goes_ahead_where_dead_rows_have_no_room_to_be_cleared() {
+    let builds = MergeBuilds::new(1);
+    let room = Arc::new(RoomFor(AtomicUsize::new(usize::MAX)));
+    builds.fitting_in(room.clone());
+    let store = Flaky::new();
+    let (_lost, writer) = dead_rows_beside_a_repair(store.clone(), &builds).await;
+    let writer = Arc::new(writer);
+    let peak = writer.index_repair_peak().expect("a segment to repair");
+    room.0.store(peak, Ordering::SeqCst);
+    writer.reclaim_dead();
+    assert!(!writer.index_repair_due(), "before a merge has looked");
+    // What fits is merged; the rewrite that does not is passed over.
+    while writer.merge().await.unwrap().is_some() {}
+    assert!(builds.waited_for_room() > 0, "not passed over");
+    assert_eq!(missing(&writer), 1, "merged, not repaired");
+    assert!(writer.index_repair_due());
+    store.hang_index_puts.store(true, Ordering::SeqCst);
+    let repairing = writer.clone();
+    let repair = tokio::spawn(async move { repairing.indexes_pass(&|| false).await });
+    store.hung.notified().await;
+    writer.reclaim_dead();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!repair.is_finished(), "stopped by a write refused");
+    writer.stop_merges();
+    assert_eq!(repair.await.unwrap().unwrap(), None);
+    store.hang_index_puts.store(false, Ordering::SeqCst);
+    writer.retry_index_repairs();
+    assert!(writer.indexes_pass(&|| false).await.unwrap().is_some());
+    assert_eq!(missing(&writer), 0);
+}
+
+/// Where the rewrite of dead rows has room, it goes before the repair.
+#[tokio::test]
+async fn dead_rows_with_room_to_be_cleared_go_before_a_repair() {
+    let builds = MergeBuilds::new(1);
+    builds.fitting_in(Arc::new(RoomFor(AtomicUsize::new(usize::MAX))));
+    let (_lost, writer) = dead_rows_beside_a_repair(Flaky::new(), &builds).await;
+    writer.reclaim_dead();
+    assert!(!writer.index_repair_due());
+    assert_eq!(writer.indexes_pass(&|| false).await.unwrap(), None);
+    assert_eq!(missing(&writer), 1);
+    assert!(writer.merge().await.unwrap().is_some(), "no rewrite");
+}
+
 #[tokio::test]
 async fn a_segment_merged_away_while_its_index_is_built_is_not_brought_back() {
     let store = Flaky::new();
