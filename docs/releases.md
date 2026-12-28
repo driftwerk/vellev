@@ -88,6 +88,48 @@ and stays up, there is nothing to do: lots are tried again after the tenant's
 next commit. If it is killed, start it with more memory. Waiting a day has lots
 tried again, and does not help a node too small to finish.
 
+A node now refuses writes it used to take. One write holding more than a
+sixteenth of the node's memory is refused with 413 `too_large`, and one that
+would take a tenant's data past its share of the node with 507
+`over_capacity`, a new code that a client of 0.1 reads as unknown. A write
+refused with 413 can be sent as smaller batches. That does not help a tenant
+refused with 507, which is over its share: delete rows, or use a node with more
+memory. The cap on one write, 128 MiB on a node of 2 GiB, is not shown to be
+safe: a write under it may still get a node killed as it restarts.
+
+A tenant's share is `VELLEV_TENANT_MEMORY_PERCENT` of the cgroup's
+`memory.max`, 25 unless set; 0 turns it off. **A tenant already over its share
+when the node is upgraded is refused writes that add to it from then on**:
+delete rows, raise the share, or give the node more memory. A write that only
+changes rows there are, taking no more between them than they did, is taken a
+twelfth past it. A tenant further past than that is refused every write that
+adds anything, one that makes a row smaller among them, as the old row stays
+until a merge leaves it out: delete rows first. Deletes, and writes that change
+nothing, are not refused for the share. New counters: `vellev_writes_over_capacity_total`,
+`vellev_writes_held_for_own_writes_total`,
+`vellev_writes_held_for_dead_rows_total`,
+`vellev_writes_held_at_memory_line_total` (those of the writes held for memory
+that were refused at the whole node's line),
+`vellev_writes_held_for_vectors_total`,
+`vellev_writes_held_for_unflushable_total` and
+`vellev_writes_never_fitting_total`.
+
+**The share limits one tenant's size. It is not a promise that a node can
+always be restarted.** It was measured with one tenant, of one layout of
+segments, on a node of 2 GiB. Two large tenants opening together are not
+measured, and that the same percentage holds on a larger node is assumed. A
+tenant already over its share is not helped by it: in our measurement a node
+of 2 GiB was killed while opening one holding 904 MiB, with nothing waiting to
+be saved, on 6 of 6 first starts. No rows were lost, and a node of 8 GiB
+opened a tenant of 1,094 MiB.
+Earlier releases have no limit on how much one tenant holds in total.
+
+**Nor is the share restart protection yet.** A tenant can be loaded twice: a
+read, or the warm-up, opens a copy of it, a write then opens it for writing
+beside that copy, and the copy is dropped only once that open is done. Until
+the change that lets the copy go first (#366, DW-1214), do not count on the
+share to keep a node up.
+
 A node no longer opens every tenant with a backlog of log at once. It first
 sizes what each has to replay, four tenants at a time. A tenant with nothing
 to replay then opens as before, waiting for no other tenant's open. It can
@@ -106,10 +148,8 @@ tried again when next asked for. Should work of it that cannot be stopped
 leave no room, tenants with a backlog are refused until it ends; see
 `vellev_opens_abandoned_bytes`.
 
-This keeps a node from being killed for opening many backlogs together only
-where the tenants it has loaded come to 1,229 MiB or less, the backlog
-counted. Above that no claim is made. Small opens do not limit what is
-loaded, and neither do tenants already open.
+Taking turns does not make sure that a node is not killed as it opens: small
+opens do not limit what is loaded, and neither do tenants already open.
 
 The workspace's version is 0.2.0 from the change that added what follows
 on restores, deletes and reads. Upgrade every node before asking for a
