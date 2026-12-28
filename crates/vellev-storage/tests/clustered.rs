@@ -692,16 +692,6 @@ async fn a_segment_from_before_curves_gets_the_curve_its_build_would_have_given(
     assert_eq!(kept[0].probes, built);
 }
 
-/// Room under the line for as many bytes as it holds.
-#[derive(Debug)]
-struct Under(std::sync::atomic::AtomicUsize);
-
-impl vellev_storage::Room for Under {
-    fn bytes(&self) -> Option<usize> {
-        Some(self.0.load(std::sync::atomic::Ordering::SeqCst))
-    }
-}
-
 /// A curve pass may run beside an index repair, so it is counted against
 /// the node's merge memory, and left for a later pass where it does not fit.
 #[tokio::test]
@@ -709,7 +699,7 @@ async fn a_curve_pass_with_no_room_for_it_is_left_for_later() {
     use std::sync::atomic::Ordering;
     let cluster = Cluster::new().await;
     drop(merged(&cluster, &vectors()).await);
-    let room = Arc::new(Under(std::sync::atomic::AtomicUsize::new(1 << 20)));
+    let room = Arc::new(RoomFor(AtomicUsize::new(1 << 20)));
     let builds = vellev_storage::MergeBuilds::new(1);
     builds.fitting_in(room.clone());
     let writer = read_as_before_curves(&cluster)
@@ -757,7 +747,7 @@ async fn a_curve_too_large_for_the_room_does_not_hold_back_one_that_fits() {
     }
     drop(writer);
     // Room for the curve of 4,100 rows, and not for that of 4,500.
-    let room = Arc::new(Under(std::sync::atomic::AtomicUsize::new(8_800_000)));
+    let room = Arc::new(RoomFor(AtomicUsize::new(8_800_000)));
     let builds = vellev_storage::MergeBuilds::new(1);
     builds.fitting_in(room.clone());
     let writer = read_as_before_curves(&cluster)

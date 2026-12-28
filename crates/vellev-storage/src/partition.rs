@@ -1692,9 +1692,7 @@ impl Partition {
                         .fetching(own)
                         .await
                         .ok_or_else(|| StorageError::Background("no leave to fetch".to_string()))?;
-                    return self
-                        .taking_index(loaded, index, &meta.key, &catalog)
-                        .await;
+                    return self.taking_index(loaded, index, &meta.key, &catalog).await;
                 }
                 // Every segment's vectors are loaded at once, outside the
                 // bound on fetching ahead: a node maps them from its disk
@@ -4924,6 +4922,8 @@ impl Writer {
             }
             Some(Err(failed)) => {
                 staged.putting.pop();
+                // It may have sent a write before it ended.
+                staged.cut_short = true;
                 match failed.try_into_panic() {
                     Ok(panic) => std::panic::resume_unwind(panic),
                     // Cancelled, as the runtime shuts down.
@@ -5169,9 +5169,12 @@ impl Writer {
         self.index_given_up.load(Ordering::SeqCst)
     }
 
-    /// Whether [`Self::indexes_pass`], asked now, would come to a segment to
-    /// repair: one lacks its index file that is not waiting, left, or too
-    /// large for the cap or the room, and nothing holds repairs off.
+    /// Whether a round asked for now would come to a segment no repair has
+    /// yet failed or been stopped on: one lacks its index file that is not
+    /// among those, left, or too large for the cap or the room, and nothing
+    /// holds repairs off. One given up on is left to the timed rounds, so
+    /// that two that keep being stopped do not ask for rounds by turns for
+    /// ever.
     #[doc(hidden)]
     pub fn index_repair_due(&self) -> bool {
         let held = self.restoring.load(Ordering::SeqCst)
@@ -5191,9 +5194,7 @@ impl Writer {
         let left = lock(&self.index_left);
         found.iter().any(|unindexed| {
             !left.contains(&unindexed.key)
-                && !failed
-                    .get(&unindexed.key)
-                    .is_some_and(|(_, until)| *until > now)
+                && !failed.contains_key(&unindexed.key)
                 && unindexed.peak() <= most
         })
     }
@@ -5353,7 +5354,9 @@ impl Writer {
         };
         // Before dead rows are looked for again, so that clearing them
         // begun from here on stops it.
-        let _stoppable = Stoppable::by(&self.repair_stop, stopping.stop().clone());
+        // Dropped before `unmerging` is, past which the next repair may
+        // note its own stop, which is not this one's to clear.
+        let stoppable = Stoppable::by(&self.repair_stop, stopping.stop().clone());
         if self.partition.state.reclaiming() {
             return Ok(None);
         }
@@ -5460,6 +5463,7 @@ impl Writer {
                 return Ok(None);
             };
             drop(stopped);
+            drop(stoppable);
             drop(unmerging);
             let indexes: Vec<_> = rebuilt.indexes.iter().map(|(_, i)| i.clone()).collect();
             let weighing = move || -> usize { indexes.iter().map(|index| index.resident()).sum() };
@@ -5522,6 +5526,7 @@ impl Writer {
             return Ok(None);
         };
         drop(stopped);
+        drop(stoppable);
         drop(unmerging);
         let gate = lock(&self.index_gate).clone();
         if let Some(gate) = gate {

@@ -15,7 +15,7 @@ use vellev_storage::format::SegmentCurve;
 use vellev_storage::link::{self, Before, Sum, Timeline};
 use vellev_storage::restore_shipped::{assemble, Point};
 use vellev_storage::shipper::{Batch, Begin, Shipper};
-use vellev_storage::{MergeBuilds, MergesEnded, Partition, Room};
+use vellev_storage::{Decodes, MergeBuilds, MergesEnded, Partition};
 use vellev_storage::{Merging, Transfers};
 
 struct Always;
@@ -527,6 +527,13 @@ struct Flaky {
     read: Mutex<Vec<String>>,
     /// A key whose read fails, a while after it is asked for.
     fail_late: Mutex<String>,
+    /// An index put's write lands a while later, and the put panics.
+    panicking_index_puts_that_land: AtomicBool,
+    /// Whether a read of an index file takes a while, how many are under
+    /// way, and the most there have been at once.
+    slow_index_gets: AtomicBool,
+    getting: AtomicUsize,
+    most_getting: AtomicUsize,
 }
 
 impl Flaky {
@@ -543,6 +550,10 @@ impl Flaky {
             failed_index_puts_that_land: AtomicBool::new(false),
             read: Mutex::default(),
             fail_late: Mutex::default(),
+            panicking_index_puts_that_land: AtomicBool::new(false),
+            slow_index_gets: AtomicBool::new(false),
+            getting: AtomicUsize::new(0),
+            most_getting: AtomicUsize::new(0),
         })
     }
 
@@ -574,12 +585,15 @@ impl Blobs for Flaky {
             std::future::pending::<()>().await;
         }
         let failed = self.failed_index_puts_that_land.load(Ordering::SeqCst);
-        if key.ends_with(".index") && (failed || self.late_index_puts.load(Ordering::SeqCst)) {
+        let panics = self.panicking_index_puts_that_land.load(Ordering::SeqCst);
+        let lands_late = failed || panics || self.late_index_puts.load(Ordering::SeqCst);
+        if key.ends_with(".index") && lands_late {
             let (inner, landing) = (self.inner.clone(), key.to_string());
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 inner.put(&landing, bytes).await.unwrap();
             });
+            assert!(!panics, "an index put panics, as a test asks");
             if failed {
                 return Err(StorageError::Blob {
                     key: key.into(),
@@ -625,6 +639,7 @@ impl Blobs for Flaky {
     fn lands_within(&self) -> Duration {
         match self.late_index_puts.load(Ordering::SeqCst)
             || self.failed_index_puts_that_land.load(Ordering::SeqCst)
+            || self.panicking_index_puts_that_land.load(Ordering::SeqCst)
         {
             true => Duration::from_secs(2),
             false => self.inner.lands_within(),
@@ -647,6 +662,12 @@ impl Blobs for Flaky {
             });
         }
         Self::refused(key, &self.fail_index_gets)?;
+        if key.ends_with(".index") && self.slow_index_gets.load(Ordering::SeqCst) {
+            let under_way = self.getting.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_getting.fetch_max(under_way, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            self.getting.fetch_sub(1, Ordering::SeqCst);
+        }
         self.inner.get(key).await
     }
     async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
@@ -768,6 +789,17 @@ async fn restored_without_indexes(
 
 fn clustered(writer: Writer) -> Writer {
     writer.merging_with(clustering())
+}
+
+/// Wait for a repair to have its place in the queue of `builds`.
+async fn until_queued(builds: &MergeBuilds) {
+    let queued = async {
+        while builds.asking() != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let queued = tokio::time::timeout(Duration::from_secs(30), queued).await;
+    queued.expect("never queued");
 }
 
 /// Two writers whose repairs share the turns of `builds`, each with its
@@ -954,20 +986,10 @@ async fn an_index_over_the_cap_is_left_alone_and_takes_no_turn() {
     assert_eq!(missing(&writer), 1);
 }
 
-/// A node's room for builds, as the test sets it.
-#[derive(Debug)]
-struct Left(AtomicUsize);
-
-impl Room for Left {
-    fn bytes(&self) -> Option<usize> {
-        Some(self.0.load(Ordering::SeqCst))
-    }
-}
-
 #[tokio::test]
 async fn a_repair_refused_for_want_of_room_waits_before_it_is_tried_again() {
     let builds = MergeBuilds::new(1);
-    let room = Arc::new(Left(AtomicUsize::new(usize::MAX)));
+    let room = Arc::new(RoomFor(AtomicUsize::new(usize::MAX)));
     builds.fitting_in(room.clone());
     let among = builds.clone();
     let store = Flaky::new();
@@ -1119,7 +1141,8 @@ async fn a_restore_in_place_to_before_a_repair_does_not_hide_a_damaged_index() {
                 let vectors: Vec<[f32; 2]> = (0..4_096)
                     .map(|n| [(n as f32).cos(), (n as f32).sin()])
                     .collect();
-                let rows: Vec<(u32, &[f32])> = (0..).zip(&vectors).map(|(n, v)| (n, &v[..])).collect();
+                let rows: Vec<(u32, &[f32])> =
+                    (0..).zip(&vectors).map(|(n, v)| (n, &v[..])).collect();
                 let other = ClusteredIndex::build(Distance::Cosine, &rows).expect("an index");
                 let other = SegmentIndex {
                     segment: whole.segment,
@@ -1304,7 +1327,7 @@ async fn a_queued_repair_gives_way_to_the_clearing_of_dead_rows() {
     let writer = Arc::new(writer);
     let repairing = writer.clone();
     let queued = tokio::spawn(async move { repairing.rows_pass().await });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until_queued(&builds).await;
     assert!(!queued.is_finished());
     writer.reclaim_dead();
     let gave_way = tokio::time::timeout(Duration::from_secs(30), queued).await;
@@ -1336,7 +1359,7 @@ async fn a_sweep_lets_go_of_a_tenant_whose_repair_is_queued_and_keeps_one_commit
     let writer = Arc::new(writer);
     let repairing = writer.clone();
     let queued = tokio::spawn(async move { repairing.rows_pass().await });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until_queued(&builds).await;
     assert!(!queued.is_finished());
     assert_eq!(
         writer.end_merges_unless_held(),
@@ -1353,7 +1376,7 @@ async fn a_sweep_lets_go_of_a_tenant_whose_repair_is_queued_and_keeps_one_commit
 #[tokio::test]
 async fn a_repair_queued_as_the_room_goes_is_not_built() {
     let builds = MergeBuilds::new(1);
-    let room = Arc::new(Left(AtomicUsize::new(usize::MAX)));
+    let room = Arc::new(RoomFor(AtomicUsize::new(usize::MAX)));
     builds.fitting_in(room.clone());
     let ((_first, holding), (lost, writer)) = two_to_repair(&builds).await;
     // The first holds the one turn at its gate; the second queues for it.
@@ -1365,12 +1388,7 @@ async fn a_repair_queued_as_the_room_goes_is_not_built() {
     let writer = Arc::new(writer);
     let repairing = writer.clone();
     let queued = tokio::spawn(async move { repairing.rows_pass().await });
-    let waited = tokio::time::timeout(Duration::from_secs(30), async {
-        while builds.asking() != 1 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    });
-    waited.await.expect("never queued");
+    until_queued(&builds).await;
     assert!(!queued.is_finished());
     room.0.store(1, Ordering::SeqCst);
     gate.release.notify_one();
@@ -1407,6 +1425,29 @@ async fn a_stopped_repair_does_not_hold_up_the_segment_behind_it() {
         lost.open().await.partition().read(indexed),
         [false, true, false]
     );
+}
+
+/// A segment given up on is left to the timed rounds: two whose repairs keep
+/// being stopped are not to ask for rounds by turns for ever.
+#[tokio::test]
+async fn a_segment_given_up_on_once_asks_for_no_more_rounds() {
+    let store = Flaky::new();
+    let (_lost, writer) = restored_without_indexes(store.clone(), 2, false, clustered).await;
+    let writer = Arc::new(writer);
+    store.hang_index_puts.store(true, Ordering::SeqCst);
+    assert!(writer.index_repair_due());
+    for _ in 0..2 {
+        let repairing = writer.clone();
+        let repair = tokio::spawn(async move { repairing.rows_pass().await });
+        store.hung.notified().await;
+        assert!(writer.stop_merges());
+        let ended = tokio::time::timeout(Duration::from_secs(30), repair).await;
+        assert_eq!(ended.expect("not stopped").unwrap().unwrap(), None);
+    }
+    after_the_wait().await;
+    assert_eq!(writer.index_repair_waits(), None, "both waits over");
+    assert_eq!(missing(&writer), 2);
+    assert!(!writer.index_repair_due());
 }
 
 #[tokio::test]
@@ -1495,6 +1536,138 @@ async fn an_upload_given_up_that_lands_all_the_same_is_deleted() {
 }
 
 #[tokio::test]
+async fn an_upload_that_panicked_and_lands_all_the_same_is_deleted() {
+    let store = Flaky::new();
+    let (_lost, writer) = restored_without_index(store.clone(), false, clustered).await;
+    let writer = Arc::new(writer);
+    store
+        .panicking_index_puts_that_land
+        .store(true, Ordering::SeqCst);
+    let repairing = writer.clone();
+    let repair = tokio::spawn(async move { repairing.rows_pass().await });
+    assert!(repair.await.unwrap_err().is_panic());
+    let uploaded = store.last_index.lock().unwrap().clone();
+    // Past the write's landing and the second delete.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(store.inner.get(&uploaded).await.is_err(), "left behind");
+}
+
+/// A repair past stopping lets the next begin: ending, it leaves the next
+/// one's stop to be asked by the clearing of dead rows.
+#[tokio::test]
+async fn a_repair_that_ends_leaves_the_next_to_be_stopped() {
+    let store = Flaky::new();
+    let (_lost, writer) = restored_without_indexes(store.clone(), 2, false, clustered).await;
+    let writer = Arc::new(writer);
+    let gate = writer.hold_index_repairs();
+    let repairing = writer.clone();
+    let first = tokio::spawn(async move { repairing.indexes_pass(&|| false).await });
+    gate.reached.notified().await;
+    store.hang_index_puts.store(true, Ordering::SeqCst);
+    let repairing = writer.clone();
+    let second = tokio::spawn(async move { repairing.indexes_pass(&|| false).await });
+    store.hung.notified().await;
+    gate.release.notify_one();
+    assert!(first.await.unwrap().unwrap().is_some());
+    writer.reclaim_dead();
+    let ended = tokio::time::timeout(Duration::from_secs(30), second).await;
+    assert_eq!(ended.expect("not stopped").unwrap().unwrap(), None);
+}
+
+/// A sound file that lacks an index the segment holds is not taken: the
+/// segment lacks it, and a repair writes a file with both.
+#[tokio::test]
+async fn a_file_lacking_an_index_the_segment_holds_is_written_anew() {
+    let store = Flaky::new();
+    let cluster = Cluster {
+        blobs: store.clone(),
+        ..Cluster::new().await
+    };
+    let writer = clustered(cluster.writer().await);
+    writer
+        .commit(vec![create("notes"), create("other")])
+        .await
+        .unwrap();
+    let rows: Vec<u32> = (1..=ROWS).collect();
+    for collection in ["notes", "other"] {
+        for batch in rows.chunks(500) {
+            let row = |n: &u32| Mutation::Upsert {
+                collection: name(collection),
+                id: ObjectId(uuid::Uuid::from_u128(u128::from(*n))),
+                properties: json!({ "n": n }).as_object().unwrap().clone(),
+                vector: Some(vec![(*n as f32).cos(), (*n as f32).sin()]),
+                only_if_version: None,
+            };
+            writer
+                .commit(batch.iter().map(row).collect())
+                .await
+                .unwrap();
+        }
+    }
+    writer.flush().await.unwrap();
+    drop(writer);
+    let named = largest(&cluster).await.index.expect("an index");
+    let whole = store.inner.get(&named).await.unwrap();
+    let mut file: SegmentIndex = format::decode(&named, Kind::Index, &whole).unwrap();
+    assert_eq!(file.vectors.len(), 2);
+    file.vectors.truncate(1);
+    let lacking = format::encode(Kind::Index, &file).unwrap();
+    store.inner.put(&named, lacking).await.unwrap();
+
+    let writer = clustered(cluster.writer().await);
+    assert_eq!(missing(&writer), 1);
+    let before = cluster.committed().await;
+    assert!(writer.rows_pass().await.unwrap().is_some());
+    let head = before.manifest.expect("a checkpoint");
+    writer
+        .restore(Some(&head), before.log_position)
+        .await
+        .unwrap();
+    assert_eq!(largest(&cluster).await.index, Some(named.clone()));
+    assert_eq!(missing(&writer), 1, "the file was taken");
+    assert!(writer.rows_pass().await.unwrap().is_some());
+    assert_eq!(missing(&writer), 0);
+    let renamed = largest(&cluster).await.index.expect("an index");
+    assert_ne!(renamed, named);
+    let whole = store.inner.get(&renamed).await.unwrap();
+    let file: SegmentIndex = format::decode(&renamed, Kind::Index, &whole).unwrap();
+    assert_eq!(file.vectors.len(), 2);
+}
+
+#[tokio::test]
+async fn a_second_failure_in_a_row_waits_two_minutes() {
+    let store = Flaky::new();
+    let (_lost, writer) = restored_without_index(store.clone(), false, clustered).await;
+    store.fail_index_puts.store(true, Ordering::SeqCst);
+    writer.rows_pass().await.unwrap_err();
+    let wait = writer.index_repair_waits().expect("a wait");
+    assert!(wait > Duration::from_secs(50) && wait <= Duration::from_secs(60));
+    writer.retry_index_repairs();
+    writer.rows_pass().await.unwrap_err();
+    let wait = writer.index_repair_waits().expect("a wait");
+    assert!(wait > Duration::from_secs(110) && wait <= Duration::from_secs(120));
+}
+
+/// A load that takes up the index files of segments it holds asks for no
+/// more of them at once than it does of segments it does not.
+#[tokio::test]
+async fn held_segments_taking_their_index_files_keep_to_the_fetch_limit() {
+    let store = Flaky::new();
+    let (lost, writer) = restored_without_indexes(store.clone(), 3, false, clustered).await;
+    let follower = lost.open().await;
+    for _ in 0..3 {
+        assert!(writer.rows_pass().await.unwrap().is_some());
+    }
+    // The spare leaves held elsewhere, so that the load has its own two.
+    let spare = Decodes::shared().hold_spare_fetches().await;
+    store.slow_index_gets.store(true, Ordering::SeqCst);
+    follower.catch_up(&lost.committed().await).await.unwrap();
+    drop(spare);
+    assert_eq!(follower.partition().read(State::probes).rows, 3);
+    assert_eq!(store.most_getting.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn an_upload_that_failed_and_lands_all_the_same_is_deleted() {
     let store = Flaky::new();
     let (_lost, writer) = restored_without_index(store.clone(), false, clustered).await;
@@ -1525,8 +1698,7 @@ async fn a_repair_that_gave_way_keeps_its_place_past_a_round_with_nothing_to_mer
             .indexes_pass(&move || flush_due.load(Ordering::SeqCst))
             .await
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(builds.asking(), 1);
+    until_queued(&builds).await;
     due.store(true, Ordering::SeqCst);
     assert_eq!(queued.await.unwrap().unwrap(), None);
     assert_eq!(writer.merge().await.unwrap(), None, "nothing to merge");
@@ -1556,12 +1728,7 @@ async fn the_place_a_repair_kept_is_given_up_when_asked() {
             .indexes_pass(&move || flush_due.load(Ordering::SeqCst))
             .await
     });
-    let waited = tokio::time::timeout(Duration::from_secs(30), async {
-        while builds.asking() != 1 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    });
-    waited.await.expect("never queued");
+    until_queued(&builds).await;
     due.store(true, Ordering::SeqCst);
     assert_eq!(queued.await.unwrap().unwrap(), None);
     assert_eq!(builds.asking(), 1, "no place kept");
@@ -1585,7 +1752,7 @@ async fn a_queued_repair_gives_way_to_a_merge_that_comes_due() {
     assert!(!writer.partition().figures().merge_due);
     let repairing = writer.clone();
     let queued = tokio::spawn(async move { repairing.rows_pass().await });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until_queued(&builds).await;
     assert!(!queued.is_finished());
     // Over half of its segment dead: a merge is due.
     for batch in deleting(2..=2_101).chunks(500) {
@@ -1651,9 +1818,7 @@ async fn a_writer_restored_in_place_while_its_index_is_repaired_keeps_its_rows()
     let head = committed.manifest.expect("a checkpoint");
     let restore = writer.restore(Some(&head), committed.log_position);
     let restored = tokio::time::timeout(Duration::from_secs(60), restore).await;
-    restored
-        .expect("the restore waits on the repair")
-        .unwrap();
+    restored.expect("the restore waits on the repair").unwrap();
     gate.release.notify_one();
     repair.await.unwrap().unwrap();
     assert_eq!(notes(&writer), ROWS as usize);

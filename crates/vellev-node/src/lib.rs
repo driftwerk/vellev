@@ -3407,9 +3407,10 @@ static ROWS_PASSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1
 /// merge memory, as the repair's build does.
 static INDEX_REPAIRS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-/// The tenants that found [`INDEX_REPAIRS`] taken, first come first: each
-/// time it is let go, the first that still lacks an index file is woken, and
-/// no other.
+/// The tenants that found [`INDEX_REPAIRS`] taken, first come first: as it
+/// is let go, the first that still lacks an index file is woken. One woken
+/// may end its round without coming to take it, so that the end of each
+/// round looks again: see [`pass_on`].
 static REPAIRS_WAITING: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
 
 type Waiting = (Weak<Writer>, Weak<tokio::sync::Notify>);
@@ -3449,15 +3450,50 @@ impl Drop for RepairTurn {
     fn drop(&mut self) {
         let mut waiting = repairs_waiting();
         drop(self.0.take());
-        while let Some((writer, round_due)) = waiting.pop_front() {
-            let (Some(writer), Some(round_due)) = (writer.upgrade(), round_due.upgrade()) else {
-                continue;
-            };
-            if writer.partition().figures().index_missing > 0 {
-                round_due.notify_one();
-                break;
-            }
+        wake_first(&mut waiting);
+    }
+}
+
+/// Wake the first tenant waiting that still lacks an index file, taking it
+/// and any before it off the queue.
+fn wake_first(waiting: &mut VecDeque<Waiting>) {
+    while let Some((writer, round_due)) = waiting.pop_front() {
+        let (Some(writer), Some(round_due)) = (writer.upgrade(), round_due.upgrade()) else {
+            continue;
+        };
+        if writer.partition().figures().index_missing > 0 {
+            round_due.notify_one();
+            break;
         }
+    }
+}
+
+/// Wake the next tenant waiting for the repair, if nothing has it: one woken
+/// before may not have come to take it.
+fn pass_on() {
+    let mut waiting = repairs_waiting();
+    if INDEX_REPAIRS.available_permits() > 0 {
+        wake_first(&mut waiting);
+    }
+}
+
+/// [`pass_on`] as a round is left, however it ends.
+struct PassesOn;
+
+impl Drop for PassesOn {
+    fn drop(&mut self) {
+        pass_on();
+    }
+}
+
+/// Held by a tenant's maintenance task: as it ends, aborted or not, the
+/// tenant waits for the repair no longer, and the next is woken.
+struct LeavesRepairs(Weak<Writer>);
+
+impl Drop for LeavesRepairs {
+    fn drop(&mut self) {
+        repairs_waiting().retain(|(writer, _)| !writer.ptr_eq(&self.0));
+        pass_on();
     }
 }
 
@@ -3474,6 +3510,30 @@ pub async fn hold_rows_passes() -> RowsPassesHeld {
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct RowsPassesHeld(#[allow(dead_code)] tokio::sync::SemaphorePermit<'static>);
+
+/// The node's one index repair held: no tenant of this process is given an
+/// index file until it is dropped. Waits for a repair under way to end
+/// first. Nothing in the node calls it. For tests that show what a round
+/// does when another tenant's repair is under way.
+#[doc(hidden)]
+pub async fn hold_index_repair_turn() -> IndexRepairHeld {
+    IndexRepairHeld(INDEX_REPAIRS.acquire().await.expect("never closed"))
+}
+
+/// How many tenants of this process are waiting for the index repair. For
+/// tests that order what they do on one being there.
+#[doc(hidden)]
+pub fn tenants_waiting_for_index_repair() -> usize {
+    let waiting = repairs_waiting();
+    let there = waiting.iter().filter(|(writer, _)| writer.strong_count() > 0);
+    there.count()
+}
+
+/// The index repair of this process held: see [`hold_index_repair_turn`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct IndexRepairHeld(#[allow(dead_code)] tokio::sync::SemaphorePermit<'static>);
+
 /// The segments the tenants this node writes hold: those with an index file
 /// (a clustered vector index for at least one of their collections) and the
 /// rest, each with their rows as written: rows since replaced or deleted
@@ -5863,9 +5923,10 @@ impl Inner {
             task: "maintenance",
             given_up: self.given_up.clone(),
         };
+        let leaves = LeavesRepairs(Arc::downgrade(&work.writer));
         let work = Arc::downgrade(work);
         let maintaining = tokio::spawn(async move {
-            let _ends = ends;
+            let (_ends, _leaves) = (ends, leaves);
             // A flush told of in a lapse, its round yet to run. A hold back
             // by the next look would otherwise wait for `every`.
             let mut told = false;
@@ -5884,10 +5945,13 @@ impl Inner {
                     return;
                 }
                 if !work.held() {
+                    // It may have been woken for the repair.
+                    pass_on();
                     continue;
                 }
                 told = false;
                 let through = work.settling.flushed.load(Ordering::SeqCst);
+                let _passes_on = PassesOn;
                 let maintained = work.maintained(coordinator.as_ref(), restore_window, grace);
                 match maintained.await {
                     Ok(None) => {}

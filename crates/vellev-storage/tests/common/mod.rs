@@ -31,6 +31,16 @@ pub use vellev_storage::{Filter, Follower, Mutation, State, StorageError, Writer
 
 pub const TTL: Duration = Duration::from_secs(30);
 
+/// A node's room for builds under its memory line, as the test sets it.
+#[derive(Debug)]
+pub struct RoomFor(pub AtomicUsize);
+
+impl vellev_storage::Room for RoomFor {
+    fn bytes(&self) -> Option<usize> {
+        Some(self.0.load(Ordering::SeqCst))
+    }
+}
+
 pub fn name(collection: &str) -> CollectionName {
     CollectionName::new(collection).unwrap()
 }

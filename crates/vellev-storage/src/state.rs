@@ -522,10 +522,13 @@ pub(crate) struct Loaded {
     /// What its rows and indexes come to, if worked out as they were built.
     pub parts: Option<Parts>,
     /// The index file the manifest named for it as these indexes were made,
-    /// if it has been adopted and that file was taken: a load whose
-    /// manifest names another takes up that file alone.
+    /// if it has been adopted, unless a load that held the segment did not
+    /// take that file: a load whose manifest names another takes up that
+    /// file alone.
     pub index_key: Option<String>,
-    /// Set where the file its entry names was not taken.
+    /// Set where a load that held the segment did not take the file its
+    /// entry names. A first load sets none: what it cannot read it searches
+    /// without, and that is counted by what the segment then lacks.
     pub not_taken: Option<NotTaken>,
 }
 
@@ -559,7 +562,8 @@ impl Loaded {
 
     /// The segment, its indexes built already, searching with the clustered
     /// indexes of `stored`, read from the file under `index_key`: `None` if
-    /// any of them does not fit its rows.
+    /// any of them does not fit its rows, or the file lacks one for a
+    /// collection this searches by a clustered index.
     pub fn with_index(
         &self,
         stored: &Stored,
@@ -567,6 +571,14 @@ impl Loaded {
         catalog: &Catalog,
     ) -> Option<Self> {
         let mut indexes = Indexes::clone(self.indexes.as_deref()?);
+        let lacks_one = indexes.iter().any(|(collection, index)| {
+            matches!(index.vectors, Some(Vectors::Clustered(_)))
+                && catalog.schema(*collection).is_some()
+                && !stored.contains_key(collection)
+        });
+        if lacks_one {
+            return None;
+        }
         for (collection, clustered) in stored {
             // One of a collection dropped since is of no use, and no fault.
             let Some(schema) = catalog.schema(*collection) else {
@@ -2701,8 +2713,9 @@ impl Unindexed {
     /// Each collection searched by a scan given its index: the one in
     /// `listed`, the file the segment names, if that fits its vectors, and
     /// otherwise one built here, as a merge would. An index held already is
-    /// kept; where `listed` has one for its collection that does not fit,
-    /// the file is to be written anew, as though one had been built.
+    /// kept; where `listed` has none for its collection, or one that does
+    /// not fit, the file is to be written anew, as though one had been
+    /// built.
     pub fn build(
         &self,
         listed: &Stored,
@@ -2725,12 +2738,12 @@ impl Unindexed {
                 .collect()
         };
         let mut built = self.held.iter().any(|(collection, _, _, distance)| {
-            listed
-                .get(collection)
-                .zip(*distance)
-                .is_some_and(|(index, distance)| {
-                    index.fit(distance, &rows_of(*collection)).is_err()
-                })
+            // None for a collection dropped since, which the file may lack.
+            distance.is_some_and(|distance| {
+                listed
+                    .get(collection)
+                    .is_none_or(|index| index.fit(distance, &rows_of(*collection)).is_err())
+            })
         });
         for scanned in &self.scanned {
             let collection = scanned.collection;
@@ -2805,7 +2818,9 @@ impl State {
     /// Whether `segment` lacks an index file it is due.
     fn lacks_index(&self, segment: &Segment, above: usize) -> bool {
         let clustered = |index: &LayerIndex| matches!(index.vectors, Some(Vectors::Clustered(_)));
-        segment.not_taken.is_some()
+        // A note on a segment with no clustered index is of nothing a
+        // repair could write.
+        segment.not_taken.is_some() && segment.indexes.values().any(clustered)
             || !self.scanned(segment, above).is_empty()
             || segment.meta.index.is_none() && segment.indexes.values().any(clustered)
     }
@@ -7366,7 +7381,20 @@ mod tests {
             );
         }
 
-        /// Merge a run of segments if there is one to merge.
+        #[test]
+    fn a_note_on_a_segment_with_no_clustered_index_counts_nothing() {
+        let mut built = Built::new(&["notes"]);
+        built.commit(vec![upsert(0, 1, 1)]);
+        built.flush();
+        built.state.segments[0].not_taken = Some(NotTaken {
+            index: "index-1".to_string(),
+            tries: 1,
+            until: tokio::time::Instant::now(),
+        });
+        assert_eq!(built.state.index_missing(0), 0);
+    }
+
+    /// Merge a run of segments if there is one to merge.
         fn merge(&mut self) -> bool {
             let merging = Merging {
                 fanout: 2,
