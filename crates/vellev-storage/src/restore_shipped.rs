@@ -32,9 +32,9 @@
 //! took before shipping started again have no link, so a moment between such
 //! a commit and the base can still be given the shared history (the store
 //! cannot show it); a moment before the oldest link may find nothing and is
-//! then refused without naming a position; and a base link that cannot be read fails a restore by moment
-//! from before the break, loudly. `Latest` proves
-//! the chain of headers and the checkpoint's manifest, not that each
+//! then refused without naming a position; and a base link that cannot be
+//! read fails a restore by moment from before the break, loudly. `Latest`
+//! proves the chain of headers and the checkpoint's manifest, not that each
 //! checkpoint file is there and whole: that is found as each is read, which
 //! fails the restore and goes on to no older point.
 //!

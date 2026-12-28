@@ -63,8 +63,7 @@ impl Break {
     /// shipping has started again, none do, and it says that nothing after
     /// the break can be restored yet. Between two breaks with no link from
     /// the one's `before` to the other's `after`, it says that nothing is
-    /// there, and names no position of the links beyond the later one's
-    /// `after`, which are of its lost run or past it.
+    /// there.
     pub(crate) fn refusal(
         &self,
         what: &str,
