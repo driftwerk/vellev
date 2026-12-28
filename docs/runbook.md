@@ -572,7 +572,7 @@ a time, and, only when it has something to delete, reads again the records
 it always keeps (the newest, and the newest holding data: 1 to 3 gets) and
 lists the records a second time, then deletes. A listing is a call for each
 1,000 keys. Which records it remembers (DW-1005, "Reading every record"
-below) sets what a pass costs:
+above) sets what a pass costs:
 
 - **A node's first turn at a tenant reads every record kept** (`R` + 1
   gets). So does every turn where the backup store's ETags are not the MD5
