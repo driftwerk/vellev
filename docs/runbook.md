@@ -758,7 +758,9 @@ keep node clocks on NTP, and watch for clock steps on database failover.
   the deploy runs.
 - **During a rolling deploy** of the DW-1244 release, an older node's backup
   clean-up can still delete a file a newer node's backup has reused (see
-  "What a backup clean-up deletes").
+  "What a backup clean-up deletes"), and an older node does not confirm its
+  claim before recording a backup. Ask for no point restore until every node
+  runs this release.
 - **Rollback** to a release before DW-680 reads everything this release
   wrote: a restored tenant's files differ only in their names. It brings
   the old hazard back for as long as the older release runs.
