@@ -9,17 +9,19 @@
 mod counting;
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use chrono::{TimeZone, Utc};
 use counting::Counting;
 use object_store::memory::InMemory;
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
-    ObjectId, Property, TenantId,
+    ObjectId, Partition, Property, TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{Freshness, Node, Settings};
 use vellev_storage::blobs::ObjectBlobs;
-use vellev_storage::coordinator::MemoryCoordinator;
+use vellev_storage::coordinator::{Coordinator, ManualClock, MemoryCoordinator, PartitionKey};
 use vellev_storage::{Mutation, State};
 
 fn id(name: &str) -> TenantId {
@@ -100,5 +102,67 @@ async fn a_strong_read_on_the_writer_asks_the_coordinator_once() {
         (after.0 - before.0, after.1 - before.1, after.2 - before.2),
         (0, 0, 1),
         "(committed, holder, committed_held) calls made by the read"
+    );
+}
+
+/// The lease moves while a strong read waits: the read has had the committed
+/// state and the holder answered, and is held there; another node takes the
+/// lease (the first one's has run out) and commits; then the read goes on.
+/// What it promises is everything committed when it arrived (`Freshness::
+/// Strong`), so it must return those notes. It is not required to return the
+/// later one.
+#[tokio::test(start_paused = true)]
+async fn a_strong_read_held_while_the_lease_moves_returns_what_was_committed_before_it() {
+    let clock = Arc::new(ManualClock::starting_at(
+        Utc.with_ymd_and_hms(2026, 10, 5, 9, 0, 0).unwrap(),
+    ));
+    let memory = Arc::new(MemoryCoordinator::new(clock.clone()));
+    let counting = Arc::new(Counting::over(memory.clone()));
+    let blobs = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let lease = Duration::from_secs(30);
+    let node_over = |coordinator: Arc<dyn Coordinator>, node: NodeId| {
+        Node::new(
+            coordinator,
+            blobs.clone(),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            Settings {
+                warm: None,
+                lease,
+                ..Settings::new(node)
+            },
+        )
+    };
+    let second = NodeId::generate("second");
+    let a = node_over(counting.clone(), NodeId::generate("first"));
+    let b = node_over(memory.clone(), second.clone());
+
+    a.create_tenant(&id("acme")).await.unwrap();
+    let writer = a.tenant(&id("acme")).await.unwrap();
+    writer.write(vec![schema(), note(1)]).await.unwrap();
+    writer.write(vec![note(2)]).await.unwrap();
+
+    let (reached, release) = counting.hold_next_held();
+    let reading = a.reader(&id("acme"), Freshness::Strong);
+    tokio::pin!(reading);
+    tokio::select! {
+        _ = &mut reading => panic!("the read was not held after the coordinator answered"),
+        _ = reached.notified() => {}
+    }
+
+    // The first node's lease runs out, the second takes it and commits.
+    clock.advance(lease * 2);
+    let taken = b.tenant(&id("acme")).await.unwrap();
+    taken.write(vec![note(3)]).await.unwrap();
+    let key = PartitionKey {
+        tenant: id("acme"),
+        partition: Partition::DEFAULT,
+    };
+    assert_eq!(memory.holder(&key).await.unwrap(), Some(second));
+
+    release.notify_one();
+    let read = reading.await.unwrap();
+    assert!(
+        read.read(count) >= 2,
+        "everything committed before the read arrived"
     );
 }

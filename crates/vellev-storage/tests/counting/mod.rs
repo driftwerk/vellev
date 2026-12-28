@@ -1,15 +1,17 @@
 //! A coordinator that counts the reads of a partition's committed state
 //! and holder made through it, and otherwise passes every call on
 //! (DW-1190). Made from `Bounded`'s impl, so it passes on every method of
-//! the trait.
+//! the trait. A test can hold the next `committed_held` after it has read
+//! its answer (`hold_next_held`), to move a lease while a read waits.
 
 #![allow(dead_code, unused_imports)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use tokio::sync::Notify;
 use uuid::Uuid;
 use vellev_core::{NodeId, RequestId, TenantId};
 use vellev_storage::coordinator::{
@@ -29,6 +31,15 @@ pub struct Counting {
     committed: AtomicUsize,
     holder: AtomicUsize,
     held: AtomicUsize,
+    hold: Mutex<Option<Hold>>,
+}
+
+/// A stop armed after the next `committed_held` has answered: the call
+/// says it reached the stop, then waits to be let go.
+#[derive(Debug)]
+struct Hold {
+    reached: Arc<Notify>,
+    release: Arc<Notify>,
 }
 
 impl Counting {
@@ -38,7 +49,20 @@ impl Counting {
             committed: AtomicUsize::new(0),
             holder: AtomicUsize::new(0),
             held: AtomicUsize::new(0),
+            hold: Mutex::new(None),
         }
+    }
+
+    /// Hold the next `committed_held` after it has read its answer, and
+    /// before it returns it. The first notify is given once the call is
+    /// held; the second lets it go, and may be given before it is held.
+    pub fn hold_next_held(&self) -> (Arc<Notify>, Arc<Notify>) {
+        let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *self.hold.lock().unwrap() = Some(Hold {
+            reached: reached.clone(),
+            release: release.clone(),
+        });
+        (reached, release)
     }
 
     /// Calls of `committed` so far.
@@ -116,7 +140,13 @@ impl Coordinator for Counting {
         key: &PartitionKey,
     ) -> Result<Option<(Committed, Option<NodeId>)>> {
         self.held.fetch_add(1, Ordering::SeqCst);
-        self.inner.committed_held(key).await
+        let answer = self.inner.committed_held(key).await;
+        let hold = self.hold.lock().unwrap().take();
+        if let Some(hold) = hold {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
+        answer
     }
 
     async fn cleaned(&self, key: &PartitionKey) -> Result<Option<Cleaned>> {
