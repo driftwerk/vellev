@@ -322,15 +322,27 @@ pub async fn assemble(
         // restored to an earlier time can be behind the commits it lost: the
         // new history's links can then be older than the lost ones, and the
         // halving above lands at or below the break for a moment that is
-        // after the commit at its `after`. That is an older state than the
-        // moment asked for, and it is refused, not given.
+        // after the commit at its `after`. And a clock so far behind that the
+        // new base is older than the last shared commit puts a moment between
+        // them: the search, taking times to rise, settles on a shared commit
+        // before the moment while a commit of the new history is at or
+        // before it too. Either way that is an older state than the moment
+        // asked for, and it is refused, not given.
         if let Point::At(moment) = point {
             for found in &breaks {
-                if target <= found.after && positions.binary_search(&found.after).is_ok() {
-                    let shared = link_at(store, timeline, found.after).await?;
-                    if moment > shared.header.committed_at {
-                        return Err(found.refusal("that moment", &breaks, &positions));
+                if target > found.after || positions.binary_search(&found.after).is_err() {
+                    continue;
+                }
+                let shared = link_at(store, timeline, found.after).await?;
+                let from = positions.partition_point(|position| *position < found.before);
+                let newer = match positions.get(from) {
+                    Some(&first) => {
+                        Some(link_at(store, timeline, first).await?.header.committed_at)
                     }
+                    None => None,
+                };
+                if moment > shared.header.committed_at || newer.is_some_and(|at| at <= moment) {
+                    return Err(found.refusal("that moment", &breaks, &positions));
                 }
             }
         }

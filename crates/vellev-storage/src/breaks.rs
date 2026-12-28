@@ -71,12 +71,24 @@ impl Break {
         let run = self.joined(breaks);
         let earlier = breaks.iter().map(|found| found.before);
         let earlier = earlier.filter(|before| *before <= run.after).max();
-        let earlier = match earlier {
-            Some(from) if from == run.after => format!("position {}", from.0),
-            Some(from) => format!("positions {} to {}", from.0, run.after.0),
-            // After 0: no position is shared.
-            None if run.after.0 == 0 => "nothing earlier".into(),
-            None => format!("position {} and earlier", run.after.0),
+        // Only positions with a link: the newest at or below where the
+        // histories parted, and, after an earlier break, the first at or
+        // above where shipping started again after it.
+        let last = shipped
+            .partition_point(|position| *position <= run.after)
+            .checked_sub(1)
+            .map(|at| shipped[at]);
+        let earlier = match (earlier, last) {
+            (Some(from), Some(last)) => {
+                match shipped.get(shipped.partition_point(|position| *position < from)) {
+                    Some(&first) if first == last => format!("position {}", first.0),
+                    Some(&first) if first < last => format!("positions {} to {}", first.0, last.0),
+                    _ => "nothing earlier".into(),
+                }
+            }
+            // After 0, or with no link at or below: nothing is shared.
+            (None, Some(last)) => format!("position {} and earlier", last.0),
+            (_, None) => "nothing earlier".into(),
         };
         let later = breaks.iter().map(|found| found.after);
         let later = later.filter(|after| *after >= run.before).min();
@@ -208,6 +220,18 @@ mod tests {
             &positions(&[1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 15]),
         );
         assert_eq!(said, "position 3 and earlier, and positions 9 to 10");
+        // The earlier half too: the first break's base, 8, was never shipped,
+        // and 9 is the first link after it.
+        let said = restorable_of(
+            both[1],
+            &both,
+            &positions(&[1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 15]),
+        );
+        assert_eq!(said, "positions 9 to 10, and position 15 and later");
+        // Nothing shipped between the first break and the second's `after`:
+        // no position is named there.
+        let said = restorable_of(both[1], &both, &positions(&[1, 2, 3, 4, 5, 6, 7, 11, 15]));
+        assert_eq!(said, "nothing earlier, and position 15 and later");
     }
 
     #[test]
