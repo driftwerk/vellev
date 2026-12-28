@@ -1,0 +1,77 @@
+# DO NOT MERGE. Shows DW-1121's three tests failing without their fix (#340):
+# this branch is the tests' own commit, 59738192, plus this file. The job is
+# green only when they fail for the expected reasons.
+name: DW-1121 failing proof
+
+on:
+  push:
+    branches: [dw-1121-failing-proof]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  proof:
+    name: The three tests fail without the fix
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Run the tests, each command into its own log
+        run: |
+          node=0
+          cargo test -p vellev-node --lib --locked listing_order_tests > node.log 2>&1 || node=$?
+          storage=0
+          cargo test -p vellev-storage --lib --locked a_cache_says_whether_its_store_lists_in_key_order > storage.log 2>&1 || storage=$?
+          echo "$node" > node.status
+          echo "$storage" > storage.status
+
+      - name: Print both logs
+        run: |
+          echo "===== vellev-node: exit $(cat node.status) ====="
+          cat node.log
+          echo "===== vellev-storage: exit $(cat storage.status) ====="
+          cat storage.log
+
+      - name: Check that they failed for the expected reasons
+        run: |
+          wrong=0
+          bad() { echo "NOT TRUE: $1"; wrong=1; }
+
+          # One test's own part of a log: from its header to the next one.
+          own() {
+            awk -v head="---- $2 stdout ----" '
+              $0 == head { on = 1; next }
+              on && (/^---- / || /^failures:/) { on = 0 }
+              on' "$1"
+          }
+          has() { grep -qE -- "$2" <<< "$1"; }
+
+          [ "$(cat node.status)" != 0 ] || bad "the vellev-node command exited with an error"
+          [ "$(cat storage.status)" != 0 ] || bad "the vellev-storage command exited with an error"
+
+          grep -qF 'test result: FAILED. 0 passed; 2 failed; 0 ignored;' node.log ||
+            bad "the vellev-node log has 0 passed; 2 failed; 0 ignored"
+          grep -qF 'test result: FAILED. 0 passed; 1 failed; 0 ignored;' storage.log ||
+            bad "the vellev-storage log has 0 passed; 1 failed; 0 ignored"
+
+          wrappers=$(own node.log backing::listing_order_tests::a_nodes_wrappers_say_whether_their_store_lists_in_key_order)
+          has "$wrappers" 'failed: within$' || bad 'the wrappers test failed on its "within" check'
+          has "$wrappers" '^ *left: true$' || bad "the wrappers test had left: true"
+          has "$wrappers" '^ *right: false$' || bad "the wrappers test had right: false"
+
+          links=$(own node.log backing::listing_order_tests::links_on_local_disk_are_found_through_a_nodes_wrappers)
+          has "$links" 'failed: within, below [0-9]+$' || bad 'the links test failed on its "within, below" check'
+
+          cache=$(own storage.log blobs::tests::a_cache_says_whether_its_store_lists_in_key_order)
+          has "$cache" '^ *left: true$' || bad "the cache test had left: true"
+          has "$cache" '^ *right: false$' || bad "the cache test had right: false"
+
+          [ "$wrong" = 0 ] && echo "All true: the three tests fail without the fix."
+          exit "$wrong"
