@@ -826,6 +826,10 @@ So does a `503` for the coordinator or a store not answering, another node
 holding the tenant, a lost lease, a node stopping or restarting, a copy of
 the tenant still in use on the node, the tenant still being opened, or an
 opening given up because it got no further: ask again.
+A `503` saying `openings given up hold the memory this one needs` means that
+work left over from openings the node gave up on leaves no room to open this
+tenant there: it clears as that work ends, which nothing guarantees, so if it
+does not, restart the node.
 A `500` gives no reason in its answer: it is in the node's log. A damaged
 link, break or log is answered so.
 
