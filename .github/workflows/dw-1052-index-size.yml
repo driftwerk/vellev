@@ -1,0 +1,17 @@
+# DW-1052 scratch, not for main.
+name: DW-1052 index size
+
+on:
+  push:
+    branches: [dw-1052-index-size]
+
+permissions:
+  contents: read
+
+jobs:
+  size:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo test -p vellev-index --release --locked --test text_memory -- --nocapture
