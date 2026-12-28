@@ -682,22 +682,15 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
     /// one statement, so that they are of one moment, and judges the lease
     /// by its own clock.
     ///
-    /// **This default reads them at two moments:** it calls `committed`,
-    /// then `holder`, so a lease taken or run out, or a commit made, between
-    /// the two is told in one and not the other, and it makes two calls where
-    /// the override makes one. A coordinator that wraps another must pass this
-    /// call on to the inner one (as `Bounded` does), and not leave it to the
-    /// default.
+    /// There is no default: calling `committed` and then `holder` would read
+    /// them at two moments, so that a lease taken or run out, or a commit
+    /// made, between the two is told in one and not the other, and would make
+    /// two calls where this makes one. A coordinator that wraps another must
+    /// pass this call on to the inner one (as `Bounded` does).
     async fn committed_held(
         &self,
         key: &PartitionKey,
-    ) -> Result<Option<(Committed, Option<NodeId>)>> {
-        let Some(committed) = self.committed(key).await? else {
-            return Ok(None);
-        };
-        let holder = self.holder(key).await?;
-        Ok(Some((committed, holder)))
-    }
+    ) -> Result<Option<(Committed, Option<NodeId>)>>;
 
     /// What a clean of the partition last recorded it deletes below, if
     /// any clean of this incarnation has: see [`Self::clean_below`]. Fails

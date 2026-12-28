@@ -1,6 +1,9 @@
 //! DW-1190: a strong read on the node that writes a tenant asks the
 //! coordinator once, for the committed state and the holder of the lease
-//! together, and never a second time.
+//! together, and not a second time for the holder. When the writer is
+//! refused, the read goes on to the copy path, which still makes two more
+//! `committed` calls of its own: the calls of the whole read went from four
+//! to three.
 
 #[path = "../../vellev-storage/tests/counting/mod.rs"]
 mod counting;

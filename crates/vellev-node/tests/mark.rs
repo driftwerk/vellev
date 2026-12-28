@@ -3013,6 +3013,7 @@ async fn a_strong_read_past_the_committed_position_asks_the_coordinator_once() {
     let other = b.tenant(&id("acme")).await.unwrap();
     other.write(vec![note(3), note(4), note(6)]).await.unwrap();
     let committed = coordinator.committed(&key("acme")).await.unwrap().unwrap();
+    assert_eq!(committed.generation, open.writer().lease().generation);
     assert!(committed.log_position < open.read(State::position));
 
     let before = (
