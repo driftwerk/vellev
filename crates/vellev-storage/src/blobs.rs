@@ -333,6 +333,20 @@ pub fn unanswered(key: &str, within: Duration) -> StorageError {
 pub struct Listed {
     pub key: String,
     pub modified: chrono::DateTime<chrono::Utc>,
+    /// The store's ETag of the file, if it gives one.
+    pub etag: Option<String>,
+    /// How long the file is, in bytes.
+    pub size: u64,
+}
+
+/// What the store's listing says of a file, as [`Listed`].
+fn as_listed(meta: object_store::ObjectMeta) -> Listed {
+    Listed {
+        key: meta.location.to_string(),
+        modified: meta.last_modified,
+        etag: meta.e_tag,
+        size: meta.size,
+    }
 }
 
 /// Who wrote a file: the lease's generation and the writer instance. Two
@@ -1903,10 +1917,7 @@ impl Blobs for ObjectBlobs {
         let mut listing = self.store.list(Some(&under));
         let mut listed = Vec::new();
         while let Some(meta) = bounded(StoreOp::List, prefix, within, listing.try_next()).await? {
-            listed.push(Listed {
-                key: meta.location.to_string(),
-                modified: meta.last_modified,
-            });
+            listed.push(as_listed(meta));
         }
         Ok(listed)
     }
@@ -1925,10 +1936,7 @@ impl Blobs for ObjectBlobs {
             else {
                 break;
             };
-            listed.push(Listed {
-                key: meta.location.to_string(),
-                modified: meta.last_modified,
-            });
+            listed.push(as_listed(meta));
         }
         Ok(listed)
     }
@@ -1943,10 +1951,7 @@ impl Blobs for ObjectBlobs {
         loop {
             let next = bounded(StoreOp::List, prefix, each, listing.try_next()).await?;
             match next {
-                Some(meta) => listed.push(Listed {
-                    key: meta.location.to_string(),
-                    modified: meta.last_modified,
-                }),
+                Some(meta) => listed.push(as_listed(meta)),
                 None => return Ok(listed),
             }
         }
