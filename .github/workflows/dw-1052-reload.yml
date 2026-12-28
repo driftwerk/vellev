@@ -1,0 +1,25 @@
+# DW-1052 scratch, not for main.
+name: DW-1052 reload memory
+
+on:
+  push:
+    branches: [dw-1052-index-size]
+    paths:
+      - .github/workflows/dw-1052-reload.yml
+      - crates/vellev-storage/tests/reload_memory.rs
+
+permissions:
+  contents: read
+
+jobs:
+  reload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo test -p vellev-storage --release --locked --test reload_memory --no-run
+      - run: |
+          set -o pipefail
+          taskset -c 0-2 cargo test -p vellev-storage --release --locked --test reload_memory -- --nocapture | tee "$RUNNER_TEMP/test.log"
+          # Fails unless exactly one test ran.
+          grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$RUNNER_TEMP/test.log"
