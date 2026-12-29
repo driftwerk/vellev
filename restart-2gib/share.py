@@ -88,9 +88,151 @@ def kernel_lines():
     return [line for line in said if any(w in line.lower() for w in ("oom-kill", "out of memory", "killed process"))]
 
 
+# ---- the report of a kill for memory ---------------------------------------------
+
+# The containers named "node" made so far, the last the one now there, and the
+# control's of the limit proof; the sampler of each node; the reports printed.
+NODE_IDS, CONTROL_IDS, SAMPLERS, PRINTED = [], [], {}, set()
+# What a kill's memory breakdown names, from memory.stat.
+BREAKDOWN = ("anon", "file", "kernel", "sock")
+
+
+def read_kernel():
+    """The kernel's log and None, or None and why it could not be read."""
+    try:
+        got = subprocess.run(["sudo", "-n", "dmesg"], capture_output=True, text=True, errors="replace", timeout=30)
+    except Exception as e:
+        return None, f"dmesg could not be run: {e}"
+    if got.returncode:
+        return None, f"dmesg exited {got.returncode}: {got.stderr.strip()[:300]}"
+    if not got.stdout.strip():
+        return None, "dmesg gave nothing"
+    return got.stdout, None
+
+
+def oom_reports(text):
+    """Each kill's report in the kernel's log: its lines, from "invoked
+    oom-killer" to "Killed process", and what is wrong with it, or None."""
+    reports, open_, named = [], None, None
+    for line in text.splitlines():
+        if "invoked oom-killer" in line:
+            if open_:
+                reports.append((open_, "cut short: no 'Killed process' line before the next report"))
+            open_, named = [line], None
+            continue
+        if "oom-kill:" in line:
+            named = line
+        if open_ is not None:
+            open_.append(line)
+            if "Killed process" in line:
+                reports.append((open_, None))
+                open_, named = None, None
+        elif "Killed process" in line:
+            reports.append(([named, line] if named else [line],
+                            "its start, the 'invoked oom-killer' line, is not in the log"))
+            named = None
+    if open_:
+        reports.append((open_, "cut short: the log ends before its 'Killed process' line"))
+    missing = (("the call trace", ("Call Trace",)), ("the memory figures", ("memory: usage", "Mem-Info")),
+               ("the memory table", ("Memory cgroup stats", "Mem-Info")), ("the task list", ("Tasks state",)))
+    checked = []
+    for lines, wrong in reports:
+        absent = [name for name, marks in missing if not any(mark in line for line in lines for mark in marks)]
+        if absent:
+            wrong = "; ".join(filter(None, [wrong, "missing " + ", ".join(absent)]))
+        checked.append((lines, wrong))
+    return checked
+
+
+def whose(lines):
+    """The containers a report's killed task may be in: the lines naming the
+    cgroup of the task, or of the memory limit that was met."""
+    named = [line.split("task_memcg=", 1)[1] for line in lines if "oom-kill:" in line and "task_memcg=" in line]
+    return named or [line for line in lines if "Memory cgroup stats for" in line]
+
+
+def report_kill(stage, sampler=None, killed=False):
+    """If the node now there was killed for memory, print the kernel's whole
+    report of it and what it held. Never raises, and judges nothing."""
+    try:
+        node = NODE_IDS[-1] if NODE_IDS else None
+        sampler = sampler or SAMPLERS.get(node)
+        killed = killed or bool(sampler and sampler.oom_kills)
+        if not killed:
+            try:
+                killed = node_exists() and oom_killed()
+            except Exception as e:
+                say(f"KILL REPORT ({stage}): whether the node was killed for memory could not be asked: {e}")
+        text, why = read_kernel()
+        mine, unnamed = [], []
+        for lines, wrong in oom_reports(text) if text else []:
+            named = whose(lines)
+            if node and any(node in line for line in named):
+                mine.append((lines, wrong))
+            elif not named and not any("task=python," in line or "(python)" in line or "python invoked oom-killer" in line
+                                       or any(control in line for control in CONTROL_IDS) for line in lines):
+                unnamed.append((lines, wrong))
+        if not killed and not mine:
+            return
+        key = (node, len(mine), len(unnamed), why)
+        if key in PRINTED:
+            return
+        PRINTED.add(key)
+        say(f"KILL REPORT ({stage}) at {now()}: node container {node or 'unknown'}")
+        if why:
+            say(f"KERNEL REPORT not read: {why}")
+        elif not mine:
+            say("KERNEL REPORT not found: no report in the kernel's log names this node's cgroup"
+                + ("" if node else ", whose id is not known"))
+        for lines, wrong in mine:
+            say(f"KERNEL REPORT of the node, {'INCOMPLETE: ' + wrong if wrong else 'whole'}:\n" + "\n".join(lines))
+        for lines, wrong in unnamed:
+            say(f"KERNEL REPORT naming no cgroup, so NOT shown to be the node's ({wrong or 'whole'}):\n"
+                + "\n".join(lines))
+        say(held_at_kill(sampler))
+    except Exception as e:
+        say(f"KILL REPORT ({stage}) failed: {e!r}")
+
+
+def held_at_kill(sampler):
+    """The node's memory at its sampler's last reading before the kill."""
+    if not sampler:
+        return "MEMORY AT KILL not read: no sampler ran for this node"
+    if not sampler.seen:
+        return "MEMORY AT KILL not read: the sampler got no reading of memory.stat before the kill"
+    at, stat = sampler.seen
+    noticed, by = sampler.noticed, "the sampler, from memory.events"
+    if noticed is None:
+        noticed, by = time.monotonic(), "this report: the sampler saw no kill"
+    said = []
+    for name in BREAKDOWN:
+        value = stat.get(name, "")
+        said.append(f"{name}={int(value) // 1024}KiB" if value.isdigit() else
+                    f"{name}=MISSING(not in memory.stat)" if name not in stat else f"{name}=UNREADABLE({value!r})")
+    return f"MEMORY AT KILL: {' '.join(said)}, read {noticed - at:.2f} s before the kill was noticed ({by})"
+
+
+def watch_node(stage):
+    """A sampler for a node the driver does not otherwise sample, or None."""
+    try:
+        return Sampler()
+    except Exception as e:
+        say(f"MEMORY ({stage}): no sampler could be started: {e}")
+        return None
+
+
+def watched(stage, sampler):
+    """Stop such a sampler, and report a kill of its node."""
+    if sampler:
+        sampler.done.set()
+        sampler.thread.join()
+    report_kill(stage, sampler)
+
+
 def end(kind, why):
     say(f"{kind} (cell {CELL}, job {JOB}) at {now()}: {why}")
     say(f"::error title={kind} ({CELL}, job {JOB})::{' '.join(why.split())[:900]}")
+    report_kill("at the end of the job")
     say(node_log())
     say("\n".join(kernel_lines()[-20:]))
     sys.exit(1)
@@ -219,10 +361,11 @@ def create(database, gb=NODE_GB, volume="data", extra=(), test_settings=True):
                 "VELLEV_EMBEDDING_URLS=http://embed:8000", "VELLEV_METRICS_LISTEN=0.0.0.0:9464", *extra]
     if test_settings:
         settings += [f"VELLEV_MEMORY_MB={MEMORY_MB}", f"VELLEV_LOCAL_MODELS={LOCAL_MODELS}"]
-    sh("docker", "create", "--name", "node", "--network", "prove", f"--memory={gb}g", f"--memory-swap={gb}g",
+    made = sh("docker", "create", "--name", "node", "--network", "prove", f"--memory={gb}g", f"--memory-swap={gb}g",
        f"--cpus={CPUS}", "-p", "127.0.0.1:58152:8080", "-p", "127.0.0.1:58153:9464",
        "-v", f"{volume}:/data", "-v", "models:/var/lib/vellev/models",
        *[a for s in settings for a in ("-e", s)], "vellev:build")
+    NODE_IDS.append(made.strip() or None)
     limits = inspect("{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}")
     if limits != f"{gb << 30} {gb << 30}":
         raise RuntimeError(f"the container's limits are {limits}")
@@ -236,6 +379,9 @@ class Sampler:
         self.anon = self.window = self.peak = self.oom_kills = self.read = 0
         self.over_at = None
         self.last, self.gap = time.monotonic(), 0.0
+        # The last reading of memory.stat before any kill, and when one was seen.
+        self.seen = self.noticed = None
+        SAMPLERS[NODE_IDS[-1] if NODE_IDS else None] = self
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -247,7 +393,8 @@ class Sampler:
     def run(self):
         while not self.done.is_set():
             try:
-                anon = int(self.fields("memory.stat")["anon"])
+                stat = self.fields("memory.stat")
+                anon = int(stat["anon"])
                 self.read += 1
                 read_at = time.monotonic()
                 self.gap, self.last = max(self.gap, read_at - self.last), read_at
@@ -256,6 +403,10 @@ class Sampler:
                 if anon >> 20 > ANON_LINE_MIB and not self.over_at and not REHEARSAL:
                     self.over_at = time.time()
                 self.oom_kills = max(self.oom_kills, int(self.fields("memory.events")["oom_kill"]))
+                if self.oom_kills:
+                    self.noticed = self.noticed or time.monotonic()
+                else:  # read before the events that show no kill
+                    self.seen = (read_at, stat)
                 with open(f"{self.base}/memory.peak") as f:
                     self.peak = max(self.peak, int(f.read()))
             except (OSError, KeyError, ValueError):
@@ -477,6 +628,7 @@ def fetch_model():
             time.sleep(10)
             sampler.stop()
             say(f"MODEL REFERENCE, a node alone with the model: {sampler.figures()}")
+            report_kill("the model's node", sampler)
             sh("docker", "rm", "-f", "node")
             return
         except Exception as e:
@@ -510,6 +662,10 @@ def limit_proof():
     got = subprocess.run(["docker", "run", "--name", "control", f"--memory={NODE_GB}g", f"--memory-swap={NODE_GB}g",
                           f"--cpus={CPUS}", "python:3-slim", "python", "-c", hungry], capture_output=True, text=True)
     killed = oom_killed("control")
+    try:
+        CONTROL_IDS.append(inspect("{{.Id}}", "control"))
+    except Exception as e:
+        say(f"PROOF the control's container id could not be read: {e}")
     say(f"PROOF memory.max={max_} memory.swap.max={swap} vellev_cgroup_memory_max_bytes={metric} "
         f"control_of_2.5GiB: exit={got.returncode} OOMKilled={killed}")
     sh("docker", "rm", "-f", "control")
@@ -758,6 +914,8 @@ def memory_failure(sampler):
 # ---- the check, on a node with room ---------------------------------------------
 
 
+CHECKING = []  # the check node's sampler, until it is stopped
+
 KEPT = threading.local()
 
 
@@ -826,6 +984,7 @@ def check(ledger, maybe):
     deadline = time.time() + CHECK_WITHIN
     create("base", gb=CHECK_GB, test_settings=False)
     sh("docker", "start", "node")
+    CHECKING.append(watch_node("the check"))
     if not ready(CHECK_WITHIN):
         say(f"CHECK the node did not become ready\n{node_log(20)}")
         return "check failed"
@@ -952,8 +1111,11 @@ def one_start(n, fill_ledger, backlog, outside):
     say(f"LOG start={n}, the end of the node's log:\n{node_log(200)}")
     if failures or not ledger_ok:
         say("KERNEL start={}:\n{}".format(n, "\n".join(kernel_lines()[before:])))
+    report_kill(f"start {n}", sampler)
     sh("docker", "rm", "-f", "node")
     data = check(ledger, maybe) if ledger_ok else "check failed"
+    if CHECKING:
+        watched(f"start {n}, the check", CHECKING.pop())
     if data != "ok":
         fail(data)
     fault = outside.during(start_began, failed_at) if failures else None
