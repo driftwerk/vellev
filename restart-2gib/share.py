@@ -1003,12 +1003,13 @@ def main():
         say(f"PASS cell {CELL} job {JOB}: not seen in these {STARTS} starts of one fill")
 
 
-try:
-    main()
-except SystemExit:
-    raise
-except Exception:
-    say(traceback.format_exc())
-    if not RESTARTED:
-        fill_problem("the driver or the runner failed")
-    end("FAIL, the driver failed after the restart", traceback.format_exc()[-600:])
+if __name__ == "__main__":  # fill.py imports the functions above
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:
+        say(traceback.format_exc())
+        if not RESTARTED:
+            fill_problem("the driver or the runner failed")
+        end("FAIL, the driver failed after the restart", traceback.format_exc()[-600:])
