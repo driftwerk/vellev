@@ -1,0 +1,40 @@
+name: VEL-84 proof
+
+# Proof only, on a branch that is never merged: each job but the first takes
+# one part of a fix out and is meant to fail at the test for it.
+on:
+  push:
+    branches: [scratch/vel-84-proof-4]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  proof:
+    name: ${{ matrix.change }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        change: [nothing, no-wake-after-a-round, no-wake-after-an-opening, newer-file-not-counted]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: python3 proof/mutate.py ${{ matrix.change }}
+      - run: git diff
+      - name: The writer's tests
+        run: |
+          cargo test --locked -p vellev-storage --test restore_shipped -- --exact \
+            a_newer_releases_index_is_set_aside_and_the_segment_behind_it_is_due \
+            an_index_over_the_cap_is_left_alone_and_takes_no_turn
+      - name: The node's tests
+        if: always()
+        run: |
+          cargo test --locked -p vellev-node --test node -- --exact \
+            a_repair_put_off_is_made_once_its_wait_ends_with_nothing_more_written \
+            a_tenant_opened_lacking_an_index_is_given_it_after_a_wait_not_at_once
