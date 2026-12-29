@@ -1936,6 +1936,9 @@ pub struct Writer {
     writing: Mutex<()>,
     /// Set for good once an attempt fails or is given up part way.
     closed: AtomicBool,
+    /// Set while the group under way only asks who is current, and left set
+    /// if it is dropped there: see [`Self::only_asking`].
+    asking: AtomicBool,
     /// Held while a flush builds its segment without `writing`, and while
     /// a merge plans and while it commits, so that what replaces segments
     /// goes one at a time, and a flush never builds on a state a merge is
@@ -2829,6 +2832,7 @@ impl Writer {
             in_lots: AtomicBool::new(false),
             writing: Mutex::new(()),
             closed: AtomicBool::new(false),
+            asking: AtomicBool::new(false),
             building: Arc::new(Mutex::new(())),
             restoring: Arc::default(),
             held: Arc::default(),
@@ -3042,7 +3046,9 @@ impl Writer {
 
     /// Whether the writer can write no more: an attempt to commit failed,
     /// or was given up part way, so its outcome is unknown or the lease is
-    /// lost. Anything else that fails leaves the writer as it was.
+    /// lost; or, asked who is current before it answered with no commit, the
+    /// coordinator said the partition is no longer its own (DW-1261).
+    /// Anything else that fails leaves the writer as it was.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
@@ -3195,6 +3201,7 @@ impl Writer {
         batches: Vec<Batch>,
         made: Embedded,
     ) -> Result<Vec<Result<Receipt>>> {
+        self.asking.store(false, Ordering::SeqCst);
         self.not_lost()?;
         let turn = self.turn().await?;
         if self.restoring.load(Ordering::SeqCst) {
@@ -3354,7 +3361,9 @@ impl Writer {
             // Answers already recorded are of commits made: a group of those
             // alone asks nothing.
             if drafted.contains(&true) {
+                self.asking.store(true, Ordering::SeqCst);
                 unsure = self.still_current(&turn).await.err();
+                self.asking.store(false, Ordering::SeqCst);
             }
             position
         } else {
@@ -4427,10 +4436,16 @@ impl Writer {
         Ok(committed)
     }
 
+    /// Whether the group under way, or the one last given up, was asking
+    /// who is current: such a group makes no commit (DW-1261).
+    pub(crate) fn only_asking(&self) -> bool {
+        self.asking.load(Ordering::SeqCst)
+    }
+
     /// See that this writer is still the partition's before it answers from
-    /// its own state with no commit to be refused (DW-1261): a commit of
-    /// its would still be taken. Asked as often, and waited for as long, as
-    /// a commit is.
+    /// its own state with no commit to be refused (DW-1261): nothing else
+    /// would tell it that it was overtaken. Asked as often, and waited for
+    /// as long, as a commit is.
     ///
     /// The turn is held, so that no commit of this writer's own lands
     /// between what it holds and what the coordinator is asked.
