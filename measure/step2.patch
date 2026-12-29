@@ -1,0 +1,193 @@
+diff --git a/crates/vellev-storage/src/lib.rs b/crates/vellev-storage/src/lib.rs
+index 5cd6f22d..4319579b 100644
+--- a/crates/vellev-storage/src/lib.rs
++++ b/crates/vellev-storage/src/lib.rs
+@@ -32,6 +32,7 @@ mod mutation;
+ mod partition;
+ mod piecewise;
+ pub mod prefix;
++pub mod probe;
+ mod published;
+ pub mod restore_shipped;
+ pub mod retention;
+diff --git a/crates/vellev-storage/src/partition.rs b/crates/vellev-storage/src/partition.rs
+index d4623438..c40b7e3b 100644
+--- a/crates/vellev-storage/src/partition.rs
++++ b/crates/vellev-storage/src/partition.rs
+@@ -433,7 +433,9 @@ impl InParts {
+                         log.map(|log| (key, log))
+                     })
+                     .await?;
+-                    decoded?
++                    let decoded = decoded?;
++                    crate::probe::mark("apply-decoded");
++                    decoded
+                 }
+                 (None, None) => {
+                     return Err(StorageError::corrupt(&key, "a log to replay was not read"));
+@@ -843,6 +845,9 @@ impl Ahead {
+                                 then();
+                             }
+                             let mut head = decode_head(&decoding, &bytes);
++                            if matches!(head, Ok(Head::Log(_))) {
++                                crate::probe::mark("walk-decoded");
++                            }
+                             if let (Some(lean), Ok(head)) = (&lean, &mut head) {
+                                 lean.trim(&decoding, head);
+                             }
+@@ -1898,7 +1903,11 @@ impl Partition {
+                     if let Some(lean) = &lean {
+                         lean.read(&key, bytes.len());
+                     }
+-                    decode_head(&key, &bytes)?
++                    let head = decode_head(&key, &bytes)?;
++                    if matches!(head, Head::Log(_)) {
++                        crate::probe::mark("walk-decoded");
++                    }
++                    head
+                 }
+             };
+             if let Some(lean) = &lean {
+@@ -1925,6 +1934,7 @@ impl Partition {
+                 }
+             }
+         };
++        crate::probe::mark("walk-end");
+         logs.reverse();
+         Ok(Some(Tail { checkpoint, logs }))
+     }
+@@ -2026,6 +2036,7 @@ impl Partition {
+                     .await?
+             }
+         };
++        crate::probe::mark("segments-loaded");
+         let tokenized_on = segments
+             .iter()
+             .map(|loaded: &Loaded| loaded.tokenized_on)
+@@ -2043,6 +2054,7 @@ impl Partition {
+         }
+         let replay = try_join_all(manifest.replay.iter().map(|key| async move {
+             let log: LogSegment = decode(key, Kind::Log, &self.fetch(key).await?)?;
++            crate::probe::mark("checkpoint-decoded");
+             Ok::<_, StorageError>((key.clone(), log))
+         }))
+         .await?;
+diff --git a/crates/vellev-storage/src/probe.rs b/crates/vellev-storage/src/probe.rs
+new file mode 100644
+index 00000000..a36042e6
+--- /dev/null
++++ b/crates/vellev-storage/src/probe.rs
+@@ -0,0 +1,89 @@
++//! DW-1214, measurement only. DO NOT MERGE.
++//!
++//! A line on stderr at each mark of a load, and from a thread every 20 ms,
++//! saying what jemalloc and the node's cgroup hold.
++
++use std::ffi::{c_void, CStr};
++use std::sync::OnceLock;
++use std::time::{Duration, Instant};
++
++static BEGAN: OnceLock<Instant> = OnceLock::new();
++
++/// jemalloc's value under `name`, which must be of a `T`'s size.
++fn asked<T: Copy + Default>(name: &CStr) -> Option<T> {
++    let mut value = T::default();
++    let mut size = std::mem::size_of::<T>();
++    // SAFETY: each name asked here is jemalloc's, of a value of T's size.
++    let failed = unsafe {
++        tikv_jemalloc_sys::mallctl(
++            name.as_ptr(),
++            (&mut value as *mut T).cast::<c_void>(),
++            &mut size,
++            std::ptr::null_mut(),
++            0,
++        )
++    };
++    (failed == 0).then_some(value)
++}
++
++/// Whether jemalloc's statistics were refreshed.
++fn advanced() -> bool {
++    let mut epoch: u64 = 1;
++    // SAFETY: `epoch` takes a u64, written here and not read back.
++    let failed = unsafe {
++        tikv_jemalloc_sys::mallctl(
++            c"epoch".as_ptr(),
++            std::ptr::null_mut(),
++            std::ptr::null_mut(),
++            (&mut epoch as *mut u64).cast::<c_void>(),
++            std::mem::size_of::<u64>(),
++        )
++    };
++    failed == 0
++}
++
++fn said<T: std::fmt::Display>(value: Option<T>) -> String {
++    value.map_or_else(|| "?".to_string(), |value| value.to_string())
++}
++
++fn anon() -> Option<u64> {
++    let stat = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").ok()?;
++    let line = stat.lines().find_map(|line| line.strip_prefix("anon "))?;
++    line.parse().ok()
++}
++
++/// One line of what is held now. Nothing before [`start`].
++pub(crate) fn mark(at: &str) {
++    let Some(began) = BEGAN.get() else { return };
++    let fresh = advanced();
++    let stat = |name: &CStr| asked::<usize>(name).filter(|_| fresh);
++    let page = asked::<usize>(c"arenas.page");
++    let pages = |name: &CStr| stat(name).zip(page).map(|(pages, page)| pages * page);
++    eprintln!(
++        "PROBE ms={} at={at} allocated={} active={} resident={} retained={} dirty={} muzzy={} anon={}",
++        began.elapsed().as_millis(),
++        said(stat(c"stats.allocated")),
++        said(stat(c"stats.active")),
++        said(stat(c"stats.resident")),
++        said(stat(c"stats.retained")),
++        said(pages(c"stats.arenas.4096.pdirty")),
++        said(pages(c"stats.arenas.4096.pmuzzy")),
++        said(anon()),
++    );
++}
++
++/// Say how jemalloc decays, and sample every 20 ms from now on.
++pub fn start() {
++    if BEGAN.set(Instant::now()).is_err() {
++        return;
++    }
++    eprintln!(
++        "PROBE start opt.dirty_decay_ms={} opt.muzzy_decay_ms={}",
++        said(asked::<isize>(c"opt.dirty_decay_ms")),
++        said(asked::<isize>(c"opt.muzzy_decay_ms")),
++    );
++    std::thread::spawn(|| loop {
++        mark("sample");
++        std::thread::sleep(Duration::from_millis(20));
++    });
++}
+diff --git a/crates/vellev-storage/src/state.rs b/crates/vellev-storage/src/state.rs
+index 6870dddf..5f001dc8 100644
+--- a/crates/vellev-storage/src/state.rs
++++ b/crates/vellev-storage/src/state.rs
+@@ -3517,6 +3517,7 @@ impl State {
+         self.position = log.position;
+         self.head = Some(key.to_string());
+         self.since.push(key.to_string());
++        crate::probe::mark("applied");
+         Ok(())
+     }
+ 
+diff --git a/crates/vellev/src/main.rs b/crates/vellev/src/main.rs
+index 9b6c4cd6..be5001d3 100644
+--- a/crates/vellev/src/main.rs
++++ b/crates/vellev/src/main.rs
+@@ -407,6 +407,7 @@ async fn main() -> Result<ExitCode> {
+                 mut config,
+             } = *serve;
+             tracing_subscriber::fmt().json().init();
++            vellev_storage::probe::start();
+             if let Some(fd) = secrets_fd {
+                 // SAFETY: nothing in this process has taken an inherited
+                 // descriptor yet, and no other thread is opening one: every
