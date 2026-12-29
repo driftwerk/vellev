@@ -515,3 +515,130 @@ async fn the_list_a_node_writes_as_it_stops_is_the_last_written() {
     first.remember_warm().await;
     assert_eq!(shared.listed(), ["acme", "beta"]);
 }
+
+/// A store whose fetches of segment files wait while it is held.
+#[derive(Debug)]
+struct SegmentsHeld {
+    inner: Arc<dyn Blobs>,
+    open: tokio::sync::watch::Sender<bool>,
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Blobs for SegmentsHeld {
+    async fn put(&self, key: &str, bytes: bytes::Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<bytes::Bytes> {
+        if key.ends_with(".segment") {
+            let mut open = self.open.subscribe();
+            self.waiting
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = open.wait_for(|open| *open).await;
+        }
+        self.inner.get(key).await
+    }
+    async fn list(
+        &self,
+        prefix: &str,
+    ) -> vellev_storage::Result<Vec<vellev_storage::blobs::Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// The control: the same set-up and hold with no write fetches once.
+#[tokio::test]
+async fn a_copy_warmed_and_not_written_for_is_fetched_once() {
+    use std::sync::atomic::Ordering;
+    let (_shared, held, _again) = warming_held().await;
+    let twice = soon(|| held.waiting.load(Ordering::SeqCst) > 1).await;
+    assert!(!twice, "fetched twice with no write");
+    assert_eq!(held.waiting.load(Ordering::SeqCst), 1);
+    held.open.send_replace(true);
+}
+
+/// `acme`, listed as a copy, on a node whose warming of it is held at its
+/// segment file.
+async fn warming_held() -> (Shared, Arc<SegmentsHeld>, Node) {
+    use std::sync::atomic::Ordering;
+    let shared = Shared::new();
+    let writer = shared.writer();
+    written(&writer, &["acme"]).await;
+    let held_writer = writer.tenant(&tenant("acme")).await.unwrap();
+    held_writer.flush().await.unwrap();
+    let first = shared.node(16);
+    read(&first, &["acme"]).await;
+    first.shutdown().await;
+    writer.shutdown().await;
+    let held = Arc::new(SegmentsHeld {
+        inner: shared.blobs.clone(),
+        open: tokio::sync::watch::channel(false).0,
+        waiting: Default::default(),
+    });
+    let again = shared.node_on(held.clone(), |_| {});
+    again.warming();
+    assert!(
+        soon(|| held.waiting.load(Ordering::SeqCst) == 1).await,
+        "warming fetched no segment"
+    );
+    (shared, held, again)
+}
+
+/// A tenant listed as a copy, and written for while warming is still opening
+/// that copy, is not loaded twice at once.
+#[tokio::test]
+async fn a_write_while_its_copy_is_warmed_does_not_load_the_tenant_twice() {
+    use std::sync::atomic::Ordering;
+    let (_shared, held, again) = warming_held().await;
+    let node = again.clone();
+    let write = tokio::spawn(async move {
+        let writing = node.tenant(&tenant("acme")).await.unwrap();
+        writing.write(vec![note(2)]).await.unwrap();
+    });
+    let twice = soon(|| held.waiting.load(Ordering::SeqCst) > 1).await;
+    let answered = write.is_finished();
+    held.open.send_replace(true);
+    write.await.unwrap();
+    let fetched = held.waiting.load(Ordering::SeqCst);
+    println!("write answered while held: {answered}; segment fetches in all: {fetched}");
+    assert!(!twice, "the tenant was loaded twice at once");
+    assert!(!answered, "the write did not wait");
+    assert_eq!(fetched, 2, "the writer never loaded");
+}
+
+/// Held past [`Settings::copy_let_go_within`], 15 s: the write gives up, having
+/// fetched nothing, and one sent after the copy has gone is taken.
+#[tokio::test]
+async fn a_write_whose_copy_stays_held_gives_up_without_loading() {
+    use std::sync::atomic::Ordering;
+    let (_shared, held, again) = warming_held().await;
+    let answer = tokio::time::timeout(Duration::from_secs(40), again.tenant(&tenant("acme")))
+        .await
+        .expect("no answer while the copy is held");
+    let given_up = matches!(answer, Err(vellev_node::NodeError::CopyHeld { .. }));
+    assert!(given_up, "not given up for the copy: {:?}", answer.err());
+    assert_eq!(
+        held.waiting.load(Ordering::SeqCst),
+        1,
+        "fetched beside the copy"
+    );
+    held.open.send_replace(true);
+    let mut taken = false;
+    for _ in 0..600 {
+        if let Ok(writing) = again.tenant(&tenant("acme")).await {
+            writing.write(vec![note(2)]).await.unwrap();
+            taken = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(taken, "never taken once the copy had gone");
+    assert_eq!(
+        held.waiting.load(Ordering::SeqCst),
+        2,
+        "the writer never loaded"
+    );
+}
