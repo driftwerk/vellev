@@ -24,10 +24,10 @@ const RUN: usize = 32;
 /// none. Not for all. What a tokenizer makes one token of, or none,
 /// however long it is, takes up characters here and few tokens there: an
 /// unbroken run of more than a hundred letters and digits, such as long
-/// hex, is one token whatever its length; and
-/// white space, control characters and characters of no width are
-/// dropped. A text with enough of those before the cut has less of it
-/// read than a model would have read of the whole.
+/// hex, is one token whatever its length; and white space, control
+/// characters and characters of no width are dropped. A text with enough
+/// of those before the cut has less of it read than a model would have
+/// read of the whole.
 pub const LONGEST_TEXT: usize = 512 * 100;
 /// As many tokens of a text as a model reads. A byte may be a token, as
 /// in punctuation, digits and JSON, which run to three to five times the

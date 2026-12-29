@@ -53,6 +53,26 @@ jobs:
       - uses: actions/checkout@v5
       - run: .github/scripts/publish-crate.test.sh
 
+  # DW-1005: what a backup pass reads, at a day and at five weeks of backups
+  # every fifteen minutes; the measurement is ignored by the tests.
+  backup-reads:
+    name: What a backup pass reads
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          set -o pipefail
+          status=0
+          for records in 96 3360; do
+            SCALE_RECORDS=$records SCALE_DELAY_MS=30 cargo test --release --locked \
+              -p vellev-storage --test backup_scale -- --ignored --nocapture \
+              | tee pass.log || status=1
+            # A run that ran no test passes too, so look that one did.
+            grep -q 'test result: ok. 1 passed' pass.log || status=1
+          done
+          exit $status
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest

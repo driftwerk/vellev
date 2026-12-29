@@ -4,6 +4,7 @@ pub mod account;
 mod answers;
 pub mod backups;
 pub mod blobs;
+pub mod breaks;
 pub mod budget;
 pub mod cache_counts;
 mod catalog;
@@ -39,6 +40,7 @@ pub mod shipper;
 mod spill;
 mod state;
 mod stopping;
+pub mod summaries;
 pub mod timings;
 mod work;
 

@@ -62,10 +62,14 @@ impl Database {
         run(self.admin.clone(), statement.to_string()).await;
     }
 
+    /// What connects to this database itself.
+    pub fn options(&self) -> PgConnectOptions {
+        self.admin.clone().database(&self.name)
+    }
+
     /// Run `statement` on this database itself.
     pub async fn run_on(&self, statement: &str) {
-        let options = self.admin.clone().database(&self.name);
-        run(options, statement.to_string()).await;
+        run(self.options(), statement.to_string()).await;
     }
 
     /// A coordinator on it, and its pool, to be closed before the database
@@ -85,7 +89,8 @@ impl Database {
         self.back_up_as(Slot::First).await;
     }
 
-    async fn back_up_as(&self, slot: Slot) {
+    /// Back it up to `slot`: with no connection to it open.
+    pub async fn back_up_as(&self, slot: Slot) {
         self.run(&format!(
             "CREATE DATABASE {} TEMPLATE {}",
             self.copy_name(slot),
@@ -126,7 +131,8 @@ impl Database {
     }
 }
 
-async fn run(options: PgConnectOptions, statement: String) {
+/// Run `statement` where `options` connects, on a connection of its own.
+pub async fn run(options: PgConnectOptions, statement: String) {
     let pool = PgPoolOptions::new()
         .max_connections(1)
         .connect_with(options)
