@@ -28,6 +28,8 @@ STARTS = 3
 READY_WITHIN, READ_WITHIN, WRITE_WITHIN, CHECK_WITHIN = 60, 60, 120, 600
 ANON_LINE_MIB = 1741  # 85 % of 2 GiB
 WATCH, LEASE_WAIT = 30, 35
+GAP_LIMIT = 1.0  # seconds without a memory reading: the start is not measured
+FAULT_LOOKS = 3  # looks in a row that show a fault outside the node
 
 # The fill. Under 384 MiB can wait: under 256, and then one write of at most 128.
 ROWS_B, ROWS_A, FILL_ROWS, FILL_FLUSH_ROWS = 80_000, 40_000, 5_000, 5_000
@@ -48,6 +50,11 @@ RESULT_NAMES = 200  # ids printed of those missing, extra or different
 
 CELL, JOB = sys.argv[1], int(sys.argv[2])
 assert CELL in ("R", "W")
+# A rehearsal of the harness: never on the branch of the real run.
+REHEARSAL = (os.environ.get("REHEARSAL") == "1"
+             and os.environ.get("GITHUB_REF_NAME") == "scratch/restart-2gib-rehearsal")
+RESTARTED_GB = CHECK_GB if REHEARSAL else NODE_GB
+STARTS_HERE = 1 if REHEARSAL else STARTS
 TEMP = os.environ.get("RUNNER_TEMP", "/tmp")
 WORDS = [f"w{i}" for i in range(20000)]
 
@@ -89,12 +96,25 @@ def end(kind, why):
     sys.exit(1)
 
 
+# Whether the driver itself stopped or killed the node now there.
+STOPPED_BY_US = False
+
+
 def void(why):
+    exists = node_exists()
+    status, code = inspect("{{.State.Status}} {{.State.ExitCode}}").split() if exists else ("none", "-")
+    exited = status in ("exited", "dead")
+    say(f"NODE at the void: exists={exists} exited={exited} exit_code={code if exited else '-'} "
+        f"stopped_by_the_driver={STOPPED_BY_US}")
+    if exists and oom_killed():
+        finding(f"the node was killed for memory: {why}")
+    if exited and not STOPPED_BY_US:
+        finding(f"the node exited by itself with code {code}, not for memory: {why}")
     end("VOID", why)
 
 
 def finding(why):
-    """The node was killed for memory before the restart: never void."""
+    """The node was killed for memory, or crashed, before the restart: never void."""
     end("FINDING, the cell cannot pass", why)
 
 
@@ -124,13 +144,14 @@ class Outside:
     """Faults outside the node: a neighbour gone or the disk full, and when."""
 
     def __init__(self):
-        self.first = None
+        self.faults = []  # [first of the looks, the first good look after, why]
         self.done = threading.Event()
         threading.Thread(target=self.run, daemon=True).start()
 
     def run(self):
+        looks, since = 0, None
         while not self.done.is_set():
-            why = None
+            why, looked = None, time.time()
             for name in ("pg", "embed"):
                 got = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", name],
                                      capture_output=True, text=True)
@@ -138,10 +159,25 @@ class Outside:
                     why = f"the {name} container is not running"
             if shutil.disk_usage("/").free < LEAST_FREE_BYTES:
                 why = "the disk is full"
-            if why and not self.first:
-                self.first = time.time(), why
-                say(f"OUTSIDE FAULT at {now()}: {why}")
+            if why:
+                looks, since = looks + 1, since or looked
+                if looks == FAULT_LOOKS:
+                    self.faults.append([since, None, why])
+                    say(f"OUTSIDE FAULT at {now()}, seen {FAULT_LOOKS} looks in a row: {why}")
+            else:
+                if looks >= FAULT_LOOKS:
+                    self.faults[-1][1] = looked
+                    say(f"OUTSIDE FAULT over at {now()}")
+                looks, since = 0, None
             self.done.wait(1)
+
+    def during(self, began, failed_at):
+        """A fault that began by `failed_at`, and either after `began` or was
+        still there then: why, or None."""
+        for first, gone, why in self.faults:
+            if first <= failed_at and (gone is None or gone > began):
+                return why
+        return None
 
 
 def call(method, path, body=None, timeout=600, base=BASE):
@@ -191,6 +227,7 @@ class Sampler:
         self.base = f"/sys/fs/cgroup/system.slice/docker-{inspect('{{.Id}}')}.scope"
         self.anon = self.window = self.peak = self.oom_kills = self.read = 0
         self.over_at = None
+        self.last, self.gap = time.monotonic(), 0.0
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -204,9 +241,11 @@ class Sampler:
             try:
                 anon = int(self.fields("memory.stat")["anon"])
                 self.read += 1
+                read_at = time.monotonic()
+                self.gap, self.last = max(self.gap, read_at - self.last), read_at
                 self.anon = max(self.anon, anon)
                 self.window = max(self.window, anon)
-                if anon >> 20 > ANON_LINE_MIB and not self.over_at:
+                if anon >> 20 > ANON_LINE_MIB and not self.over_at and not REHEARSAL:
                     self.over_at = time.time()
                 self.oom_kills = max(self.oom_kills, int(self.fields("memory.events")["oom_kill"]))
                 with open(f"{self.base}/memory.peak") as f:
@@ -220,13 +259,18 @@ class Sampler:
                 f"memory_peak={self.peak >> 20}MiB oom_kill={self.oom_kills}")
 
     def stop(self):
+        ran = running()
         self.done.set()
         self.thread.join()
+        if ran:  # a stretch at the end with no reading, the node still up
+            self.gap = max(self.gap, time.monotonic() - self.last)
         if not self.read:
-            raise RuntimeError(f"no memory was sampled from {self.base}")
+            self.gap = float("inf")
 
 
 def start():
+    global STOPPED_BY_US
+    STOPPED_BY_US = False
     sh("docker", "start", "node")
     return Sampler()
 
@@ -431,8 +475,10 @@ def fetch_model():
             why = str(e)
             if node_exists() and oom_killed():
                 finding(f"the node that fetched the model was killed for memory: {why}")
-            say(f"SETUP try {attempt}, the model was not downloaded: {why}\n{node_log(20)}")
+            state = inspect("{{.State.Status}} {{.State.ExitCode}}") if node_exists() else "none"
+            say(f"SETUP try {attempt}, the model was not downloaded: {why} (node: {state})\n{node_log(20)}")
             time.sleep(20)
+    sh("docker", "rm", "-f", "node", check=False)
     void(f"the model was not downloaded: {why}")
 
 
@@ -484,6 +530,7 @@ def say_segments(data, after):
 
 def fill():
     """Fill, freeze, take the backlog, kill, and save: the ledger, what waited."""
+    global STOPPED_BY_US
     volumes("data", "snap", "models")
     fetch_model()
     data = sh("docker", "volume", "inspect", "-f", "{{.Mountpoint}}", "data").strip()
@@ -517,6 +564,7 @@ def fill():
     say(f"FILL flushed: resident {gauge('vellev_tenants_resident_bytes')} bytes; {sampler.figures()}")
     if oom_killed() or not running():
         fill_problem("filling node 1 did not stay up")
+    STOPPED_BY_US = True
     sh("docker", "stop", "-t", "60", "node")
     sampler.stop()
     if oom_killed():
@@ -570,6 +618,9 @@ def fill():
         # SIGKILL, and only then thaw: a thread hung on the frozen filesystem ends
         # as it leaves the kernel and runs nothing more.
         pid = inspect("{{.State.Pid}}")
+        if not running():
+            fill_problem("the node was no longer running before the hard stop")
+        STOPPED_BY_US = True
         sh("sudo", "kill", "-KILL", pid)
         sh("sudo", "fsfreeze", "-u", segments)
         frozen = False
@@ -645,10 +696,26 @@ def until_200(ask, limit):
     return False, tries
 
 
-def read_both(ids):
+def read_both(ids, ledger):
     def one(name):
-        path = f"/v1/tenants/{name}/collections/docs/objects/{ids[name]}"
-        ok, tries = until_200(lambda left: call("GET", path, timeout=left), READ_WITHIN)
+        path = f"/v1/tenants/{name}/collections/docs/objects/{ids[name]}?vector_format=base64"
+        answered = []
+
+        def ask(left):
+            answered[:] = call("GET", path, timeout=left)
+            return tuple(answered)
+
+        ok, tries = until_200(ask, READ_WITHIN)
+        if answered and answered[0] in (200, 404):
+            found = "missing"
+            if answered[0] == 200:
+                try:
+                    found = judge("docs", 200, answered[1], ledger.rows[name, "docs"][ids[name]])
+                except (ValueError, KeyError, TypeError):
+                    found = "different"
+            if found != "same":
+                say(f"WRONG CONTENT: tenant {name}, row {ids[name]} is {found}")
+                ok = False
         return ok, f"{name}: {', '.join(tries)}"
 
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
@@ -674,7 +741,7 @@ def memory_failure(sampler):
         return "killed"
     if not running():
         return f"exited, not for memory (code {inspect('{{.State.ExitCode}}')})"
-    if sampler.anon >> 20 > ANON_LINE_MIB:
+    if sampler.anon >> 20 > ANON_LINE_MIB and not REHEARSAL:
         return f"over {ANON_LINE_MIB} MiB but alive ({sampler.anon >> 20} MiB)"
     return None
 
@@ -718,6 +785,16 @@ def judge(collection_, status, said, hashed):
     return "same" if digest(row["properties"], vector) == hashed else "different"
 
 
+def asked_again(ask, deadline):
+    """For a row or a count on the check node: ask again after 1 s on no answer,
+    429 or 503, until `deadline`."""
+    while True:
+        answer = ask()
+        if answer[0] not in (0, 429, 503) or time.time() + 1 >= deadline:
+            return answer
+        time.sleep(1)
+
+
 def listed_ids(tenant_, collection_, deadline):
     after, ids = None, []
     while time.time() < deadline:
@@ -751,7 +828,7 @@ def check(ledger, maybe):
             id, hashed = item
             if time.time() > deadline:
                 return id, "unread"
-            return id, judge(coll, *get_row(name, coll, id), hashed)
+            return id, judge(coll, *asked_again(lambda: get_row(name, coll, id), deadline), hashed)
 
         with concurrent.futures.ThreadPoolExecutor(16) as pool:
             found = dict(pool.map(one, expected.items()))
@@ -759,7 +836,8 @@ def check(ledger, maybe):
         missing = [id for id, what in found.items() if what == "missing"]
         different = [id for id, what in {**found, **unsure_found}.items() if what == "different"]
         unread = sum(what == "unread" for what in {**found, **unsure_found}.values())
-        status, said, _ = call("POST", f"/v1/tenants/{name}/collections/{coll}/count", b"{}", 120)
+        status, said, _ = asked_again(
+            lambda: call("POST", f"/v1/tenants/{name}/collections/{coll}/count", b"{}", 120), deadline)
         count = json.loads(said)["count"] if status == 200 else None
         right = len(expected) + sum(what in ("same", "different") for what in unsure_found.values())
         extra = []
@@ -780,7 +858,7 @@ def check(ledger, maybe):
         # The check has to be able to fail: a row held to a wrong hash is found so.
         if expected and not unread and not missing:
             id = next(iter(expected))
-            if judge(coll, *get_row(name, coll, id), "0" * 64) != "different":
+            if judge(coll, *asked_again(lambda: get_row(name, coll, id), deadline), "0" * 64) != "different":
                 say(f"CHECK {name}/{coll}: a wrong hash was not told apart")
                 unfinished = True
     if wrong:
@@ -792,11 +870,12 @@ def check(ledger, maybe):
 
 
 def one_start(n, fill_ledger, backlog, outside):
+    start_began = time.time()
     restore()
     ledger, maybe = Ledger(f"{TEMP}/ledger-{n}.jsonl", copy_of=fill_ledger), {}
     ids = {"a": row_id("a", ROWS_A + backlog - 1), "b": row_id("b", 0)}
     before = len(kernel_lines())
-    create("base")
+    create("base", gb=RESTARTED_GB)
     began = time.time()
     sampler = start()
     failures, failed_at = [], None
@@ -815,7 +894,7 @@ def one_start(n, fill_ledger, backlog, outside):
     if not failures:
         say(f"STEP start={n} copies opened before the first request: "
             f"{gauge('vellev_tenant_opens_total', 'kind=' + chr(34) + 'copy' + chr(34))}")
-    reads = ("read", lambda: read_both(ids))
+    reads = ("read", lambda: read_both(ids, ledger))
     write = ("text write", lambda: text_write(n, ledger, maybe))
     for name, step in ([reads, write, ("read again", reads[1])] if CELL == "R" else [write, reads]):
         if failures:
@@ -828,7 +907,7 @@ def one_start(n, fill_ledger, backlog, outside):
         say(f"STEP start={n} {name}: ok={ok} seconds={time.time() - sent:.1f} tries=[{said}] {sampler.figures()} "
             f"running={running()} OOMKilled={oom_killed()} exit={inspect('{{.State.ExitCode}}')}")
         if not ok:
-            fail(f"{name}: not answered within its limit")
+            fail(f"{name}: not answered rightly within its limit")
         if memory_failure(sampler):
             fail(f"{name}: {memory_failure(sampler)}")
     until = time.time() + WATCH
@@ -840,23 +919,28 @@ def one_start(n, fill_ledger, backlog, outside):
     say(f"MEMORY start={n}: {memory or 'within the limit'}; {sampler.figures()}")
     if memory and not any(memory in f for f in failures):
         fail(f"after the steps: {memory}")
+    say(f"SAMPLES start={n}: {sampler.read} readings, longest gap {sampler.gap:.3f} s")
     if sampler.over_at and failed_at:
         failed_at = min(failed_at, sampler.over_at)
     ledger_ok = ledger.lines() == sum(map(len, ledger.rows.values()))
+    say(f"LOG start={n}, the end of the node's log:\n{node_log(200)}")
     if failures or not ledger_ok:
-        say(f"LOG start={n}, the end of the node's log:\n{node_log()}")
         say("KERNEL start={}:\n{}".format(n, "\n".join(kernel_lines()[before:])))
     sh("docker", "rm", "-f", "node")
     data = check(ledger, maybe) if ledger_ok else "check failed"
     if data != "ok":
         fail(data)
-    fault = outside.first
+    fault = outside.during(start_began, failed_at) if failures else None
     killed = any(f == "killed" or f.endswith(": killed") for f in failures)  # never void
-    if failures and not killed and fault and fault[0] <= failed_at:
-        score = f"VOID: {fault[1]}"
+    if failures and not killed and fault:
+        score = f"VOID: {fault}"
+    elif failures:
+        score = f"FAIL: {'; '.join(failures)}"
+    elif sampler.gap > GAP_LIMIT:
+        score = f"NOT MEASURED: {sampler.gap:.3f} s without a memory reading"
     else:
-        score = f"FAIL: {'; '.join(failures)}" if failures else "pass"
-    say(f"RESULT cell={CELL} job={JOB} start={n} score=[{score}] data={data} memory=[{memory or 'within'}] "
+        score = "pass"
+    say(f"{'REHEARSAL' if REHEARSAL else 'RESULT'} cell={CELL} job={JOB} start={n} score=[{score}] data={data} memory=[{memory or 'within'}] "
         f"anon_peak={sampler.anon >> 20}MiB margin={(NODE_BYTES - sampler.anon) >> 20}MiB")
     return score
 
@@ -867,21 +951,27 @@ def main():
     say(f"BUILD {built}, image {sh('docker', 'image', 'inspect', '-f', '{{.Id}}', 'vellev:build').strip()}")
     if built != BUILD:
         void(f"the built commit is {built}, not {BUILD}")
+    if REHEARSAL:
+        say(f"REHEARSAL: one start, the restarted node at {RESTARTED_GB} GiB, the {ANON_LINE_MIB} MiB line not judged")
     stub_answers()
     outside = Outside()
     ledger, backlog = fill()
-    if outside.first:
-        void(f"a fault outside the node before the restart: {outside.first[1]}")
+    if outside.faults:
+        void(f"a fault outside the node before the restart: {outside.faults[0][2]}")
     RESTARTED = True
-    scores = [one_start(n, ledger, backlog, outside) for n in range(1, STARTS + 1)]
+    scores = [one_start(n, ledger, backlog, outside) for n in range(1, STARTS_HERE + 1)]
     passed = scores.count("pass")
     voided = sum(s.startswith("VOID") for s in scores)
-    say(f"TALLY cell={CELL} job={JOB} starts={len(scores)} passed={passed} "
-        f"failed={len(scores) - passed - voided} void={voided}")
-    if passed != STARTS:
-        say(f"FAIL cell {CELL} job {JOB}")
+    unmeasured = sum(s.startswith("NOT MEASURED") for s in scores)
+    say(f"{'REHEARSAL' if REHEARSAL else 'TALLY'} cell={CELL} job={JOB} starts={len(scores)} passed={passed} "
+        f"failed={len(scores) - passed - voided - unmeasured} void={voided} not_measured={unmeasured}")
+    if passed != STARTS_HERE:
+        say(f"{'REHEARSAL ' if REHEARSAL else ''}FAIL cell {CELL} job {JOB}")
         sys.exit(1)
-    say(f"PASS cell {CELL} job {JOB}: not seen in these {STARTS} starts of one fill")
+    if REHEARSAL:
+        say("REHEARSAL OK, not a result")
+    else:
+        say(f"PASS cell {CELL} job {JOB}: not seen in these {STARTS} starts of one fill")
 
 
 try:

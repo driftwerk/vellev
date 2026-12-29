@@ -2,15 +2,16 @@
 # A node with a 2 GiB test limit, killed with a large backlog waiting to be saved
 # and started again: two cells, four jobs a cell, three starts a job. Made-up
 # data and test settings. Standard runners only; nothing is uploaded or cached.
-# Only the push that creates the branch starts it.
+# Only the push that creates the branch starts it. On the -rehearsal branch it
+# is one job a cell, to try the harness: not a result.
 name: restart-2gib
 on:
   push:
-    branches: ['scratch/restart-2gib']
+    branches: ['scratch/restart-2gib', 'scratch/restart-2gib-rehearsal']
 permissions:
   contents: read
 concurrency:
-  group: restart-2gib
+  group: restart-2gib-${{ github.ref_name }}
   cancel-in-progress: false
 env:
   BUILD: be14354ad961295c3d6d97b71279e106d0035e62
@@ -25,7 +26,7 @@ jobs:
       max-parallel: 8
       matrix:
         cell: [R, W]
-        job: [1, 2, 3, 4]
+        job: ${{ fromJSON(github.ref_name == 'scratch/restart-2gib-rehearsal' && '[0]' || '[1, 2, 3, 4]') }}
     name: Cell ${{ matrix.cell }}, job ${{ matrix.job }}
     steps:
       - name: Room for the image and the node
@@ -70,11 +71,14 @@ jobs:
           echo "::error title=VOID::Postgres or the stub did not start"
           exit 1
       - name: Restart
+        env:
+          REHEARSAL: ${{ github.ref_name == 'scratch/restart-2gib-rehearsal' && '1' || '' }}
         run: |
           set -o pipefail
           status=0
           python3 -u "$RUNNER_TEMP/restart-2gib/share.py" ${{ matrix.cell }} ${{ matrix.job }} | tee share.out || status=$?
           # No job is green without a state made and a pass said, however it ended.
-          if ! grep -q '^STATE OK' share.out || ! grep -q '^PASS cell' share.out; then status=1; fi
-          { echo '```'; grep -E '^(PROOF|MODEL|STATE|RESULT|TALLY|PASS|FAIL|VOID|FINDING|MEMORY|CHECK)' share.out || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$GITHUB_REF_NAME" = scratch/restart-2gib-rehearsal ]; then want='^REHEARSAL OK, not a result'; else want='^PASS cell'; fi
+          if ! grep -q '^STATE OK' share.out || ! grep -q "$want" share.out; then status=1; fi
+          { echo '```'; grep -E '^(PROOF|MODEL|STATE|RESULT|TALLY|PASS|FAIL|VOID|FINDING|MEMORY|CHECK|REHEARSAL|SAMPLES|WRONG)' share.out || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status
