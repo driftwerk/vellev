@@ -7,14 +7,14 @@
 name: restart-2gib
 on:
   push:
-    branches: ['scratch/restart-2gib', 'scratch/restart-2gib-rehearsal-2']
+    branches: ['scratch/restart-2gib', 'scratch/restart-2gib-rehearsal-2', 'scratch/restart-2gib-step2']
 permissions:
   contents: read
 concurrency:
   group: restart-2gib-${{ github.ref_name }}
   cancel-in-progress: false
 env:
-  BUILD: be14354ad961295c3d6d97b71279e106d0035e62
+  BUILD: a41dda1f3895f7f1a1daf3f645e7d20845d223a3
 jobs:
   restart:
     # A later push starts nothing, and a job that ran is not run again.

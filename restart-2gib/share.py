@@ -15,7 +15,7 @@ import threading, time, traceback, urllib.error, urllib.request, uuid
 
 import embed
 
-BUILD = "be14354ad961295c3d6d97b71279e106d0035e62"
+BUILD = "a41dda1f3895f7f1a1daf3f645e7d20845d223a3"
 BASE, METRICS = "http://127.0.0.1:58152", "http://127.0.0.1:58153"
 
 # The node under test, and the node the rows are checked on.
