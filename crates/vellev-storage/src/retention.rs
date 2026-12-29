@@ -772,8 +772,10 @@ pub async fn plan(store: &ReadOnly, ask: &Ask<'_>, resume: &mut Resume) -> Resul
         return stopped(Stopped::TimeWentBack { position: floor });
     }
     let start = needed.links.first().copied().unwrap_or(floor);
-    // Less kept than an earlier plan kept: a higher floor may start lower, so
-    // it is the start that is compared.
+    // Less kept than an earlier plan kept: the start is lower. It is the
+    // starts that are compared, not the floors. A checkpoint's replay starts
+    // above the checkpoint before it, so a floor that did not move down cannot
+    // start lower, unless its link was rewritten, which a shipper never does.
     if resume.start.is_some_and(|before| start < before) {
         // Said once: the next plan begins again from what it finds, keeping
         // only which links are known to be checkpoints, as the stop is a
