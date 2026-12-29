@@ -472,7 +472,7 @@ impl Coordinator for Unreliable {
         }
         let failing = self
             .failing_reads
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             });
         if failing.is_ok() {
