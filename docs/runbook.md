@@ -572,7 +572,7 @@ a time, and, only when it has something to delete, reads again the records
 it always keeps (the newest, and the newest holding data: 1 to 3 gets) and
 lists the records a second time, then deletes. A listing is a call for each
 1,000 keys. Which records it remembers (DW-1005, "Reading every record"
-below) sets what a pass costs:
+above) sets what a pass costs:
 
 - **A node's first turn at a tenant reads every record kept** (`R` + 1
   gets). So does every turn where the backup store's ETags are not the MD5
@@ -823,7 +823,19 @@ These refusals pass:
   tenant's next writes. Otherwise there is nothing to do.
 
 So does a `503` for the coordinator or a store not answering, another node
-holding the tenant, a lost lease, or a node stopping or restarting: ask again.
+holding the tenant, a lost lease, a node stopping or restarting, a copy of
+the tenant still in use on the node, the tenant still being opened, or an
+opening given up because it got no further: ask again.
+A `503` saying `openings given up hold the memory this one needs` means that
+work left over from openings the node gave up on leaves no room to open this
+tenant there. It can clear as that work ends, or as other tenants' failing
+flushes go through; nothing guarantees either. `vellev_opens_abandoned_bytes`
+shows what the work holds. If it does not clear, ask another node that serves
+the tenant, if there is one. Otherwise check that the store takes uploads, then
+restart the node once. If it logs `vellev stopped` and does not exit, kill it.
+Do not restart it again and again: once three starts within 24 hours have been
+killed, or stopped, part way through replaying the same backlog, the next
+replays it with no bound on memory.
 A `500` gives no reason in its answer: it is in the node's log. A damaged
 link, break or log is answered so.
 
