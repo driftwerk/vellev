@@ -8,8 +8,19 @@ cannot see.
 
 ## What stops a release
 
-A release is checked by every gate a commit to main is, and by one more:
-no dependency may have an advisory in the RustSec database that
+A release is checked by every gate a commit to main is, and by two more.
+
+The benchmark's hard gate is run on the commit released, on 100,000 rows
+and on 1,000,000. If it fails, is cancelled or times out, no crate is
+published and no image is named by the version, though a tag's push still
+pushes the image `sha-<commit>`, which does not wait for the benchmark. A
+run of Publish by hand tests the branch or tag it was started from, which
+need not be a tagged commit. If the cause lay outside the commit, as an
+error from Docker Hub does, use "Re-run failed jobs". If the benchmark
+really failed, fix it and tag the commit that does; if any crate is already
+published at that version, bump the version too.
+
+No dependency may have an advisory in the RustSec database that
 `deny.toml` does not ignore. No per-commit gate is held to that, so that
 an advisory reported overnight does not turn unrelated work red; the
 nightly checks it instead, and opens an issue while it fails. An
@@ -17,10 +28,10 @@ advisory reported the morning of a release therefore stops it, until the
 dependency is moved off or the advisory is ignored in `deny.toml` with
 its reason, a date to look at it again, and the owner's OK.
 
-The check reads `deny.toml` as the tagged commit has it, so running the
-stopped release again changes nothing: tag the commit that carries the
-fix, a new version or the same one moved to it. Running Publish by hand
-from main instead publishes the crates but does not name the image.
+The check reads `deny.toml` as the tagged commit has it, so running a
+release an advisory stopped again changes nothing: tag the commit that
+carries the fix, a new version or the same one moved to it. Running Publish
+by hand from main instead publishes the crates but does not name the image.
 
 ## 0.2.0
 
@@ -57,8 +68,8 @@ on one of 4. A segment is stored once what is replayed comes to a lot with
 more log still to apply, and such an open needs uploads: while the store
 refuses them, writes to the tenant are unavailable until they work again,
 and reads are answered from a read copy, which holds the whole backlog in
-memory (DW-1214). A read that finds no copy loads one; if the tenant's
-open for writes is still under way, it waits for that to end first.
+memory (DW-1214), except while a try at the open is under way: see below.
+Each try lets the copy go and the next read loads it again.
 Nothing is lost. A tenant with less waiting, or past that only by the last
 few logs applied together (up to 16), stores nothing as it opens, and
 opens as before. No size is a clean limit on memory. On 2 GiB nodes
@@ -66,11 +77,49 @@ running the code before this change, with a write as the first request
 after each restart: 62 MiB waiting, no kill seen in 9 restarts (peak up to
 1,504 MiB); 95 MiB, one of 9 restarts killed, at 1,988 MiB; 125 MiB in 16
 small writes, 9 of 9 up (peak up to 1,536 MiB), while one write of 125 MiB
-was killed three times. A read followed by a write can still get such
-a node killed (DW-1214). A start can also be killed near the final commit
+was killed three times. A read alone, or a read followed by a write, can
+still get such a node killed (DW-1214). A start can also be killed near the final commit
 and come up on the next one: seen once, at 1,908 MiB, with the cause
 suspected and not measured. One write large enough is never split, and can
 kill the node on every restart.
+
+While a node loads a tenant it opens to write to it, it keeps no copy of
+that tenant for reads, so that the unflushed rows are not in memory twice.
+An open given up as stalled can still hold memory for a while, beside a copy
+loaded after it.
+Reads of the tenant on that node wait for the writer; before, a copy
+opened earlier answered them. A read that has waited 25 s gets `503
+unavailable` with `Retry-After: 15`, which the Rust client waits and
+retries; a caller with no retries, or with a time limit under 25 s, gets
+an error where it used to get an answer. The open first waits for
+requests still using the copy, and for a copy still being loaded: after
+15 s it gives up, having replayed nothing, and the write gets a 503 to be
+sent again (`vellev_opens_given_up_for_a_copy_total` counts these). It
+does not wait for a small copy that is up to date, one under 1/64 of the
+node's memory limit at the default unflushed bound, or under 32 MiB on a
+node with no bound. A text search holds no copy while its text is
+embedded. Before all that, while the open sizes what there is to replay and
+waits its turn, the node opens no new copy of the tenant: one already open
+goes on answering, and a read of a tenant with none waits for the writer,
+for the same 25 s a try. That wait for the copy comes once the open has
+its place among the node's opens, so one slow copy keeps that place, and
+the memory set aside for the open, for up to 15 s a try: the single place
+where more than 16 MiB waits to be replayed, one of four otherwise. After
+giving up, new reads of the tenant on the
+node are held off for 15 s more, and take no copy, so that the next try
+finds it free once the reads already running end. A read held off waits 25
+s at most and then gets `503 unavailable` with `Retry-After: 15`, also
+where reads are held off longer: the Rust client retries it, and a caller
+with no retries gets the error. Tries that keep giving up hold reads off
+for 60 s at most from the first; for the next 30 s a try that finds the
+copy in use looks for it for 200 ms and gives up with what is left of the
+30 s as its `Retry-After`, and one that comes within 1 s of such a look is
+refused at once, with `Retry-After: 5`, and holds no read off. A read that
+runs longer than the write's tries last still has the write fail, with
+nothing written, until it ends. Once the 30 s are over, tries that keep
+giving up can hold reads off for another 60 s. A read that waits twice, as
+a text search can, may be counted twice in
+`vellev_reads_waited_for_writer_total`.
 
 A node that is killed while it builds those lots leaves what it stored, which
 is deleted only after a later commit. So that a node killed again and again
@@ -124,11 +173,11 @@ be saved, on 6 of 6 first starts. No rows were lost, and a node of 8 GiB
 opened a tenant of 1,094 MiB.
 Earlier releases have no limit on how much one tenant holds in total.
 
-**Nor is the share restart protection yet.** A tenant can be loaded twice: a
-read, or the warm-up, opens a copy of it, a write then opens it for writing
-beside that copy, and the copy is dropped only once that open is done. Until
-the change that lets the copy go first (#366, DW-1214), do not count on the
-share to keep a node up.
+**Nor does the share count a read copy of the tenant.** A node opening a tenant
+to write to it lets go of that copy first, so that the two are not in memory
+together, unless the copy is small and up to date, as described above. An open
+given up as stalled can still hold memory for a while
+(`vellev_opens_abandoned_bytes`).
 
 A node no longer opens every tenant with a backlog of log at once. It first
 sizes what each has to replay, four tenants at a time. A tenant with nothing
@@ -505,10 +554,11 @@ whole (write beside it and rename), so that none is read half-written.
   outside the node and sending the vectors.
 - **A text is cut to 51,200 characters before a local model is given
   it.** No model here reads more than 512 tokens of a text, so most
-  vectors are unchanged. One can differ where much of the text before
-  the cut is what a tokenizer makes one token of or none: unbroken runs
-  of more than a hundred letters and digits, such as long hex, white
-  space, control characters and characters of no width. A
+  vectors are unchanged. One can differ only where the text before the
+  cut, short of any word the cut splits, comes to fewer than 512 tokens,
+  as where much of it is what a tokenizer makes one token of or none:
+  unbroken runs of more than a hundred letters and digits, such as long
+  hex, white space, control characters and characters of no width. A
   text-embeddings-inference server is given the whole text, so of such a
   text it reads further than a local model does.
 - **Bedrock calls are the node's**, ten in all, shared among the regions

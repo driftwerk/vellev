@@ -139,7 +139,8 @@ def read_meta(path):
     with open(path) as f:
         for n, line in enumerate(f):
             row = json.loads(line)
-            assert row["id"] == n, "passages are in id order"
+            if row["id"] != n:
+                raise ValueError(f"{path}: row {n} has id {row['id']}, but passages are in id order")
             bucket.append(row["bucket"])
             owner.append(row["owner"])
             deleted.append(row["deleted"])
