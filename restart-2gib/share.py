@@ -84,8 +84,11 @@ def node_log(lines=60):
 
 
 def kernel_lines():
-    said = sh("sudo", *DMESG, check=False).splitlines()
-    return [line for line in said if any(w in line.lower() for w in ("oom-kill", "out of memory", "killed process"))]
+    said, why = dmesg()
+    if why:
+        say(f"KERNEL lines not read, or not all of them, at {now()}: {why}")
+    return [line for line in said.splitlines()
+            if any(w in line.lower() for w in ("oom-kill", "out of memory", "killed process"))]
 
 
 # ---- the report of a kill for memory ---------------------------------------------
@@ -102,19 +105,36 @@ RAW_LINES = 400
 WHOLE = "whole (its landmarks were found, which does not show that every line is there)"
 
 
-def read_kernel():
-    """The kernel's log and None, or None and why it could not be read."""
+def dmesg():
+    """What dmesg gave, and None or why that is not the kernel's whole log."""
     try:
         got = subprocess.run(["sudo", "-n", *DMESG], capture_output=True, text=True, errors="replace")
     except Exception as e:
-        return None, f"dmesg could not be run: {e}"
-    if got.returncode == 124:
-        return None, "dmesg did not finish within its time limit"
-    if got.returncode:
-        return None, f"dmesg exited {got.returncode}: {got.stderr.strip()[:300]}"
-    if not got.stdout.strip():
-        return None, "dmesg gave nothing"
-    return got.stdout, None
+        return "", f"dmesg could not be run: {e}"
+    why = None
+    if got.returncode in (124, 137, -9):  # 137 and -9: it had to be force-killed
+        why = f"dmesg did not finish within its time limit of {DMESG[3]} s (exit {got.returncode})"
+    elif got.returncode:
+        why = f"dmesg exited {got.returncode}: {got.stderr.strip()[:300]}"
+    elif not got.stdout.strip():
+        why = "dmesg gave nothing"
+    return got.stdout, why
+
+
+def read_kernel():
+    """The kernel's log and None, or None and why it could not be read."""
+    text, why = dmesg()
+    return (None, why) if why else (text, None)
+
+
+def say_unread(after):
+    """Say so if the kernel's log cannot be read, kill or none. Never raises."""
+    try:
+        why = read_kernel()[1]
+        if why:
+            say(f"KERNEL REPORT not read at {now()}, after {after}: {why}")
+    except Exception as e:
+        say(f"KERNEL REPORT: whether the log can be read after {after} could not be asked: {e!r}")
 
 
 def oom_reports(text):
@@ -225,7 +245,8 @@ def held_at_kill(sampler):
         said.append(f"{name}={int(value) // 1024}KiB" if value.isdigit() else
                     f"{name}=MISSING(not in memory.stat)" if name not in stat else f"{name}=UNREADABLE({value!r})")
     clock = now(time.time() - (time.monotonic() - at))
-    return f"MEMORY AT KILL: {' '.join(said)}, read at {clock}, {noticed - at:.2f} s before the kill was noticed ({by})"
+    return (f"MEMORY AT KILL: {' '.join(said)}, read at {clock} (monotonic {at:.3f}), "
+            f"{noticed - at:.2f} s before the kill was noticed ({by})")
 
 
 def watch_node(stage):
@@ -1077,6 +1098,7 @@ def one_start(n, fill_ledger, backlog, outside):
             raise
         say(f"{'REHEARSAL' if REHEARSAL else 'RESULT'} cell={CELL} job={JOB} start={n} "
             f"score=[VOID: {fault}] data=not checked memory=[not run]")
+        say_unread(f"failed start {n}")
         return f"VOID: {fault}"
     failures, failed_at = [], None
 
@@ -1132,9 +1154,11 @@ def one_start(n, fill_ledger, backlog, outside):
     data = check(ledger, maybe) if ledger_ok else "check failed"
     if data != "ok":
         fail(data)
-    if CHECKING:  # after the failure's time is taken
-        watched(f"start {n}, the check", CHECKING.pop())
     fault = outside.during(start_began, failed_at) if failures else None
+    if CHECKING:  # after the failure and any outside fault are settled: it waits
+        watched(f"start {n}, the check", CHECKING.pop())
+    if failures:
+        say_unread(f"failed start {n}")
     proven = data == "data wrong" or any(
         f == "killed" or f.endswith((": killed", "WRONG CONTENT")) for f in failures)  # never void
     if failures and not proven and fault:
