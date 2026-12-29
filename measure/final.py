@@ -21,6 +21,9 @@ FILL_FLUSH_ROWS = 100_000
 # High on the filling node, so that it takes the whole backlog: a tenant whose
 # flushes fail may hold a quarter of the bound.
 FILL_BOUND_MIB = 2048
+# And its one tenant may take half its memory: at the default quarter the fourth
+# write of the 501 size is refused. Measured nodes keep their defaults.
+FILL_TENANT_PERCENT = 50
 FILLER = "vellev:" + os.environ.get("FILL_IMAGE", "step1")
 
 JOB, TRY = sys.argv[1], int(sys.argv[2])
@@ -101,23 +104,37 @@ def gauge(name):
                if l.split("{")[0].split(" ")[0] == name)
 
 
-def waiting_rows():
-    """The rows waiting to be saved, or None where the node does not say."""
+def said_of(name):
+    """The node's figure `name`, or None where the node does not say."""
     status, said = call("GET", "/metrics", timeout=5, base=METRICS)
     got = [float(l.rsplit(" ", 1)[1]) for l in said.decode().splitlines()
-           if l.split("{")[0].split(" ")[0] == "vellev_unflushed_rows"] if status == 200 else []
+           if l.split("{")[0].split(" ")[0] == name] if status == 200 else []
     return int(sum(got)) if got else None
 
 
+def waiting_rows():
+    """The rows waiting to be saved, or None where the node does not say."""
+    return said_of("vellev_unflushed_rows")
+
+
 def all_saved(seconds=300):
-    """Wait until the node says no row waits to be saved."""
-    began, rows = time.time(), None
+    """Wait until the node says, twice in a row, that no row waits to be saved
+    and no tenant has a flush or a merge due: a merge can outlast the flush."""
+    began, rows, unsettled, quiet = time.time(), None, None, 0
     while time.time() - began < seconds and running():
-        rows = waiting_rows()
-        if rows == 0:
+        rows, unsettled = waiting_rows(), said_of("vellev_tenants_unsettled")
+        quiet = quiet + 1 if rows == 0 and unsettled == 0 else 0
+        if quiet == 2:
             return
         time.sleep(1)
-    sys.exit(f"STATE NOT MADE: {rows} published rows still unflushed")
+    sys.exit(f"STATE NOT MADE: {rows} published rows unflushed, {unsettled} tenants unsettled")
+
+
+def last_log_lines(count=40):
+    """The end of the node's log, the probe's own lines left out."""
+    got = subprocess.run(["docker", "logs", "node"], capture_output=True, text=True)
+    lines = [l for l in (got.stdout + "\n" + got.stderr).splitlines() if l and not l.startswith("PROBE ")]
+    return "\n".join(lines[-count:])
 
 
 def create(image, gb, database, *env):
@@ -217,25 +234,28 @@ def fill():
               "embedding": {"provider": "http", "url": "http://embed:8000", "model": "fake", "dimensions": 1536, "properties": ["body"]}}
     assert call("PUT", "/v1/tenants/t0/collections/docs", json.dumps(schema).encode())[0] < 300
     next_at, taken, tries = 0, 0, 0
-    while taken < PUBLISHED_WRITES and tries < 100:
-        tries += 1
-        status, said = call("POST", "/v1/tenants/t0/changes", changes(next_at, ROWS_A_WRITE))
-        if status == 200:
-            taken, next_at = taken + 1, next_at + ROWS_A_WRITE
-            if taken % PUBLISHED_FLUSH_WRITES == 0:
-                all_saved()
-        else:
-            print(f"FILL publishing: {status} {said[:200]}", flush=True)
-        time.sleep(8)
-    assert taken == PUBLISHED_WRITES, f"only {taken} writes published"
-    time.sleep(30)
-    all_saved()
-    sampler.stop()
+    try:
+        while taken < PUBLISHED_WRITES and tries < 100:
+            tries += 1
+            status, said = call("POST", "/v1/tenants/t0/changes", changes(next_at, ROWS_A_WRITE))
+            if status == 200:
+                taken, next_at = taken + 1, next_at + ROWS_A_WRITE
+                if taken % PUBLISHED_FLUSH_WRITES == 0:
+                    all_saved()
+            else:
+                print(f"FILL publishing: {status} {said[:200]}", flush=True)
+            time.sleep(8)
+        assert taken == PUBLISHED_WRITES, f"STATE NOT MADE: only {taken} writes published"
+        time.sleep(30)
+        all_saved()
+    finally:
+        print(f"FILL publishing: peak anon {sampler.stop()} MiB, {taken} writes taken", flush=True)
     sh("docker", "stop", "-t", "60", "node")
     print(f"FILL published on 4 GiB: {taken * ROWS_A_WRITE} rows, {files('segment')} segment files", flush=True)
 
     inside("find /data/store -type d -name segment -exec chmod 555 {} +")
-    create(FILLER, 4, "base", f"VELLEV_UNFLUSHED_MB={FILL_BOUND_MIB}", f"VELLEV_FLUSH_ROWS={FILL_FLUSH_ROWS}")
+    create(FILLER, 4, "base", f"VELLEV_UNFLUSHED_MB={FILL_BOUND_MIB}", f"VELLEV_FLUSH_ROWS={FILL_FLUSH_ROWS}",
+           f"VELLEV_TENANT_MEMORY_PERCENT={FILL_TENANT_PERCENT}")
     sampler = start()
     assert ready(), sh("docker", "logs", "--tail", "40", "node")
     logs_before, refused, waiting, unflushed, held = files("log"), 0, 0, 0, None
@@ -421,9 +441,14 @@ def trial_gate(results):
 
 
 def main():
-    acknowledged, reached = fill()
-    # Within a twentieth either way: otherwise another state, and not made.
-    assert SIZE * 19 // 20 <= reached <= SIZE * 21 // 20, f"STATE NOT MADE: {reached} MiB unflushed where {SIZE} were asked"
+    try:
+        acknowledged, reached = fill()
+        # Within a twentieth either way: otherwise another state, and not made.
+        assert SIZE * 19 // 20 <= reached <= SIZE * 21 // 20, \
+            f"STATE NOT MADE: {reached} MiB unflushed where {SIZE} were asked"
+    except BaseException:
+        print(f"FILL state not made; the node's last log lines:\n{last_log_lines()}", flush=True)
+        raise
     print(f"STATE OK: size asked {SIZE} MiB, reached {reached} MiB, job {JOB}, try {TRY}, {acknowledged} rows acknowledged, "
           f"order {','.join(f'{s}:{a}' for s, a in RUNS)}", flush=True)
     results = [one_run(n, step, arm, acknowledged, reached) for n, (step, arm) in enumerate(RUNS, 1)]

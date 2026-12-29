@@ -47,4 +47,8 @@ for at, step in enumerate((final.S1, final.S2)):
     results = [run(final.S1), run(final.S2)]
     results[at] = run(step, state="KILLED", rows="ROWS-UNKNOWN")
     expect(results, 0)
-print("the gate fails on each of the four, for either step, and passes otherwise", flush=True)
+    # With a line missing it does.
+    del results[at]["marks"]["applied"]
+    expect(results, 1, f"TRIAL MISSING {step}: mark applied: 0 of at least {len(final.WRITES)}")
+print("the gate fails on each of the four and on a kill with a line missing, for either step, and passes otherwise",
+      flush=True)
