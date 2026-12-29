@@ -1042,6 +1042,9 @@ when the restore is to a point when only nodes of an older release ran.
 After any of those, follow the steps above by hand (skipping the restore if
 the database is already restored).
 
+On a local directory shared by many nodes one look can also miss it (see
+"The store" below).
+
 **What you see.** `/health/live` is 200, `/health/ready` and every API call
 503 `unavailable`, saying the coordinator's database is behind the store. A
 node that was running exits first, with no drain and no handover, and its
@@ -1112,6 +1115,18 @@ set **both** lifecycle rules under `_database-mark/`: expire noncurrent
 versions, and remove expired delete markers. Without them the listing, which
 every opening of a tenant waits on, slows over weeks until openings are
 refused.
+
+**A local directory as the store is not for more than about 8 nodes; with
+more, use an `s3://` store.** A listing of a local directory reads names
+before it reads each file, and passes over a file deleted in between. Nodes
+put and delete marks all the time, so a slow enough listing can miss recent
+marks, or all of them, and one look at a database put back to an earlier time
+could then find it sound (DW-1264). A look is what lets a node take a tenant
+up, delete a removed tenant's files and prune backups, and a delete is not
+undone. Stopping every node before a restore, as the steps above say, leaves
+nothing deleting marks while it is restored: what is exposed is a failover that
+loses commits, or a restore with nodes left running. The 8 is a margin chosen
+from reading the code, not a measured limit. S3 is not affected.
 
 **A restore drill** whose store is a copy of the live one may find the
 copy's marks past the dump's: it is behind until the `renew-era` the drill
