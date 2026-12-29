@@ -7,7 +7,7 @@
 name: restart-2gib
 on:
   push:
-    branches: ['scratch/restart-2gib', 'scratch/restart-2gib-rehearsal-2', 'scratch/restart-2gib-step2']
+    branches: ['scratch/restart-2gib', 'scratch/restart-2gib-rehearsal-2', 'scratch/restart-2gib-step2', 'scratch/restart-2gib-decay0']
 permissions:
   contents: read
 concurrency:

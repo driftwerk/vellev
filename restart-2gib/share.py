@@ -22,6 +22,12 @@ BASE, METRICS = "http://127.0.0.1:58152", "http://127.0.0.1:58153"
 NODE_GB, CHECK_GB, CPUS = 2, 8, 3
 NODE_BYTES = NODE_GB << 30
 MEMORY_MB, LOCAL_MODELS = 512, 1
+# For the restarted node only: freed pages go back at once, and jemalloc says
+# at its start what it was set to.
+ALLOCATOR = "_RJEM_MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0,confirm_conf:true"
+DECAY = ("dirty_decay_ms", "muzzy_decay_ms")
+# Printed after each step, for information: no score reads them.
+TOLD = ("vellev_allocator_allocated_bytes", "vellev_allocator_resident_bytes", "vellev_local_models_loaded")
 
 # Pass limits. Each step is timed from its own first request.
 STARTS = 3
@@ -1076,6 +1082,25 @@ def check(ledger, maybe):
     return "ok"
 
 
+def require_no_decay(n):
+    """The node's whole log must say both decay times were set to 0, and no later
+    line may set either to anything else. If not, the job ends here, before any
+    request: not measured."""
+    got = subprocess.run(["docker", "logs", "node"], capture_output=True, text=True, errors="replace")
+    last, said = {}, []
+    for line in (got.stdout + got.stderr).splitlines():
+        key, _, value = line.partition("Set conf value: ")[2].partition(":")
+        if key in DECAY:
+            last[key] = value.strip()
+            said.append(line)
+    say(f"ALLOCATOR start={n}: " + ("\n".join(["the node's log says:", *said]) if said else "no line on decay"))
+    wrong = [key for key in DECAY if last.get(key) != "0"]
+    if got.returncode or wrong:
+        why = f"not shown to be at 0 by the node's log: {', '.join(wrong) or 'the log could not be read'}"
+        say(f"RESULT cell={CELL} job={JOB} start={n} score=[NOT MEASURED: {why}] data=not checked memory=[not judged]")
+        end("NOT MEASURED", why)
+
+
 def one_start(n, fill_ledger, backlog, outside):
     start_began = time.time()
     try:
@@ -1083,7 +1108,7 @@ def one_start(n, fill_ledger, backlog, outside):
         ledger, maybe = Ledger(f"{TEMP}/ledger-{n}.jsonl", copy_of=fill_ledger), {}
         ids = {"a": row_id("a", ROWS_A + backlog - 1), "b": row_id("b", 0)}
         before = len(kernel_lines())
-        create("base", gb=RESTARTED_GB)
+        create("base", gb=RESTARTED_GB, extra=[ALLOCATOR])
         began = time.time()
         sampler = start()
     except (RuntimeError, subprocess.CalledProcessError, OSError):
@@ -1109,7 +1134,9 @@ def one_start(n, fill_ledger, backlog, outside):
 
     came = ready(READY_WITHIN, began)
     say(f"STEP start={n} ready={came} after={time.time() - began:.1f}s {sampler.figures()}")
-    if not came:
+    if came:
+        require_no_decay(n)
+    else:
         fail(f"not ready within {READY_WITHIN} s")
     if memory_failure(sampler):
         fail(f"ready: {memory_failure(sampler)}")
@@ -1133,6 +1160,7 @@ def one_start(n, fill_ledger, backlog, outside):
                  else f"{name}: not answered rightly within its limit")
         if memory_failure(sampler):
             fail(f"{name}: {memory_failure(sampler)}")
+        say(f"METRICS start={n} {name}: " + " ".join(f"{metric}={gauge(metric)}" for metric in TOLD))
     until = time.time() + WATCH
     while time.time() < until and running():
         time.sleep(1)
