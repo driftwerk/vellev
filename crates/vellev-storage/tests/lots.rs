@@ -76,11 +76,17 @@ async fn whole(cluster: &Cluster) -> (usize, Vec<(ObjectId, i64)>) {
 /// every update and delete across the lots applied, and one checkpoint that
 /// a reader loads the same rows from.
 async fn opened_in_lots(cluster: &Cluster, rows: usize) {
+    let lot = whole(cluster).await.0 / 6;
+    opened_in_lots_of(cluster, rows, lot).await;
+}
+
+/// As [`opened_in_lots`], in lots of `lot` bytes.
+async fn opened_in_lots_of(cluster: &Cluster, rows: usize, lot: usize) {
     let (held, expected) = whole(cluster).await;
     assert_eq!(expected.len(), rows);
     let before = cluster.committed().await.log_position;
 
-    let writer = open_in_lots(cluster, held / 6).await.unwrap();
+    let writer = open_in_lots(cluster, lot).await.unwrap();
 
     let partition = writer.partition();
     assert!(
@@ -108,8 +114,10 @@ async fn an_open_with_much_to_replay_flushes_in_lots_and_commits_once() {
     opened_in_lots(&cluster, 31).await;
 }
 
-#[tokio::test]
-async fn the_logs_a_checkpoint_replays_are_flushed_in_lots_too() {
+/// A backlog of 32 live rows behind a checkpoint that replays 40 logs.
+/// Keep what comes with the cluster for as long as it is used: its listings
+/// are reported there.
+async fn checkpoint_replaying() -> (Cluster, impl Sized) {
     let mut cluster = Cluster::new().await;
     let (paused, mut stored) = Paused::new(&mut cluster, "/segment/");
     let writer = Arc::new(cluster.writer().await);
@@ -140,8 +148,27 @@ async fn the_logs_a_checkpoint_replays_are_flushed_in_lots_too() {
         writer.commit(vec![delete("notes", n + 10)]).await.unwrap();
     }
     writer.commit(vec![upsert("notes", 11, 211)]).await.unwrap();
+    (cluster, stored)
+}
+
+#[tokio::test]
+async fn the_logs_a_checkpoint_replays_are_flushed_in_lots_too() {
     // Those rows and the one the checkpoint's segment holds.
+    let (cluster, _stored) = checkpoint_replaying().await;
     opened_in_lots(&cluster, 32).await;
+}
+
+/// The checkpoint's manifest is not counted against a lot, so one larger than
+/// a whole lot changes nothing of how the logs it replays are applied.
+#[tokio::test]
+async fn a_replay_in_lots_goes_on_past_a_manifest_larger_than_a_lot() {
+    let (cluster, _stored) = checkpoint_replaying().await;
+    let head = cluster.committed().await.manifest.unwrap().0;
+    let manifest = cluster.blobs.get(&head).await.unwrap().len();
+    // Stored compressed, it is small: the lot is made smaller still.
+    let lot = manifest / 2;
+
+    opened_in_lots_of(&cluster, 32, lot).await;
 }
 
 #[tokio::test]
@@ -879,16 +906,26 @@ async fn an_open_whose_commit_is_never_answered_gives_up_of_itself() {
 
 /// Wait until something is committed past `before`.
 async fn committed_past(cluster: &Cluster, before: LogPosition) {
-    while cluster.committed().await.log_position == before {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let passed = async {
+        while cluster.committed().await.log_position == before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), passed)
+        .await
+        .expect("nothing was committed past it in 120 s");
 }
 
 /// Wait until a commit has been asked of `coordinator` and left unanswered.
 async fn asked(coordinator: &Unreliable) {
-    while coordinator.asked_unanswered.load(Ordering::SeqCst) == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let asked = async {
+        while coordinator.asked_unanswered.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), asked)
+        .await
+        .expect("no commit was asked for in 120 s");
 }
 
 /// The one commit of an open in lots is refused; or the open is given up

@@ -452,11 +452,12 @@ impl Replays {
     }
 
     /// How long an opening of `tenant` may wait for the copy, `within` at
-    /// most, and what to tell its caller to wait should it give up. Openings
-    /// queue, each with a mark reads wait on: none waits past `at_most`
-    /// after the first that gave up began, and in the rest after that, half
-    /// as long, one only looks whether the copy is free, [`LOOKS_FOR`] at
-    /// most.
+    /// most, and what to tell its callers to wait should it give up. A
+    /// tenant's openings follow one another, each shared by those who ask
+    /// while it runs, and one that waits marks the tenant, which reads wait
+    /// on: none waits past `at_most` after the first that gave up began, and
+    /// in the rest after that, half as long, one only looks whether the copy
+    /// is free, [`LOOKS_FOR`] at most.
     fn may_wait(
         &self,
         tenant: &TenantId,
@@ -482,8 +483,8 @@ impl Replays {
 
     /// Whether an opening of `tenant` in the rest looked for the copy less
     /// than [`LOOKS_APART`] ago. Another one that finds it held does not
-    /// look too, so that however many queue, reads have the time between,
-    /// and none of them waits its turn.
+    /// look too, and is refused at once, so that however soon one opening
+    /// follows another, reads have the time between.
     fn just_looked(&self, tenant: &TenantId, at_most: Duration) -> bool {
         let now = Instant::now();
         let given_up = self.given_up.lock().expect("given up lock");
@@ -1239,7 +1240,7 @@ mod tests {
     use vellev_storage::coordinator::MemoryCoordinator;
     use vellev_storage::{Mutation, StorageError};
 
-    use crate::{Node, NodeError, OpeningHeld, Settings};
+    use crate::{Freshness, Node, NodeError, OpeningHeld, Settings};
 
     /// DW-1214. A read already past its wait for the writer when the tenant
     /// is marked opens no copy.
@@ -1271,8 +1272,74 @@ mod tests {
         assert_eq!(node.copies(), 1);
     }
 
-    /// DW-1214. When every caller of an opening fails, the last to go takes
-    /// the entry out, also where a caller stopped waiting before the end.
+    /// A node with `acme` made on it and no writer of it open or opening, so
+    /// that no announced open holds a read off.
+    async fn with_no_writer() -> (Node, TenantId) {
+        let store = object_store::memory::InMemory::new();
+        let settings = Settings {
+            warm: None,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        let node = Node::new(
+            Arc::new(MemoryCoordinator::default()),
+            Arc::new(ObjectBlobs::new(Arc::new(store))),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            settings,
+        );
+        let tenant = TenantId::new("acme").unwrap();
+        node.create_tenant(&tenant).await.unwrap();
+        (node, tenant)
+    }
+
+    /// A read of `tenant` on a task: whether it was answered from a copy.
+    fn read_of(node: &Node, tenant: &TenantId) -> tokio::task::JoinHandle<bool> {
+        let (node, tenant) = (node.clone(), tenant.clone());
+        tokio::spawn(async move {
+            let reader = node.reader(&tenant, Freshness::Eventual).await;
+            reader.unwrap().follows()
+        })
+    }
+
+    /// DW-1214. The replay's mark alone holds a read off. It must both wait
+    /// in `writer_opening` and be refused a copy in `copy`: without the wait
+    /// alone it would ask again without rest, answered no sooner, which only
+    /// the count of reads that waited tells. More than one thread, so that
+    /// such a read does not stall the test.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mark_alone_holds_a_read_off() {
+        let (node, tenant) = with_no_writer().await;
+        let mark = node.0.replays.mark(&tenant);
+        let read = read_of(&node, &tenant);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!read.is_finished(), "the read did not wait");
+        assert_eq!(node.copies(), 0);
+        drop(mark);
+        assert!(read.await.unwrap(), "not read from a copy");
+        assert_eq!(node.reads_waited_for_writer(), (0, 1));
+    }
+
+    /// DW-1214. So too the hold of a writer's open that sizes its backlog or
+    /// waits in line.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_new_copy_alone_holds_a_read_off() {
+        let (node, tenant) = with_no_writer().await;
+        let held_back = node.0.no_new_copy(&tenant);
+        let refused = node.copy_of(&tenant).await;
+        assert!(
+            matches!(refused, Err(NodeError::Opening { .. })),
+            "{refused:?}"
+        );
+        let read = read_of(&node, &tenant);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!read.is_finished(), "the read did not wait");
+        assert_eq!(node.copies(), 0);
+        drop(held_back);
+        assert!(read.await.unwrap(), "not read from a copy");
+        assert_eq!(node.reads_waited_for_writer(), (0, 1));
+    }
+
+    /// DW-1214. The task of an opening that fails, or ends, takes the entry
+    /// out, also where a caller stopped waiting before the end.
     #[tokio::test]
     async fn an_opening_every_caller_of_fails_leaves_no_entry() {
         let store = object_store::memory::InMemory::new();
@@ -1306,13 +1373,25 @@ mod tests {
         second.abort();
         node.hold_openings(OpeningHeld::Not);
         assert!(!first.await.unwrap(), "opened beside the holder");
-        // The abandoned caller's task may end after the first's.
+        // The opening's task takes it out, though a caller of it has left.
         let left = tokio::time::timeout(Duration::from_secs(10), async {
             while node.0.opened().tenants.contains_key(&tenant) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
         assert!(left.await.is_ok(), "an empty entry was left");
+
+        // So too where the task ends with the opening neither made nor failed.
+        node.hold_openings(OpeningHeld::Waiting);
+        let third = ask();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(node.0.opened().tenants.contains_key(&tenant));
+        node.hold_openings(OpeningHeld::Dies);
+        assert!(third.await.unwrap_err().is_panic());
+        assert!(
+            !node.0.opened().tenants.contains_key(&tenant),
+            "an empty entry was left"
+        );
     }
 
     fn notes() -> Collection {

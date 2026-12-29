@@ -142,16 +142,35 @@ pub fn hybrid_matched(points: &[crate::run::HybridPoint]) -> Option<crate::run::
     matched(&measured, GATE).map(|at| points[at].clone())
 }
 
+/// What a run searched, as its summary and results say it.
+#[derive(Debug, Clone, Copy)]
+pub struct Size {
+    pub rows: u64,
+    pub dimensions: usize,
+}
+
+impl std::fmt::Display for Size {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} rows at {} dimensions", self.rows, self.dimensions)
+    }
+}
+
+/// The summary of a run of one engine alone.
+pub fn alone(engine: &str, size: Size) -> String {
+    format!("# {engine} alone, {size}\n\nNo comparison and no gate: see results.json.\n")
+}
+
 /// The Markdown summary: the matched points first, then the gate.
 pub fn summary(
     matches: &[Match],
     hybrids: &[(&str, Option<crate::run::HybridPoint>)],
+    keywords: &[(&str, &[crate::run::KeywordPoint])],
     floors: &[(&str, crate::run::Floor)],
     gate: &Gate,
-    rows: u64,
+    size: Size,
     header: &str,
 ) -> String {
-    let mut out = format!("# vellev against Weaviate, {rows} rows\n\n{header}\n\n");
+    let mut out = format!("# vellev against Weaviate, {size}\n\n{header}\n\n");
     out.push_str("## Matched points (recall@10, vector-only, limit 10)\n\n");
     out.push_str("| Case | Target | Engine | Point | recall@10 | p50 ms | p99 ms |\n|---|---|---|---|---|---|---|\n");
     for m in matches {
@@ -191,6 +210,22 @@ pub fn summary(
                 p.p99_ms.max
             )),
             None => out.push_str(&format!("| {engine} | not reached | | | |\n")),
+        }
+    }
+    out.push_str(
+        "\n## Keyword-only latency (limit 10)\n\nThe words of each measured question with no vector, one at a time. Each engine tokenizes and ranks its own way, so their results are not compared.\n\n| Engine | Case | Results per query | p50 ms | p99 ms |\n|---|---|---|---|---|\n",
+    );
+    for (engine, points) in keywords {
+        for p in *points {
+            out.push_str(&format!(
+                "| {engine} | {} | {:.1} | {:.2} | {:.2} ({:.2}–{:.2}) |\n",
+                p.case.name(),
+                p.results_per_query,
+                p.p50_ms.median,
+                p.p99_ms.median,
+                p.p99_ms.min,
+                p.p99_ms.max
+            ));
         }
     }
     out.push_str(
@@ -329,6 +364,56 @@ mod tests {
         let measured = vec![at(Case::Broad, Knob::VellevDefault, 10_000, 1_000, 1.0)];
         let gate = gate(&measured, &[Case::Broad], vec![check]);
         assert!(!gate.passed);
+    }
+
+    #[test]
+    fn each_summary_is_headed_with_the_size_searched() {
+        let size = Size {
+            rows: 10,
+            dimensions: 1024,
+        };
+        let out = summary(&[], &[], &[], &[], &gate(&[], &[], vec![]), size, "");
+        let heading = "# vellev against Weaviate, 10 rows at 1024 dimensions\n";
+        assert!(out.starts_with(heading), "{out}");
+        let one = alone("vellev", size);
+        assert!(
+            one.starts_with("# vellev alone, 10 rows at 1024 dimensions\n"),
+            "{one}"
+        );
+    }
+
+    #[test]
+    fn keyword_latency_has_a_row_for_each_engine_and_case() {
+        let r = |v| Repeated {
+            median: v,
+            min: v,
+            max: v,
+        };
+        let points = [crate::run::KeywordPoint {
+            case: Case::Mid,
+            results_per_query: 7.5,
+            p50_ms: r(1.0),
+            p99_ms: r(2.0),
+            refused: 0,
+        }];
+        let gate = gate(&[], &[], vec![]);
+        let size = Size {
+            rows: 10,
+            dimensions: 1024,
+        };
+        let out = summary(
+            &[],
+            &[],
+            &[("vellev", &points[..]), ("weaviate", &points[..])],
+            &[],
+            &gate,
+            size,
+            "",
+        );
+        for engine in ["vellev", "weaviate"] {
+            let row = format!("| {engine} | mid | 7.5 | 1.00 | 2.00 (2.00–2.00) |");
+            assert!(out.contains(&row), "{out}");
+        }
     }
 
     #[test]
