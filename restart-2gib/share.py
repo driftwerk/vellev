@@ -98,6 +98,8 @@ def end(kind, why):
 
 # Whether the driver itself stopped or killed the node now there.
 STOPPED_BY_US = False
+# The watch on faults outside the node, once it runs.
+OUTSIDE = None
 
 
 def void(why):
@@ -109,7 +111,10 @@ def void(why):
     if exists and oom_killed():
         finding(f"the node was killed for memory: {why}")
     if exited and not STOPPED_BY_US:
-        finding(f"the node exited by itself with code {code}, not for memory: {why}")
+        time.sleep(5)  # long enough for three looks
+        also = (f"; an outside fault was also recorded: {OUTSIDE.faults[0][2]}"
+                if OUTSIDE and OUTSIDE.faults else "")
+        finding(f"the node exited by itself with code {code}, not for memory: {why}{also}")
     end("VOID", why)
 
 
@@ -716,6 +721,7 @@ def read_both(ids, ledger):
             if found != "same":
                 say(f"WRONG CONTENT: tenant {name}, row {ids[name]} is {found}")
                 ok = False
+                tries.append("WRONG CONTENT")
         return ok, f"{name}: {', '.join(tries)}"
 
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
@@ -853,7 +859,8 @@ def check(ledger, maybe):
         for kind, ids in (("missing", missing), ("extra", extra), ("different", different)):
             if ids:
                 say(f"CHECK {name}/{coll} {kind}, the first {RESULT_NAMES} of {len(ids)}: {ids[:RESULT_NAMES]}")
-        wrong = wrong or bool(missing or extra or different) or (count is not None and count != right)
+        wrong = wrong or bool(missing or extra or different) or (
+            count is not None and count != right and not unread)
         unfinished = unfinished or bool(unread) or count is None
         # The check has to be able to fail: a row held to a wrong hash is found so.
         if expected and not unread and not missing:
@@ -871,7 +878,16 @@ def check(ledger, maybe):
 
 def one_start(n, fill_ledger, backlog, outside):
     start_began = time.time()
-    restore()
+    try:
+        restore()
+    except (RuntimeError, subprocess.CalledProcessError, OSError):
+        time.sleep(5)  # long enough for three looks
+        fault = outside.during(start_began, time.time())
+        if not fault:
+            raise
+        say(f"{'REHEARSAL' if REHEARSAL else 'RESULT'} cell={CELL} job={JOB} start={n} "
+            f"score=[VOID: {fault}] data=not checked memory=[not run]")
+        return f"VOID: {fault}"
     ledger, maybe = Ledger(f"{TEMP}/ledger-{n}.jsonl", copy_of=fill_ledger), {}
     ids = {"a": row_id("a", ROWS_A + backlog - 1), "b": row_id("b", 0)}
     before = len(kernel_lines())
@@ -907,16 +923,17 @@ def one_start(n, fill_ledger, backlog, outside):
         say(f"STEP start={n} {name}: ok={ok} seconds={time.time() - sent:.1f} tries=[{said}] {sampler.figures()} "
             f"running={running()} OOMKilled={oom_killed()} exit={inspect('{{.State.ExitCode}}')}")
         if not ok:
-            fail(f"{name}: not answered rightly within its limit")
+            fail(f"{name}: WRONG CONTENT" if "WRONG CONTENT" in said
+                 else f"{name}: not answered rightly within its limit")
         if memory_failure(sampler):
             fail(f"{name}: {memory_failure(sampler)}")
     until = time.time() + WATCH
     while time.time() < until and running():
         time.sleep(1)
     # The memory result is recorded and sampling stopped before anything else.
+    sampler.stop()  # first, so that the last reading is judged too
     memory = memory_failure(sampler)
-    sampler.stop()
-    say(f"MEMORY start={n}: {memory or 'within the limit'}; {sampler.figures()}")
+    say(f"MEMORY start={n}: {memory or ('not judged' if REHEARSAL else 'within the limit')}; {sampler.figures()}")
     if memory and not any(memory in f for f in failures):
         fail(f"after the steps: {memory}")
     say(f"SAMPLES start={n}: {sampler.read} readings, longest gap {sampler.gap:.3f} s")
@@ -931,8 +948,9 @@ def one_start(n, fill_ledger, backlog, outside):
     if data != "ok":
         fail(data)
     fault = outside.during(start_began, failed_at) if failures else None
-    killed = any(f == "killed" or f.endswith(": killed") for f in failures)  # never void
-    if failures and not killed and fault:
+    proven = data == "data wrong" or any(
+        f == "killed" or f.endswith((": killed", "WRONG CONTENT")) for f in failures)  # never void
+    if failures and not proven and fault:
         score = f"VOID: {fault}"
     elif failures:
         score = f"FAIL: {'; '.join(failures)}"
@@ -940,13 +958,14 @@ def one_start(n, fill_ledger, backlog, outside):
         score = f"NOT MEASURED: {sampler.gap:.3f} s without a memory reading"
     else:
         score = "pass"
-    say(f"{'REHEARSAL' if REHEARSAL else 'RESULT'} cell={CELL} job={JOB} start={n} score=[{score}] data={data} memory=[{memory or 'within'}] "
-        f"anon_peak={sampler.anon >> 20}MiB margin={(NODE_BYTES - sampler.anon) >> 20}MiB")
+    margin = "" if REHEARSAL else f" margin={(NODE_BYTES - sampler.anon) >> 20}MiB"
+    say(f"{'REHEARSAL' if REHEARSAL else 'RESULT'} cell={CELL} job={JOB} start={n} score=[{score}] data={data} "
+        f"memory=[{memory or ('not judged' if REHEARSAL else 'within')}] anon_peak={sampler.anon >> 20}MiB{margin}")
     return score
 
 
 def main():
-    global RESTARTED
+    global RESTARTED, OUTSIDE
     built = os.environ.get("BUILT_SHA")
     say(f"BUILD {built}, image {sh('docker', 'image', 'inspect', '-f', '{{.Id}}', 'vellev:build').strip()}")
     if built != BUILD:
@@ -954,7 +973,7 @@ def main():
     if REHEARSAL:
         say(f"REHEARSAL: one start, the restarted node at {RESTARTED_GB} GiB, the {ANON_LINE_MIB} MiB line not judged")
     stub_answers()
-    outside = Outside()
+    outside = OUTSIDE = Outside()
     ledger, backlog = fill()
     if outside.faults:
         void(f"a fault outside the node before the restart: {outside.faults[0][2]}")
@@ -966,7 +985,8 @@ def main():
     say(f"{'REHEARSAL' if REHEARSAL else 'TALLY'} cell={CELL} job={JOB} starts={len(scores)} passed={passed} "
         f"failed={len(scores) - passed - voided - unmeasured} void={voided} not_measured={unmeasured}")
     if passed != STARTS_HERE:
-        say(f"{'REHEARSAL ' if REHEARSAL else ''}FAIL cell {CELL} job {JOB}")
+        failed = len(scores) - passed - voided - unmeasured
+        say(f"{'REHEARSAL ' if REHEARSAL else ''}{'FAIL' if failed else 'TALLY no result,'} cell {CELL} job {JOB}")
         sys.exit(1)
     if REHEARSAL:
         say("REHEARSAL OK, not a result")
