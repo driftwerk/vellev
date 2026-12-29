@@ -108,6 +108,12 @@ pub const DELETED_AT_ONCE: usize = 16;
 pub trait Held: Send + Sync {
     /// Renew the right now, and say whether it is still held.
     async fn held(&self) -> Result<bool>;
+    /// Whether whoever grants the right says now that it is still held:
+    /// asked before a backup is recorded as complete (DW-1244). Unlike
+    /// [`Self::held`], one that does not answer must not be taken for a
+    /// yes, however long the right has left. Every right says for itself
+    /// how it is confirmed, as [`Self::held`] may be a yes unanswered.
+    async fn confirmed(&self) -> Result<bool>;
     /// Whether the right is still held as of now, without asking anyone:
     /// by the clock, so that one that ran out while its holder stalled is
     /// not taken for held.
@@ -500,15 +506,22 @@ impl Backups {
         }
     }
 
-    /// Make what was `copied` a backup, if `held` still is: write its
-    /// complete record, and forget the pending one. Once the complete
+    /// Make what was `copied` a backup, if `held` is confirmed still to be:
+    /// write its complete record, and forget the pending one. A node paused
+    /// since it last looked may have lost the claim, and the files it
+    /// reused to another's clean-up (DW-1244). Once the complete
     /// record is written the backup is made, whatever happens to `held`
     /// after. If it is not, both records go, the complete one too, as a
     /// write that failed or was given up on may have landed all the same,
     /// and pruning may take the files.
     pub async fn complete(&self, copied: Copied, held: &dyn Held) -> Result<Backup> {
         let Copied { backup } = copied;
-        let completed = match still(held, &backup.tenant) {
+        let confirmed = match held.confirmed().await {
+            Ok(true) => still(held, &backup.tenant),
+            Ok(false) => Err(StorageError::Unheld(backup.tenant.clone())),
+            Err(error) => Err(error),
+        };
+        let completed = match confirmed {
             Ok(()) => {
                 let record = encoded(&backup)?;
                 self.store
@@ -1059,8 +1072,15 @@ impl Backups {
     /// listed was gone when read, a record always kept reads otherwise than
     /// before, or the records listed changed while it ran; the next pass
     /// settles it.
+    ///
+    /// A file no record lists goes only once `primary`, the tenant's own
+    /// store, has not got it either (DW-1244): a restore names old files by
+    /// the keys they had, so a later backup may list one again and reuse
+    /// its copy, which a delete sent before then, under a claim since lost
+    /// or given up on, could still take.
     pub async fn prune(
         &self,
+        primary: &Arc<dyn Blobs>,
         owner: &Owner,
         keep: impl Into<Retention>,
         held: &dyn Held,
@@ -1070,7 +1090,7 @@ impl Backups {
         let under = home.records();
         let mut memory = self.summaries.take(&home.tenant, &under);
         let pruned = self
-            .prune_remembering(&home, &under, keep, held, &mut memory)
+            .prune_remembering(primary, &home, &under, keep, held, &mut memory)
             .await;
         self.summaries.put(&home.tenant, under, memory);
         pruned
@@ -1079,6 +1099,7 @@ impl Backups {
     /// [`Self::prune`], with what `memory` holds of the records in `under`.
     async fn prune_remembering(
         &self,
+        primary: &Arc<dyn Blobs>,
         home: &Home,
         under: &str,
         keep: Retention,
@@ -1161,9 +1182,12 @@ impl Backups {
             .map(|(key, _)| key.clone())
             .chain(unusable.into_iter().map(|(key, _)| key))
             .collect();
-        let unlisted = self
+        let mut unlisted = self
             .unlisted(home, kept.iter().map(|(_, backup)| backup), &memory.names)
             .await?;
+        if !unlisted.is_empty() {
+            unlisted = self.gone_from(primary, home, unlisted).await?;
+        }
         if forgotten.is_empty() && unlisted.is_empty() {
             return Ok(0);
         }
@@ -1225,6 +1249,35 @@ impl Backups {
             _ => self.keys(&prefix).await?,
         };
         Ok(present.difference(&listed).cloned().collect())
+    }
+
+    /// Those of `unlisted`, files kept in `home`, that `primary` has not
+    /// got. It is listed only now, with what no record lists worked out and
+    /// under the same claim, so that whatever a restore has named again is
+    /// in it. A listing that fails, or ends part way, is an error: nothing
+    /// is taken for gone by it.
+    async fn gone_from(
+        &self,
+        primary: &Arc<dyn Blobs>,
+        home: &Home,
+        unlisted: Vec<String>,
+    ) -> Result<Vec<String>> {
+        let prefix = home.files();
+        // Struck off as the listing names them: the names borrow from
+        // `unlisted`, and no set of the primary's keys is built beside it.
+        let gone: Vec<bool> = {
+            let asked = unlisted.iter().filter_map(|key| primarys(key, &prefix));
+            let mut names: HashSet<&str> = asked.collect();
+            for listed in primary.list(&format!("{}/", home.tenant)).await? {
+                names.remove(listed.key.as_str());
+            }
+            unlisted
+                .iter()
+                .map(|key| primarys(key, &prefix).is_some_and(|name| names.contains(name)))
+                .collect()
+        };
+        let gone = unlisted.into_iter().zip(gone);
+        Ok(gone.filter_map(|(key, gone)| gone.then_some(key)).collect())
     }
 
     /// Delete `keys` of `tenant`'s backups, [`DELETED_AT_ONCE`] at a time
@@ -1295,6 +1348,13 @@ impl Backups {
             .map(|listed| listed.key)
             .collect())
     }
+}
+
+/// The name the primary would have the file kept as `key` under: a partial
+/// backup keeps a file under a marked one. `None` for a key not under
+/// `prefix`, which there is no name to ask for, so the file is kept.
+fn primarys<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    key.strip_prefix(prefix).map(lean::original)
 }
 
 /// The keys, under `prefix`, of the files `backup` lists that are not

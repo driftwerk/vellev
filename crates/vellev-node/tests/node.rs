@@ -3031,6 +3031,12 @@ struct Unrenewing {
     /// How many renewals of a claim are answered before the rest are
     /// refused, if any are to be.
     renewals_refused_after: std::sync::Mutex<Option<usize>>,
+    /// Once so many renewals have been asked for, each after finds the
+    /// claim on a backup another's.
+    disowned_after: std::sync::Mutex<Option<usize>>,
+    /// Whether, once a claim has been found another's, asking which tenant
+    /// of a name there is fails.
+    unknown_once_disowned: AtomicBool,
     /// Whether each renewal and release of a claim on a backup first looks
     /// for the claim having lapsed meanwhile, by taking it with an id of
     /// no one's.
@@ -3147,6 +3153,8 @@ impl Unrenewing {
             renewals_failing: AtomicUsize::new(0),
             renewals_refused: AtomicBool::new(false),
             renewals_refused_after: std::sync::Mutex::new(None),
+            disowned_after: std::sync::Mutex::new(None),
+            unknown_once_disowned: AtomicBool::new(false),
             watching: AtomicBool::new(false),
             lapsed: AtomicBool::new(false),
             disowning_on_commit: AtomicBool::new(false),
@@ -3605,6 +3613,11 @@ impl Coordinator for Unrenewing {
         &self,
         tenant: &TenantId,
     ) -> Result<Option<vellev_storage::coordinator::Identity>, CoordinatorError> {
+        let after = *self.disowned_after.lock().unwrap();
+        let disowned = after.is_some_and(|after| self.renewals.load(Ordering::SeqCst) > after);
+        if disowned && self.unknown_once_disowned.load(Ordering::SeqCst) {
+            return Err(CoordinatorError::Backend("connection reset".into()));
+        }
         self.inner.identity(tenant).await
     }
 
@@ -3719,7 +3732,10 @@ impl Coordinator for Unrenewing {
         self.watch_lapse(tenant).await?;
         self.renewal_let_through().await?;
         let renewed = self.inner.renew_backup(tenant, claim, hold).await?;
-        Ok(renewed && !self.disowning.load(Ordering::SeqCst))
+        let asked = self.renewals.load(Ordering::SeqCst);
+        let after = *self.disowned_after.lock().unwrap();
+        let disowned = after.is_some_and(|after| asked > after);
+        Ok(renewed && !disowned && !self.disowning.load(Ordering::SeqCst))
     }
 
     async fn release_backup(
@@ -6107,7 +6123,10 @@ async fn pruning_stops_once_a_renewal_finds_the_claim_lost() {
         .await
         .unwrap();
     let first = node.back_up(&tenant("acme")).await.unwrap();
-    coordinator.disowning.store(true, Ordering::SeqCst);
+    // The next renewal confirms the claim before the record; the one after,
+    // before the first delete, finds it lost.
+    let confirming = coordinator.renewals.load(Ordering::SeqCst) + 1;
+    *coordinator.disowned_after.lock().unwrap() = Some(confirming);
     let second = node.back_up(&tenant("acme")).await.unwrap();
     assert_eq!(
         node.backups(&tenant("acme")).await.unwrap(),
@@ -8040,16 +8059,17 @@ async fn a_claim_renewed_slowly_before_a_delete_is_held_from_when_that_was_asked
     let first = node.back_up(&tenant("acme")).await.unwrap();
 
     // The next backup prunes the first: the claim is renewed before the
-    // delete, answered five seconds after it was asked, and never again;
-    // and the delete takes longer than the claim lasts.
+    // record is written and again before the delete, each answered five
+    // seconds after it was asked, and never again; and the delete takes
+    // longer than the claim lasts.
     tokio::time::pause();
     *store.deletes.lock().unwrap() = hold() * 2;
-    coordinator.renewals_answered.store(1, Ordering::SeqCst);
+    coordinator.renewals_answered.store(2, Ordering::SeqCst);
     let started = tokio::time::Instant::now();
     let second = node.back_up(&tenant("acme")).await.unwrap();
     took_about(
         started.elapsed(),
-        hold() - hold() / 3,
+        Duration::from_secs(5) + hold() - hold() / 3,
         "pruning stops a margin before the claim, renewed when asked, runs out",
     );
     *store.deletes.lock().unwrap() = Duration::ZERO;
@@ -8057,6 +8077,63 @@ async fn a_claim_renewed_slowly_before_a_delete_is_held_from_when_that_was_asked
         node.backups(&tenant("acme")).await.unwrap(),
         [first, second]
     );
+}
+
+/// DW-1244: a backup asks the coordinator for its claim before it records
+/// itself complete, and one that cannot, the coordinator failing or not
+/// answering as `knobs` say, fails and records nothing.
+async fn not_recorded_unconfirmed(knobs: impl FnOnce(&Unrenewing)) {
+    let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let store = Arc::new(SlowStore::new(Duration::ZERO));
+    let node = backing_up_through(&cluster, coordinator.clone(), store.clone()).await;
+    tokio::time::pause();
+    knobs(&coordinator);
+
+    let ended = node.back_up(&tenant("acme")).await;
+
+    assert!(ended.is_err(), "{ended:?}");
+    let records = store.list("_backups/acme/records/").await.unwrap();
+    assert!(records.is_empty(), "{records:?}");
+}
+
+#[tokio::test]
+async fn a_backup_whose_confirmation_fails_is_not_recorded_as_complete() {
+    not_recorded_unconfirmed(|coordinator| {
+        coordinator
+            .renewals_failing
+            .store(usize::MAX, Ordering::SeqCst);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_backup_whose_confirmation_goes_unanswered_is_not_recorded_as_complete() {
+    not_recorded_unconfirmed(|coordinator| {
+        coordinator.renewals_answered.store(0, Ordering::SeqCst);
+    })
+    .await;
+}
+
+/// The confirmation finds the claim another's, and whether the tenant was
+/// removed cannot be asked: the claim lost is what is said.
+#[tokio::test]
+async fn a_claim_found_lost_is_said_when_a_removal_cannot_be_checked() {
+    let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let store = Arc::new(SlowStore::new(Duration::ZERO));
+    let node = backing_up_through(&cluster, coordinator.clone(), store.clone()).await;
+    let asked = coordinator.renewals.load(Ordering::SeqCst);
+    *coordinator.disowned_after.lock().unwrap() = Some(asked);
+    coordinator
+        .unknown_once_disowned
+        .store(true, Ordering::SeqCst);
+
+    let ended = node.back_up(&tenant("acme")).await;
+
+    assert!(matches!(ended, Err(NodeError::ClaimLost(_))), "{ended:?}");
+    let records = store.list("_backups/acme/records/").await.unwrap();
+    assert!(records.is_empty(), "{records:?}");
 }
 
 /// A store one kind of request to which, once told, takes `long`.

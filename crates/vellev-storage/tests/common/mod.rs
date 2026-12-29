@@ -29,6 +29,12 @@ pub use vellev_storage::format::{
 };
 pub use vellev_storage::{Filter, Follower, Mutation, State, StorageError, Writer};
 
+/// A tenant's store that has deleted everything, for a test of pruning by
+/// the backup records alone: no unlisted file is held back for it.
+pub fn cleaned() -> Arc<dyn Blobs> {
+    Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())))
+}
+
 pub const TTL: Duration = Duration::from_secs(30);
 
 pub fn name(collection: &str) -> CollectionName {

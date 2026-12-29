@@ -9791,6 +9791,9 @@ mod tests {
             async fn held(&self) -> Result<bool> {
                 Ok(true)
             }
+            async fn confirmed(&self) -> Result<bool> {
+                Ok(true)
+            }
             fn still(&self) -> bool {
                 true
             }
@@ -9846,6 +9849,9 @@ mod tests {
     #[async_trait::async_trait]
     impl crate::backups::Held for Always {
         async fn held(&self) -> Result<bool> {
+            Ok(true)
+        }
+        async fn confirmed(&self) -> Result<bool> {
             Ok(true)
         }
         fn still(&self) -> bool {
