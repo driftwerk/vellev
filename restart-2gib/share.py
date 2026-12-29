@@ -1,0 +1,895 @@
+"""Kill a 2 GiB node with rows of one tenant waiting to be saved, beside saved rows
+of it and of a second tenant, start it again, and send it reads and a write.
+
+share.py CELL JOB    (image tagged vellev:build; the settings are test values)
+
+CELL R: read both tenants, a text-only write that loads a local model, read both.
+CELL W: the text-only write first, then read both.
+
+One fill a job; each of its starts is from a fresh copy of what the fill left.
+Every pass limit and void rule is a fixed value here. The job fails on any failed
+or void start. Nothing is uploaded: what is needed is printed.
+"""
+import base64, concurrent.futures, hashlib, http.client, json, os, random, shutil, struct, subprocess, sys
+import threading, time, traceback, urllib.error, urllib.request, uuid
+
+import embed
+
+BUILD = "be14354ad961295c3d6d97b71279e106d0035e62"
+BASE, METRICS = "http://127.0.0.1:58152", "http://127.0.0.1:58153"
+
+# The node under test, and the node the rows are checked on.
+NODE_GB, CHECK_GB, CPUS = 2, 8, 3
+NODE_BYTES = NODE_GB << 30
+MEMORY_MB, LOCAL_MODELS = 512, 1
+
+# Pass limits. Each step is timed from its own first request.
+STARTS = 3
+READY_WITHIN, READ_WITHIN, WRITE_WITHIN, CHECK_WITHIN = 60, 60, 120, 600
+ANON_LINE_MIB = 1741  # 85 % of 2 GiB
+WATCH, LEASE_WAIT = 30, 35
+
+# The fill. Under 384 MiB can wait: under 256, and then one write of at most 128.
+ROWS_B, ROWS_A, FILL_ROWS, FILL_FLUSH_ROWS = 80_000, 40_000, 5_000, 5_000
+STEP_ROWS, STEP_TO_MIB, SMALL_ROWS, UNDER_MIB, BOUND_MIB = 1000, 235, 250, 247, 256
+LAST_ROWS = 14_000  # weighed at about 119 MiB
+LEAST_WAITING_MIB = 340
+FROZEN, FROZEN_SIZE = "/mnt/restart-segment.img", "4G"
+SETUP_TRIES = 5
+LEAST_FREE_BYTES = 1 << 30
+
+LOCAL_MODEL = "BAAI/bge-base-en-v1.5"
+LOCAL_DIMS = 768
+TEXT_CHARS = embed.TEXT_CHARS
+TENANTS = {"a": 1, "b": 2}
+COLLECTIONS = (("a", "docs"), ("a", "notes"), ("b", "docs"))
+NOTE_ID = str(uuid.UUID(int=(3 << 64) + 1))
+RESULT_NAMES = 200  # ids printed of those missing, extra or different
+
+CELL, JOB = sys.argv[1], int(sys.argv[2])
+assert CELL in ("R", "W")
+TEMP = os.environ.get("RUNNER_TEMP", "/tmp")
+WORDS = [f"w{i}" for i in range(20000)]
+
+# Whether the node under test has been killed and started again yet: what goes
+# wrong before that voids the job.
+RESTARTED = False
+
+
+def now():
+    return time.strftime("%H:%M:%S", time.gmtime())
+
+
+def say(line):
+    print(line, flush=True)
+
+
+def sh(*args, check=True):
+    got = subprocess.run(args, capture_output=True, text=True)
+    if check and got.returncode:
+        raise RuntimeError(f"{args}: {got.returncode}: {got.stderr}")
+    return got.stdout
+
+
+def node_log(lines=60):
+    got = subprocess.run(["docker", "logs", "--tail", str(lines), "node"], capture_output=True, text=True)
+    return got.stdout + got.stderr
+
+
+def kernel_lines():
+    said = sh("sudo", "dmesg", check=False).splitlines()
+    return [line for line in said if any(w in line.lower() for w in ("oom-kill", "out of memory", "killed process"))]
+
+
+def end(kind, why):
+    say(f"{kind} (cell {CELL}, job {JOB}) at {now()}: {why}")
+    say(f"::error title={kind} ({CELL}, job {JOB})::{' '.join(why.split())[:900]}")
+    say(node_log())
+    say("\n".join(kernel_lines()[-20:]))
+    sys.exit(1)
+
+
+def void(why):
+    end("VOID", why)
+
+
+def finding(why):
+    """The node was killed for memory before the restart: never void."""
+    end("FINDING, the cell cannot pass", why)
+
+
+def node_exists():
+    return bool(sh("docker", "ps", "-a", "-q", "--filter", "name=^node$").strip())
+
+
+def inspect(what, name="node"):
+    return sh("docker", "inspect", "-f", what, name).strip()
+
+
+def running(name="node"):
+    return inspect("{{.State.Running}}", name) == "true"
+
+
+def oom_killed(name="node"):
+    return inspect("{{.State.OOMKilled}}", name) == "true"
+
+
+def fill_problem(why):
+    if node_exists() and oom_killed():
+        finding(why)
+    void(why)
+
+
+class Outside:
+    """Faults outside the node: a neighbour gone or the disk full, and when."""
+
+    def __init__(self):
+        self.first = None
+        self.done = threading.Event()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while not self.done.is_set():
+            why = None
+            for name in ("pg", "embed"):
+                got = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", name],
+                                     capture_output=True, text=True)
+                if got.stdout.strip() != "true":
+                    why = f"the {name} container is not running"
+            if shutil.disk_usage("/").free < LEAST_FREE_BYTES:
+                why = "the disk is full"
+            if why and not self.first:
+                self.first = time.time(), why
+                say(f"OUTSIDE FAULT at {now()}: {why}")
+            self.done.wait(1)
+
+
+def call(method, path, body=None, timeout=600, base=BASE):
+    """The status, 0 for no answer, the body and the Retry-After."""
+    headers = {"authorization": "Bearer dev-key", "content-type": "application/json",
+               "x-vellev-request": str(uuid.uuid4())}
+    req = urllib.request.Request(base + path, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read(), None
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), e.headers.get("retry-after")
+    except Exception as e:  # a node dying mid-answer raises more than OSError
+        return 0, repr(e).encode(), None
+
+
+def gauge(name, label=""):
+    status, said, _ = call("GET", "/metrics", timeout=5, base=METRICS)
+    if status != 200:
+        return None
+    values = [float(line.rsplit(" ", 1)[1]) for line in said.decode().splitlines()
+              if line.split("{")[0].split(" ")[0] == name and label in line]
+    return int(sum(values)) if values else None
+
+
+def create(database, gb=NODE_GB, volume="data", extra=(), test_settings=True):
+    """A node of this build. `test_settings` off for the node that only checks."""
+    sh("docker", "rm", "-f", "node", check=False)
+    settings = [f"VELLEV_DATABASE_URL=postgres://vellev:vellev@pg:5432/{database}",
+                "VELLEV_STORE=file:///data/store", "VELLEV_CACHE_DIR=/data/cache", "VELLEV_API_KEYS=dev-key",
+                "VELLEV_EMBEDDING_URLS=http://embed:8000", "VELLEV_METRICS_LISTEN=0.0.0.0:9464", *extra]
+    if test_settings:
+        settings += [f"VELLEV_MEMORY_MB={MEMORY_MB}", f"VELLEV_LOCAL_MODELS={LOCAL_MODELS}"]
+    sh("docker", "create", "--name", "node", "--network", "prove", f"--memory={gb}g", f"--memory-swap={gb}g",
+       f"--cpus={CPUS}", "-p", "127.0.0.1:58152:8080", "-p", "127.0.0.1:58153:9464",
+       "-v", f"{volume}:/data", "-v", "models:/var/lib/vellev/models",
+       *[a for s in settings for a in ("-e", s)], "vellev:build")
+    limits = inspect("{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}")
+    if limits != f"{gb << 30} {gb << 30}":
+        raise RuntimeError(f"the container's limits are {limits}")
+
+
+class Sampler:
+    """The node's memory, read from its cgroup on the host, often."""
+
+    def __init__(self):
+        self.base = f"/sys/fs/cgroup/system.slice/docker-{inspect('{{.Id}}')}.scope"
+        self.anon = self.window = self.peak = self.oom_kills = self.read = 0
+        self.over_at = None
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def fields(self, name):
+        with open(f"{self.base}/{name}") as f:
+            return dict(line.split() for line in f)
+
+    def run(self):
+        while not self.done.is_set():
+            try:
+                anon = int(self.fields("memory.stat")["anon"])
+                self.read += 1
+                self.anon = max(self.anon, anon)
+                self.window = max(self.window, anon)
+                if anon >> 20 > ANON_LINE_MIB and not self.over_at:
+                    self.over_at = time.time()
+                self.oom_kills = max(self.oom_kills, int(self.fields("memory.events")["oom_kill"]))
+                with open(f"{self.base}/memory.peak") as f:
+                    self.peak = max(self.peak, int(f.read()))
+            except (OSError, KeyError, ValueError):
+                pass
+            self.done.wait(0.02)
+
+    def figures(self):
+        return (f"anon_peak={self.anon >> 20}MiB anon_peak_of_step={self.window >> 20}MiB "
+                f"memory_peak={self.peak >> 20}MiB oom_kill={self.oom_kills}")
+
+    def stop(self):
+        self.done.set()
+        self.thread.join()
+        if not self.read:
+            raise RuntimeError(f"no memory was sampled from {self.base}")
+
+
+def start():
+    sh("docker", "start", "node")
+    return Sampler()
+
+
+def ready(seconds, began=None):
+    began = began or time.time()
+    while time.time() - began < seconds:
+        if call("GET", "/health/ready", timeout=5)[0] == 200:
+            return True
+        if not running():
+            return False
+        time.sleep(0.1)
+    return False
+
+
+def inside(command):
+    return sh("docker", "run", "--rm", "-u", "0", "-v", "data:/data", "-v", "snap:/snap",
+              "--entrypoint", "sh", "vellev:build", "-c", command)
+
+
+def sql(said):
+    return sh("docker", "exec", "pg", "psql", "-q", "-t", "-v", "ON_ERROR_STOP=1", "-U", "vellev", "-d", "postgres",
+              "-c", said)
+
+
+# ---- rows, and the ledger of those acknowledged -------------------------------
+
+
+def text(tenant, n):
+    """Exactly TEXT_CHARS characters, of this row alone."""
+    rng = random.Random(f"{JOB}:{tenant}:{n}")
+    words, size = [f"row {tenant} {n:07d}"], 13
+    while size < TEXT_CHARS:
+        words.append(WORDS[rng.randrange(len(WORDS))])
+        size += len(words[-1]) + 1
+    got = " ".join(words)[:TEXT_CHARS]
+    got = got[:-1] + "x" if got.endswith(" ") else got
+    assert len(got) == TEXT_CHARS
+    return got
+
+
+def row_id(tenant, n):
+    return str(uuid.UUID(int=(TENANTS[tenant] << 64) + n + 1))
+
+
+PACKED = {}
+
+
+def vector_bytes(body):
+    i = embed.index_of(body)
+    if i not in PACKED:
+        PACKED[i] = struct.pack(f"<{embed.DIMS}f", *embed.values(i))
+    return PACKED[i]
+
+
+def digest(properties, vector):
+    said = json.dumps(properties, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return hashlib.sha256(said + vector).hexdigest()
+
+
+class Ledger:
+    """The rows acknowledged, on the runner's disk, outside all the node has."""
+
+    def __init__(self, path, copy_of=None):
+        self.path = path
+        if copy_of:
+            shutil.copyfile(copy_of.path, path)
+            self.rows = {key: dict(rows) for key, rows in copy_of.rows.items()}
+        else:
+            open(path, "w").close()
+            self.rows = {key: {} for key in COLLECTIONS}
+
+    def add(self, tenant, collection, rows):
+        with open(self.path, "a") as f:
+            for id, hashed in rows:
+                f.write(json.dumps([tenant, collection, id, hashed]) + "\n")
+                self.rows[tenant, collection][id] = hashed
+            f.flush()
+            os.fsync(f.fileno())
+
+    def lines(self):
+        with open(self.path) as f:
+            return sum(1 for _ in f)
+
+
+def docs_write(tenant, first, count):
+    """The request for `count` new rows, and what the ledger is to hold of them."""
+    changes, rows = [], []
+    for n in range(first, first + count):
+        properties = {"body": text(tenant, n)}
+        id = row_id(tenant, n)
+        changes.append({"op": "upsert", "collection": "docs", "id": id, "properties": properties})
+        rows.append((id, digest(properties, vector_bytes(properties["body"]))))
+    return json.dumps({"changes": changes}).encode(), rows
+
+
+def post(tenant, body, timeout=150):
+    return call("POST", f"/v1/tenants/{tenant}/changes", body, timeout)
+
+
+def taken(tenant, first, count, ledger):
+    """Send a write of the fill until it is taken."""
+    body, rows = docs_write(tenant, first, count)
+    for _ in range(100):
+        status, said, _ = post(tenant, body)
+        if status == 200:
+            ledger.add(tenant, "docs", rows)
+            return
+        said = said.decode(errors="replace")[:300]
+        if status not in (429, 503) or not running():
+            fill_problem(f"a write to tenant {tenant} was answered {status}: {said}")
+        time.sleep(3)
+    fill_problem(f"a write to tenant {tenant} was still refused after 100 tries: {said}")
+
+
+def waiting_now():
+    """The rows and MiB waiting to be saved, as the node says."""
+    rows, held = gauge("vellev_unflushed_rows"), gauge("vellev_unflushed_bytes")
+    if rows is None or held is None:
+        fill_problem("the node does not say what is waiting to be saved")
+    return rows, held / (1 << 20)
+
+
+def settled(seconds=300):
+    """Wait until nothing waits and no tenant has a flush or merge due."""
+    began = time.time()
+    while time.time() - began < seconds:
+        if gauge("vellev_unflushed_rows") == 0 and gauge("vellev_tenants_unsettled") == 0:
+            return
+        if not running():
+            break
+        time.sleep(0.5)
+    fill_problem(f"not all flushed and settled: {waiting_now()} waiting, "
+                 f"{gauge('vellev_tenants_unsettled')} tenants unsettled")
+
+
+# ---- setup before the fill ------------------------------------------------------
+
+
+def volumes(*names):
+    for volume in names:
+        sh("docker", "volume", "create", volume)
+        sh("docker", "run", "--rm", "-u", "0", "-v", f"{volume}:/v", "--entrypoint", "chown", "vellev:build",
+           "10001:10001", "/v")
+
+
+def collection(tenant, name, embedding):
+    schema = {"name": name, "properties": [{"name": "body", "data_type": "text", "searchable": True}],
+              "embedding": dict(embedding, properties=["body"])}
+    status, said, _ = call("PUT", f"/v1/tenants/{tenant}/collections/{name}", json.dumps(schema).encode())
+    if status >= 300 or status == 0:
+        raise RuntimeError(f"collection {tenant}/{name}: {status} {said[:300]}")
+
+
+STUB = {"provider": "http", "url": "http://embed:8000", "model": "fake", "dimensions": embed.DIMS}
+LOCAL = {"provider": "local", "model": LOCAL_MODEL, "dimensions": LOCAL_DIMS}
+
+
+def tenant(name):
+    status, said, _ = call("PUT", f"/v1/tenants/{name}")
+    if status >= 300 or status == 0:
+        raise RuntimeError(f"tenant {name}: {status} {said[:300]}")
+
+
+def note_request(body):
+    change = {"op": "upsert", "collection": "notes", "id": NOTE_ID, "properties": {"body": body}}
+    return json.dumps({"changes": [change]}).encode()
+
+
+def fetch_model():
+    """A node of its own, alone at 2 GiB, downloads the model into its volume.
+    Its peak is the reference for the model alone."""
+    why = "?"
+    for attempt in range(1, SETUP_TRIES + 1):
+        sampler = None
+        try:
+            sh("docker", "rm", "-f", "node", check=False)
+            sh("docker", "volume", "rm", "-f", "modeldata")
+            sql("drop database if exists modeldb with (force)")
+            sql("create database modeldb")
+            volumes("modeldata")
+            create("modeldb", volume="modeldata")
+            sampler = start()
+            if not ready(300):
+                raise RuntimeError("the node did not become ready")
+            tenant("m")
+            collection("m", "notes", LOCAL)
+            began = time.time()
+            while True:
+                status, said, _ = post("m", note_request("a first text, for the model to be fetched"))
+                if status == 200:
+                    break
+                if status not in (429, 503) or time.time() - began > 600:
+                    raise RuntimeError(f"the write was answered {status}: {said[:300]}")
+                time.sleep(5)
+            time.sleep(10)
+            sampler.stop()
+            say(f"MODEL REFERENCE, a node alone with the model: {sampler.figures()}")
+            sh("docker", "rm", "-f", "node")
+            return
+        except Exception as e:
+            why = str(e)
+            if node_exists() and oom_killed():
+                finding(f"the node that fetched the model was killed for memory: {why}")
+            say(f"SETUP try {attempt}, the model was not downloaded: {why}\n{node_log(20)}")
+            time.sleep(20)
+    void(f"the model was not downloaded: {why}")
+
+
+def stub_answers():
+    probe = ("import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8000/embed', "
+             "data=b'{\"inputs\":[\"row x\"]}', headers={'content-type':'application/json'}), timeout=5).read()")
+    for _ in range(60):
+        if subprocess.run(["docker", "exec", "embed", "python", "-c", probe], capture_output=True).returncode == 0:
+            return
+        time.sleep(1)
+    void("the stub embedder does not answer")
+
+
+def limit_proof():
+    """That the memory limit is in force, on the filling node and by a control."""
+    max_ = sh("docker", "exec", "node", "cat", "/sys/fs/cgroup/memory.max").strip()
+    swap = sh("docker", "exec", "node", "cat", "/sys/fs/cgroup/memory.swap.max").strip()
+    metric = gauge("vellev_cgroup_memory_max_bytes")
+    sh("docker", "rm", "-f", "control", check=False)
+    hungry = "import time; held = [bytearray(b'a' * (64 << 20)) for _ in range(40)]; time.sleep(5)"
+    got = subprocess.run(["docker", "run", "--name", "control", f"--memory={NODE_GB}g", f"--memory-swap={NODE_GB}g",
+                          f"--cpus={CPUS}", "python:3-slim", "python", "-c", hungry], capture_output=True, text=True)
+    killed = oom_killed("control")
+    say(f"PROOF memory.max={max_} memory.swap.max={swap} vellev_cgroup_memory_max_bytes={metric} "
+        f"control_of_2.5GiB: exit={got.returncode} OOMKilled={killed}")
+    sh("docker", "rm", "-f", "control")
+    if (max_, swap, metric, got.returncode, killed) != (str(NODE_BYTES), "0", NODE_BYTES, 137, True):
+        void("a proof of the memory limit is wrong")
+
+
+# ---- the fill -------------------------------------------------------------------
+
+
+def files_of_a(data):
+    """Name, size and hash of A's segment and manifest files, unfinished uploads
+    (names holding `#`) left out."""
+    listed = sh("sudo", "sh", "-c",
+                f"cd '{data}/store/a/0' && find segment manifest -type f ! -name '*#*' -exec sh -c "
+                "'for f; do echo \"$f $(stat -c %s \"$f\") $(sha256sum < \"$f\")\"; done' sh {} +")
+    return sorted(listed.splitlines())
+
+
+def say_segments(data, after):
+    for name in ("b", "a"):
+        sizes = sh("sudo", "sh", "-c", f"find '{data}/store/{name}/0/segment' -type f ! -name '*#*' "
+                   "-printf '%s\\n' 2>/dev/null || true").split()
+        say(f"FILL segments after {after}: tenant {name}: {len(sizes)} files, {sum(map(int, sizes))} bytes")
+
+
+def fill():
+    """Fill, freeze, take the backlog, kill, and save: the ledger, what waited."""
+    volumes("data", "snap", "models")
+    fetch_model()
+    data = sh("docker", "volume", "inspect", "-f", "{{.Mountpoint}}", "data").strip()
+    segments = f"{data}/store/a/0/segment"
+    # Mounted before the filling node is made, and until the backlog is taken.
+    sh("sudo", "mkdir", "-p", segments)
+    sh("sudo", "truncate", "-s", FROZEN_SIZE, FROZEN)
+    sh("sudo", "mkfs.ext4", "-q", "-F", FROZEN)
+    sh("sudo", "mount", "-o", "loop", FROZEN, segments)
+    sh("sudo", "rmdir", f"{segments}/lost+found")
+    sh("sudo", "chown", "-R", "10001:10001", f"{data}/store")
+    sql("create database base")
+    ledger = Ledger(f"{TEMP}/ledger.jsonl")
+
+    # Filling node 1: the flushed rows.
+    create("base", extra=[f"VELLEV_FLUSH_ROWS={FILL_FLUSH_ROWS}"])
+    sampler = start()
+    if not ready(300):
+        fill_problem("filling node 1 did not become ready")
+    limit_proof()
+    for name in TENANTS:
+        tenant(name)
+    collection("a", "docs", STUB)
+    collection("a", "notes", LOCAL)
+    collection("b", "docs", STUB)
+    for name, total in (("b", ROWS_B), ("a", ROWS_A)):
+        for first in range(0, total, FILL_ROWS):
+            taken(name, first, FILL_ROWS, ledger)
+            settled()
+            say_segments(data, f"{first + FILL_ROWS} rows of {name}")
+    say(f"FILL flushed: resident {gauge('vellev_tenants_resident_bytes')} bytes; {sampler.figures()}")
+    if oom_killed() or not running():
+        fill_problem("filling node 1 did not stay up")
+    sh("docker", "stop", "-t", "60", "node")
+    sampler.stop()
+    if oom_killed():
+        finding("filling node 1 was killed for memory as it stopped")
+
+    # Filling node 2, default settings: the backlog. No request to A before the freeze.
+    create("base")
+    sampler = start()
+    if not ready(300):
+        fill_problem("filling node 2 did not become ready")
+    settled()
+    at_freeze = files_of_a(data)
+    say("FILL A's files at the freeze:\n" + "\n".join(at_freeze))
+    sh("sudo", "fsfreeze", "-f", segments)
+    frozen = True
+    try:
+        acknowledged, mib = 0, 0.0
+
+        def write(count):
+            nonlocal acknowledged, mib
+            taken("a", ROWS_A + acknowledged, count, ledger)
+            acknowledged += count
+            rows, mib = waiting_now()
+            say(f"FILL backlog: {acknowledged} rows acknowledged, {rows} rows, {mib:.1f} MiB waiting")
+            if rows != acknowledged:
+                fill_problem(f"{acknowledged} rows acknowledged and {rows} waiting: the backlog drained")
+
+        while mib < STEP_TO_MIB:
+            write(STEP_ROWS)
+        while mib < UNDER_MIB:
+            write(SMALL_ROWS)
+        if mib >= BOUND_MIB:
+            fill_problem(f"{mib:.1f} MiB waiting before the last write, past the bound of {BOUND_MIB}")
+        write(LAST_ROWS)
+        # One more, sent once: the node is to refuse it, at its bound.
+        names = "vellev_writes_held_for_memory_total", "vellev_writes_held_at_memory_line_total"
+        counted = tuple(map(gauge, names))
+        status, said, _ = post("a", docs_write("a", ROWS_A + acknowledged, STEP_ROWS)[0])
+        after = tuple(map(gauge, names))
+        say(f"FILL the write past the bound: {status} {said[:300]}; held_for_memory, held_at_memory_line "
+            f"{counted} then {after}")
+        if status != 429 or None in counted + after or after[0] <= counted[0] or after[1] != counted[1]:
+            fill_problem("the node did not refuse the next write at its bound on unflushed rows")
+        rows, mib = waiting_now()
+        if rows != acknowledged or mib < LEAST_WAITING_MIB:
+            fill_problem(f"{rows} of {acknowledged} rows, {mib:.1f} MiB waiting, where {LEAST_WAITING_MIB} MiB "
+                         "or more was to wait")
+        if oom_killed() or not running():
+            fill_problem("filling node 2 did not stay up")
+        say(f"FILL still frozen, before the kill: {rows} rows, {mib:.1f} MiB waiting; {sampler.figures()}")
+        # SIGKILL, and only then thaw: a thread hung on the frozen filesystem ends
+        # as it leaves the kernel and runs nothing more.
+        pid = inspect("{{.State.Pid}}")
+        sh("sudo", "kill", "-KILL", pid)
+        sh("sudo", "fsfreeze", "-u", segments)
+        frozen = False
+        until = time.time() + 120
+        while running() or os.path.exists(f"/proc/{pid}"):
+            if time.time() > until:
+                void(f"the hard stop was not delivered: process {pid} had not gone 120 s after the thaw")
+            time.sleep(0.2)
+        sampler.stop()
+        code = inspect("{{.State.ExitCode}}")
+        if oom_killed():
+            finding("filling node 2 was killed for memory")
+        if code != "137":
+            void(f"the hard stop was not delivered: the node's exit code is {code}")
+        say(f"FILL thawed, process {pid} has gone, exit {code}; {sampler.figures()}")
+    finally:
+        if frozen:
+            sh("sudo", "fsfreeze", "-u", segments, check=False)
+
+    for folder in ("segment", "manifest"):
+        sh("sudo", "find", f"{data}/store/a/0/{folder}", "-type", "f", "-name", "*#*", "-delete")
+    changed = set(at_freeze) ^ set(files_of_a(data))
+    if changed:
+        void("segment or manifest files changed after the freeze:\n" + "\n".join(sorted(changed)[:50]))
+    # Onto the runner's own disk, as ordinary files of the node's user.
+    out = f"{TEMP}/segments-out"
+    sh("sudo", "mkdir", "-p", out)
+    sh("sudo", "cp", "-a", f"{segments}/.", out)
+    sh("sudo", "umount", segments)
+    sh("sudo", "cp", "-a", f"{out}/.", segments)
+    sh("sudo", "chown", "-R", "10001:10001", segments)
+    sh("sudo", "rm", "-rf", out, FROZEN)
+    if set(at_freeze) ^ set(files_of_a(data)):
+        void("the segment files were not copied back as they were")
+
+    expected = ROWS_B + ROWS_A + acknowledged
+    if ledger.lines() != expected or sum(map(len, ledger.rows.values())) != expected:
+        void(f"the ledger is incomplete: {ledger.lines()} lines where {expected} rows were acknowledged")
+    inside("cp -a /data/. /snap/")
+    sql("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'base'")
+    sql("create database snap_db template base")
+    say(f"STATE OK (cell {CELL}, job {JOB}): {expected} rows acknowledged, {rows} waiting, {mib:.1f} MiB")
+    time.sleep(LEASE_WAIT)  # past the lease the node held as it was killed
+    return ledger, acknowledged
+
+
+# ---- the starts -----------------------------------------------------------------
+
+
+def restore():
+    sh("docker", "rm", "-f", "node", check=False)
+    inside("find /data -mindepth 1 -delete && cp -a /snap/. /data/")
+    sql("drop database if exists base with (force)")
+    sql("create database base template snap_db")
+    subprocess.run("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null", shell=True, check=True)
+
+
+def until_200(ask, limit):
+    """Ask until a 200 within `limit` of the first request: a 429 or 503 is sent
+    again after its Retry-After, anything else ends it."""
+    began, tries = time.time(), []
+    while time.time() - began < limit:
+        sent = time.time()
+        status, said, retry_after = ask(limit - (sent - began))
+        tries.append(f"{status}@{sent - began:.1f}s+{time.time() - sent:.1f}s"
+                     + (f" retry-after={retry_after}" if retry_after else ""))
+        if status == 200:
+            return time.time() - began <= limit, tries
+        say(f"  {status} {said[:200]}")
+        if status not in (429, 503):
+            break
+        time.sleep(max(0, min(float(retry_after or 1), limit - (time.time() - began))))
+    return False, tries
+
+
+def read_both(ids):
+    def one(name):
+        path = f"/v1/tenants/{name}/collections/docs/objects/{ids[name]}"
+        ok, tries = until_200(lambda left: call("GET", path, timeout=left), READ_WITHIN)
+        return ok, f"{name}: {', '.join(tries)}"
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        got = list(pool.map(one, ("a", "b")))
+    return all(ok for ok, _ in got), "; ".join(said for _, said in got)
+
+
+def text_write(n, ledger, maybe):
+    """The text-only write, which loads the local model."""
+    body = f"a note after restart {n} of job {JOB}, to be embedded by the node itself"
+    request = note_request(body)
+    ok, tries = until_200(lambda left: post("a", request, left), WRITE_WITHIN)
+    row = (NOTE_ID, digest({"body": body}, b""))
+    if any(t.startswith("200@") for t in tries):
+        ledger.add("a", "notes", [row])
+    else:
+        maybe["a", "notes"] = dict([row])
+    return ok, ", ".join(tries)
+
+
+def memory_failure(sampler):
+    if sampler.oom_kills or oom_killed():
+        return "killed"
+    if not running():
+        return f"exited, not for memory (code {inspect('{{.State.ExitCode}}')})"
+    if sampler.anon >> 20 > ANON_LINE_MIB:
+        return f"over {ANON_LINE_MIB} MiB but alive ({sampler.anon >> 20} MiB)"
+    return None
+
+
+# ---- the check, on a node with room ---------------------------------------------
+
+
+KEPT = threading.local()
+
+
+def get_row(tenant_, collection_, id):
+    """GET a row on a connection kept for this thread: one for each of some
+    hundred thousand rows would run the host out of ports."""
+    for last in (False, True):
+        if not hasattr(KEPT, "conn"):
+            KEPT.conn = http.client.HTTPConnection("127.0.0.1", 58152, timeout=60)
+        try:
+            KEPT.conn.request("GET", f"/v1/tenants/{tenant_}/collections/{collection_}/objects/{id}"
+                              "?vector_format=base64", headers={"authorization": "Bearer dev-key"})
+            r = KEPT.conn.getresponse()
+            return r.status, r.read()
+        except Exception as e:
+            KEPT.conn.close()
+            del KEPT.conn
+            if last:
+                return 0, repr(e).encode()
+
+
+def judge(collection_, status, said, hashed):
+    """"same", "missing", "different" or "unread"."""
+    if status == 404:
+        return "missing"
+    if status != 200:
+        return "unread"
+    row = json.loads(said)
+    vector = base64.b64decode(row.get("vector_base64") or "")
+    if collection_ == "notes":  # the node's own vector: there, and of its size
+        if len(vector) != 4 * LOCAL_DIMS:
+            return "different"
+        vector = b""
+    return "same" if digest(row["properties"], vector) == hashed else "different"
+
+
+def listed_ids(tenant_, collection_, deadline):
+    after, ids = None, []
+    while time.time() < deadline:
+        page = {"limit": 1000, **({"after": after} if after else {})}
+        status, said, _ = call("POST", f"/v1/tenants/{tenant_}/collections/{collection_}/list",
+                               json.dumps(page).encode(), 120)
+        if status != 200:
+            break
+        got = json.loads(said)
+        ids += [row["id"] for row in got["objects"]]
+        after = got.get("next")
+        if not after:
+            return ids
+    return None
+
+
+def check(ledger, maybe):
+    """Every acknowledged row by id and content, one tenant at a time, and each
+    collection's exact count: "ok", "data wrong" or "check failed"."""
+    deadline = time.time() + CHECK_WITHIN
+    create("base", gb=CHECK_GB, test_settings=False)
+    sh("docker", "start", "node")
+    if not ready(CHECK_WITHIN):
+        say(f"CHECK the node did not become ready\n{node_log(20)}")
+        return "check failed"
+    wrong, unfinished = False, False
+    for name, coll in COLLECTIONS:
+        expected, unsure = ledger.rows[name, coll], maybe.get((name, coll), {})
+
+        def one(item):
+            id, hashed = item
+            if time.time() > deadline:
+                return id, "unread"
+            return id, judge(coll, *get_row(name, coll, id), hashed)
+
+        with concurrent.futures.ThreadPoolExecutor(16) as pool:
+            found = dict(pool.map(one, expected.items()))
+            unsure_found = dict(pool.map(one, unsure.items()))
+        missing = [id for id, what in found.items() if what == "missing"]
+        different = [id for id, what in {**found, **unsure_found}.items() if what == "different"]
+        unread = sum(what == "unread" for what in {**found, **unsure_found}.values())
+        status, said, _ = call("POST", f"/v1/tenants/{name}/collections/{coll}/count", b"{}", 120)
+        count = json.loads(said)["count"] if status == 200 else None
+        right = len(expected) + sum(what in ("same", "different") for what in unsure_found.values())
+        extra = []
+        if count is not None and count != right:
+            ids = listed_ids(name, coll, deadline)
+            if ids is None:
+                unfinished = True
+            else:
+                extra = sorted(set(ids) - set(expected) - set(unsure))
+        say(f"CHECK {name}/{coll}: acknowledged={len(expected)} unsure={len(unsure)} count={count} "
+            f"count_expected={right} missing={len(missing)} extra={len(extra)} different={len(different)} "
+            f"unread={unread}")
+        for kind, ids in (("missing", missing), ("extra", extra), ("different", different)):
+            if ids:
+                say(f"CHECK {name}/{coll} {kind}, the first {RESULT_NAMES} of {len(ids)}: {ids[:RESULT_NAMES]}")
+        wrong = wrong or bool(missing or extra or different) or (count is not None and count != right)
+        unfinished = unfinished or bool(unread) or count is None
+        # The check has to be able to fail: a row held to a wrong hash is found so.
+        if expected and not unread and not missing:
+            id = next(iter(expected))
+            if judge(coll, *get_row(name, coll, id), "0" * 64) != "different":
+                say(f"CHECK {name}/{coll}: a wrong hash was not told apart")
+                unfinished = True
+    if wrong:
+        return "data wrong"
+    if unfinished or time.time() > deadline:
+        say(node_log(20))
+        return "check failed"
+    return "ok"
+
+
+def one_start(n, fill_ledger, backlog, outside):
+    restore()
+    ledger, maybe = Ledger(f"{TEMP}/ledger-{n}.jsonl", copy_of=fill_ledger), {}
+    ids = {"a": row_id("a", ROWS_A + backlog - 1), "b": row_id("b", 0)}
+    before = len(kernel_lines())
+    create("base")
+    began = time.time()
+    sampler = start()
+    failures, failed_at = [], None
+
+    def fail(why):
+        nonlocal failed_at
+        failures.append(why)
+        failed_at = failed_at or time.time()
+
+    came = ready(READY_WITHIN, began)
+    say(f"STEP start={n} ready={came} after={time.time() - began:.1f}s {sampler.figures()}")
+    if not came:
+        fail(f"not ready within {READY_WITHIN} s")
+    if memory_failure(sampler):
+        fail(f"ready: {memory_failure(sampler)}")
+    if not failures:
+        say(f"STEP start={n} copies opened before the first request: "
+            f"{gauge('vellev_tenant_opens_total', 'kind=' + chr(34) + 'copy' + chr(34))}")
+    reads = ("read", lambda: read_both(ids))
+    write = ("text write", lambda: text_write(n, ledger, maybe))
+    for name, step in ([reads, write, ("read again", reads[1])] if CELL == "R" else [write, reads]):
+        if failures:
+            say(f"STEP start={n} {name}: not run")
+            continue
+        sampler.window = 0
+        sent = time.time()
+        ok, said = step()
+        time.sleep(0.5)
+        say(f"STEP start={n} {name}: ok={ok} seconds={time.time() - sent:.1f} tries=[{said}] {sampler.figures()} "
+            f"running={running()} OOMKilled={oom_killed()} exit={inspect('{{.State.ExitCode}}')}")
+        if not ok:
+            fail(f"{name}: not answered within its limit")
+        if memory_failure(sampler):
+            fail(f"{name}: {memory_failure(sampler)}")
+    until = time.time() + WATCH
+    while time.time() < until and running():
+        time.sleep(1)
+    # The memory result is recorded and sampling stopped before anything else.
+    memory = memory_failure(sampler)
+    sampler.stop()
+    say(f"MEMORY start={n}: {memory or 'within the limit'}; {sampler.figures()}")
+    if memory and not any(memory in f for f in failures):
+        fail(f"after the steps: {memory}")
+    if sampler.over_at and failed_at:
+        failed_at = min(failed_at, sampler.over_at)
+    ledger_ok = ledger.lines() == sum(map(len, ledger.rows.values()))
+    if failures or not ledger_ok:
+        say(f"LOG start={n}, the end of the node's log:\n{node_log()}")
+        say("KERNEL start={}:\n{}".format(n, "\n".join(kernel_lines()[before:])))
+    sh("docker", "rm", "-f", "node")
+    data = check(ledger, maybe) if ledger_ok else "check failed"
+    if data != "ok":
+        fail(data)
+    fault = outside.first
+    killed = any(f == "killed" or f.endswith(": killed") for f in failures)  # never void
+    if failures and not killed and fault and fault[0] <= failed_at:
+        score = f"VOID: {fault[1]}"
+    else:
+        score = f"FAIL: {'; '.join(failures)}" if failures else "pass"
+    say(f"RESULT cell={CELL} job={JOB} start={n} score=[{score}] data={data} memory=[{memory or 'within'}] "
+        f"anon_peak={sampler.anon >> 20}MiB margin={(NODE_BYTES - sampler.anon) >> 20}MiB")
+    return score
+
+
+def main():
+    global RESTARTED
+    built = os.environ.get("BUILT_SHA")
+    say(f"BUILD {built}, image {sh('docker', 'image', 'inspect', '-f', '{{.Id}}', 'vellev:build').strip()}")
+    if built != BUILD:
+        void(f"the built commit is {built}, not {BUILD}")
+    stub_answers()
+    outside = Outside()
+    ledger, backlog = fill()
+    if outside.first:
+        void(f"a fault outside the node before the restart: {outside.first[1]}")
+    RESTARTED = True
+    scores = [one_start(n, ledger, backlog, outside) for n in range(1, STARTS + 1)]
+    passed = scores.count("pass")
+    voided = sum(s.startswith("VOID") for s in scores)
+    say(f"TALLY cell={CELL} job={JOB} starts={len(scores)} passed={passed} "
+        f"failed={len(scores) - passed - voided} void={voided}")
+    if passed != STARTS:
+        say(f"FAIL cell {CELL} job {JOB}")
+        sys.exit(1)
+    say(f"PASS cell {CELL} job {JOB}: not seen in these {STARTS} starts of one fill")
+
+
+try:
+    main()
+except SystemExit:
+    raise
+except Exception:
+    say(traceback.format_exc())
+    if not RESTARTED:
+        fill_problem("the driver or the runner failed")
+    end("FAIL, the driver failed after the restart", traceback.format_exc()[-600:])

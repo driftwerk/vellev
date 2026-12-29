@@ -1,0 +1,80 @@
+# A scratch run. DO NOT MERGE.
+# A node with a 2 GiB test limit, killed with a large backlog waiting to be saved
+# and started again: two cells, four jobs a cell, three starts a job. Made-up
+# data and test settings. Standard runners only; nothing is uploaded or cached.
+# Only the push that creates the branch starts it.
+name: restart-2gib
+on:
+  push:
+    branches: ['scratch/restart-2gib']
+permissions:
+  contents: read
+concurrency:
+  group: restart-2gib
+  cancel-in-progress: false
+env:
+  BUILD: be14354ad961295c3d6d97b71279e106d0035e62
+jobs:
+  restart:
+    # A later push starts nothing, and a job that ran is not run again.
+    if: github.event.created && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        cell: [R, W]
+        job: [1, 2, 3, 4]
+    name: Cell ${{ matrix.cell }}, job ${{ matrix.job }}
+    steps:
+      - name: Room for the image and the node
+        run: |
+          nproc; free -g; df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build the image and fetch the neighbours' images
+        run: |
+          set -euo pipefail
+          retry() { for i in 1 2 3 4 5; do "$@" && return 0; echo "setup try $i failed: $*"; sleep 20; done; return 1; }
+          cp -r restart-2gib "$RUNNER_TEMP/restart-2gib"
+          git checkout -q "$BUILD"
+          echo "BUILT_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git rev-parse HEAD
+          retry docker build -q -t vellev:build .
+          docker image inspect -f '{{.Id}}' vellev:build
+          retry docker pull -q postgres:17
+          retry docker pull -q python:3-slim
+      - name: Node's neighbours
+        run: |
+          set -uo pipefail
+          docker network create prove
+          neighbours() {
+            docker rm -f pg embed >/dev/null 2>&1
+            docker run -d --name pg --network prove -e POSTGRES_USER=vellev -e POSTGRES_PASSWORD=vellev \
+              -e POSTGRES_DB=vellev postgres:17 || return 1
+            docker run -d --name embed --network prove -v "$RUNNER_TEMP/restart-2gib:/m:ro" \
+              python:3-slim python -u /m/embed.py || return 1
+            for i in $(seq 60); do
+              docker exec pg pg_isready -h 127.0.0.1 -U vellev \
+                && docker exec embed python -c 'import socket; socket.create_connection(("127.0.0.1", 8000), 5)' \
+                && return 0
+              sleep 1
+            done
+            return 1
+          }
+          for i in 1 2 3 4 5; do neighbours && exit 0; echo "setup try $i: the neighbours did not start"; sleep 20; done
+          echo "::error title=VOID::Postgres or the stub did not start"
+          exit 1
+      - name: Restart
+        run: |
+          set -o pipefail
+          status=0
+          python3 -u "$RUNNER_TEMP/restart-2gib/share.py" ${{ matrix.cell }} ${{ matrix.job }} | tee share.out || status=$?
+          # No job is green without a state made and a pass said, however it ended.
+          if ! grep -q '^STATE OK' share.out || ! grep -q '^PASS cell' share.out; then status=1; fi
+          { echo '```'; grep -E '^(PROOF|MODEL|STATE|RESULT|TALLY|PASS|FAIL|VOID|FINDING|MEMORY|CHECK)' share.out || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
