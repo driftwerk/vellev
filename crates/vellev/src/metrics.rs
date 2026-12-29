@@ -714,6 +714,45 @@ fn backups(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt:
         ConstCounter::new(report.failures(stage))
             .encode(family.encode_family(&[("stage", stage.name())])?)?;
     }
+    summaries(encoder, node)
+}
+
+/// What the node remembers of backup records so as not to read them every
+/// pass (DW-1005), and where that did not help.
+fn summaries(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt::Error> {
+    let counts = node.backup_summaries();
+    let counter = ConstCounter::new(0u64);
+    let mut family = encoder.encode_descriptor(
+        "backup_prune_held_back",
+        "Passes that deleted nothing for want of a sure view of the records, by why: a record listed was gone when read (gone), counted whether or not there was anything to prune; a record always kept read otherwise than before (differed), or the records listed changed while the pass ran (listing), both counted only when there was something to delete",
+        None,
+        counter.metric_type(),
+    )?;
+    for (why, count) in [
+        ("gone", counts.held_back_gone),
+        ("differed", counts.held_back_differed),
+        ("listing", counts.held_back_listing),
+    ] {
+        ConstCounter::new(count).encode(family.encode_family(&[("why", why)])?)?;
+    }
+    ConstCounter::new(counts.unfit).encode(encoder.encode_descriptor(
+        "backup_summaries_unfit",
+        "Times what was remembered of a tenant's backup records was not kept, or was dropped, for want of memory: its records are all read on its next pass",
+        None,
+        counter.metric_type(),
+    )?)?;
+    ConstCounter::new(counts.unproven).encode(encoder.encode_descriptor(
+        "backup_records_unproven",
+        "Backup records read and not remembered because the store's ETag was not their MD5: where this grows with every pass, passes read every record",
+        None,
+        counter.metric_type(),
+    )?)?;
+    gauge_of(counts.bytes).encode(encoder.encode_descriptor(
+        "backup_summary_bytes",
+        "About how many bytes the node remembers of backup records, counted in its memory budget",
+        None,
+        MetricType::Gauge,
+    )?)?;
     Ok(())
 }
 
@@ -1266,6 +1305,13 @@ impl Collector for Counted {
         for (outcome, count) in [("opened", opened), ("failed", failed)] {
             ConstCounter::new(count).encode(family.encode_family(&[("outcome", outcome)])?)?;
         }
+        let counter = ConstCounter::new(node.opens_given_up_for_a_copy());
+        counter.encode(encoder.encode_descriptor(
+            "opens_given_up_for_a_copy",
+            "Writers not opened as the node's copy of the tenant was still in use",
+            None,
+            counter.metric_type(),
+        )?)?;
         let merges = node.merges();
         let counter = ConstCounter::new(node.sweeps());
         counter.encode(encoder.encode_descriptor(
@@ -1504,6 +1550,41 @@ impl Collector for Counted {
                 "Writes refused as the node had no memory for them",
                 flushing.full,
             ),
+            (
+                "writes_held_at_memory_line",
+                "Those of writes_held_for_memory refused as the whole node's memory was at its line, whatever their own tenant held",
+                flushing.full_at_line,
+            ),
+            (
+                "writes_held_for_vectors",
+                "Writes refused while as many waited for their vectors to be made as may",
+                flushing.vectors_full,
+            ),
+            (
+                "writes_held_for_unflushable",
+                "Writes refused as rows that could not be flushed, their tenant's flushes failing or its hold out, held as much as they may",
+                flushing.unflushable,
+            ),
+            (
+                "writes_over_capacity",
+                "Writes refused for good as their tenant's data would not fit its share of the node",
+                flushing.over_capacity,
+            ),
+            (
+                "writes_held_for_own_writes",
+                "Writes refused for now as they would fit their tenant's share of the node but for its writes not yet flushed or still being made",
+                flushing.own_writes,
+            ),
+            (
+                "writes_held_for_dead_rows",
+                "Writes refused for now while rows deleted or replaced take their tenant past its share of the node",
+                flushing.full_of_dead,
+            ),
+            (
+                "writes_never_fitting",
+                "Writes refused for good as their tenant holds dead rows that no merge on this node can give back",
+                flushing.never_fit,
+            ),
         ] {
             let counter = ConstCounter::new(count);
             counter.encode(encoder.encode_descriptor(
@@ -1561,6 +1642,36 @@ pub(crate) async fn timed<F: Future>(stage: Stage, future: F) -> F::Output {
     let output = future.await;
     record(stage, began.elapsed());
     output
+}
+
+/// A stage a request goes through in more than one part, as one that takes
+/// its reader again once its text is embedded: recorded once, the parts
+/// added up, when this is dropped.
+pub(crate) struct InParts {
+    stage: Stage,
+    took: Option<Duration>,
+}
+
+impl InParts {
+    pub(crate) fn of(stage: Stage) -> Self {
+        Self { stage, took: None }
+    }
+
+    /// `future`, as one part of the stage; not if it is dropped unfinished.
+    pub(crate) async fn timed<F: Future>(&mut self, future: F) -> F::Output {
+        let began = Instant::now();
+        let output = future.await;
+        *self.took.get_or_insert(Duration::ZERO) += began.elapsed();
+        output
+    }
+}
+
+impl Drop for InParts {
+    fn drop(&mut self) {
+        if let Some(took) = self.took {
+            record(self.stage, took);
+        }
+    }
 }
 
 /// Record what a read of the request on this task did, and that the read

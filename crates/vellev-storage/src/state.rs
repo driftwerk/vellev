@@ -77,6 +77,17 @@ pub struct Merging {
     pub room: usize,
 }
 
+impl Merging {
+    /// These, while dead rows are reclaimed: a segment is rewritten once
+    /// at least [`crate::RECLAIMED_STALE`] of it is dead.
+    pub(crate) fn reclaiming(self) -> Self {
+        Self {
+            stale: self.stale.min(crate::RECLAIMED_STALE),
+            ..self
+        }
+    }
+}
+
 impl Default for Merging {
     fn default() -> Self {
         Self {
@@ -118,21 +129,42 @@ struct Planned {
     over_cap: Vec<usize>,
 }
 
-/// The run of segments to merge next, of segments oldest first as
-/// `(rows, live rows)`, `reckoned` saying what a merge of a run of them is
-/// reckoned to hold, which no run planned takes past
-/// [`Merging::build_at_most`].
+/// Whether a segment of `all`, `dead` of it dead, in rows or in bytes, is to
+/// be rewritten for what has died in it.
+fn is_stale(all: usize, dead: usize, merging: &Merging) -> bool {
+    dead > 0 && dead as f64 >= all as f64 * merging.stale
+}
+
+/// [`planned_run_of`], a segment stale by the share of its rows that are dead.
+#[cfg(test)]
 fn planned_run(
     segments: &[(usize, usize)],
     merging: &Merging,
     reckoned: &dyn Fn(std::ops::Range<usize>) -> usize,
 ) -> Planned {
+    let stale = |at: usize| {
+        let (rows, live) = segments[at];
+        is_stale(rows, rows - live, merging)
+    };
+    planned_run_of(segments, merging, reckoned, &stale)
+}
+
+/// The run of segments to merge next, of segments oldest first as
+/// `(rows, live rows)`, `reckoned` saying what a merge of a run of them is
+/// reckoned to hold, which no run planned takes past
+/// [`Merging::build_at_most`], and `stale` which segment is to be rewritten
+/// for what has died in it.
+fn planned_run_of(
+    segments: &[(usize, usize)],
+    merging: &Merging,
+    reckoned: &dyn Fn(std::ops::Range<usize>) -> usize,
+    stale: &dyn Fn(usize) -> bool,
+) -> Planned {
     let cap = merging.build_at_most;
     let fanout = merging.fanout.max(2);
     let mut planned = Planned::default();
-    for (at, &(rows, live)) in segments.iter().enumerate() {
-        let dead = rows - live;
-        if dead == 0 || (dead as f64) < rows as f64 * merging.stale {
+    for at in 0..segments.len() {
+        if !stale(at) {
             continue;
         }
         let alone = reckoned(at..at + 1);
@@ -666,6 +698,29 @@ struct Segment {
     parts: Parts,
 }
 
+impl Segment {
+    /// What its rows take between them, and what those of them that are dead
+    /// do, in bytes: each row as [`Self::resident`] counts it, its vector only
+    /// as far as vectors are held in memory. Both are kept as rows come and
+    /// die.
+    fn weights(&self) -> (usize, usize) {
+        let vectors = self.vectors.resident();
+        let values = self.vectors.values_bytes();
+        let dead_vectors = match values {
+            0 => 0,
+            _ => (self.gone.values as u128 * vectors as u128 / values as u128) as usize,
+        };
+        let all = self.parts.held.saturating_add(vectors);
+        (all, self.gone.held.saturating_add(dead_vectors).min(all))
+    }
+}
+
+/// `held` less the share of it that `dead` bytes of `all` take.
+fn live_share(held: usize, all: usize, dead: usize) -> usize {
+    let live = all.saturating_sub(dead) as u128;
+    (held as u128 * live / all.max(1) as u128) as usize
+}
+
 /// Where a segment a test probes has come to.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1091,6 +1146,8 @@ struct Walked {
 struct Gone {
     /// As [`copied_bytes`] and [`encoded_bytes`] count the rows.
     copied: usize,
+    /// As [`object_bytes`] counts them.
+    held: usize,
     encoded: usize,
     /// The bytes of their vectors' values.
     values: usize,
@@ -1110,6 +1167,7 @@ impl Gone {
         let (copied, encoded) = row_sizes(row);
         self.copied += copied;
         self.encoded += encoded;
+        self.held += object_bytes(&row.object);
         self.values += vectors.get(at).map_or(0, std::mem::size_of_val);
         let of = self.collections.entry(row.collection).or_default();
         let values = parts
@@ -1183,6 +1241,9 @@ pub(crate) struct Parts {
     count: usize,
     /// Its rows, as [`copied_bytes`] counts them.
     copied: usize,
+    /// Its rows, as [`object_bytes`] counts them: what [`Segment::resident`]
+    /// counts them by.
+    held: usize,
     /// How many tombstones it carries.
     tombstones: usize,
     /// Its frame's rows, as [`encoded_bytes`] counts them.
@@ -1214,7 +1275,8 @@ impl Parts {
             let sizes = file.rows.par_iter().map(row_sizes);
             let sizes: Vec<(usize, usize)> = sizes.collect();
             let (copied, encoded) = sizes.iter().fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
-            (copied, encoded)
+            let held = file.rows.par_iter().map(|row| object_bytes(&row.object));
+            (copied, encoded, held.sum::<usize>())
         };
         let indexed = || {
             let (mut collections, mut fields) = (Vec::new(), Vec::new());
@@ -1239,13 +1301,14 @@ impl Parts {
             }
             (collections, fields, tokens)
         };
-        let ((copied, encoded), (collections, fields, tokens)) = rayon::join(rows, indexed);
+        let ((copied, encoded, held), (collections, fields, tokens)) = rayon::join(rows, indexed);
         let blocks = tokens.into_iter().map(|tokens| Block { tokens }).collect();
         Self {
             #[cfg(test)]
             probe: None,
             count: file.rows.len(),
             copied,
+            held,
             tombstones: file.tombstones.len(),
             encoded,
             collections,
@@ -1560,6 +1623,46 @@ fn indexes_bytes(indexes: &Indexes) -> usize {
         .sum()
 }
 
+/// About what the row `mutation` writes would take, by what the mutation
+/// itself carries: nothing for one that writes no row. A vector still to be
+/// made is not counted, as the collection it would be made for is not known
+/// to be there.
+fn carried_bytes(mutation: &Mutation) -> usize {
+    let json = |properties: &serde_json::Map<String, serde_json::Value>| {
+        let values = properties.iter().map(|(name, value)| {
+            let value = match value {
+                serde_json::Value::String(text) => text.len() * 2,
+                serde_json::Value::Array(texts) => texts
+                    .iter()
+                    .map(|text| text.as_str().map_or(0, str::len) * 2 + 24)
+                    .sum(),
+                _ => 0,
+            };
+            name.len() + 80 + value
+        });
+        ROW_BYTES + values.sum::<usize>()
+    };
+    match mutation {
+        Mutation::Upsert {
+            properties, vector, ..
+        }
+        | Mutation::Insert {
+            properties, vector, ..
+        }
+        | Mutation::Patch {
+            properties, vector, ..
+        } => json(properties) + vector.as_ref().map_or(0, |vector| vector.len() * 4),
+        Mutation::Increment { property, .. } => ROW_BYTES + property.len() + 80,
+        Mutation::Append {
+            property, values, ..
+        } => {
+            let values: usize = values.iter().map(|text| text.len() * 2 + 24).sum();
+            ROW_BYTES + property.len() + 80 + values
+        }
+        _ => 0,
+    }
+}
+
 /// What a row takes in [`row_bytes`] beside its own text and values.
 const ROW_BYTES: usize = 160 + 64;
 
@@ -1569,6 +1672,11 @@ const ROW_BYTES: usize = 160 + 64;
 fn row_bytes(Row { object, .. }: &Row) -> usize {
     touch();
     object_bytes(object)
+}
+
+/// What `object`'s vector takes of [`object_bytes`].
+fn vector_bytes(object: &Object) -> usize {
+    object.vector.as_ref().map_or(0, |vector| vector.len() * 4)
 }
 
 /// As [`row_bytes`], of an object.
@@ -1586,7 +1694,7 @@ pub(crate) fn object_bytes(object: &Object) -> usize {
                 }
         })
         .sum();
-    ROW_BYTES + properties + object.vector.as_ref().map_or(0, |vector| vector.len() * 4)
+    ROW_BYTES + properties + vector_bytes(object)
 }
 
 /// What the memtable's rows come to, added to as each is applied, dead or
@@ -1649,6 +1757,10 @@ struct Memtable {
     rows: Vec<Row>,
     dead: Vec<bool>,
     deaths: usize,
+    /// What the dead among `rows` take of `bytes`.
+    dead_bytes: usize,
+    /// What the vectors of the live among `rows` take.
+    vectors: usize,
     /// The rows deleted since the last checkpoint. Keyed, as every upsert
     /// looks its row up among them while the state is locked to apply it,
     /// and there may be millions: a scan would cost far more than the
@@ -1844,6 +1956,8 @@ pub(crate) struct Discarded {
     pub(crate) probe: Option<Arc<Probe>>,
     /// Where a test holds its free, if it does.
     pub(crate) held: Option<Arc<FreesHeld>>,
+    /// What its free holds, to be heard of: see [`crate::freed::Whole`].
+    pub(crate) whole: Option<crate::freed::Whole>,
     rows: Vec<Row>,
     indexes: Indexes,
     segments: Vec<Segment>,
@@ -1943,7 +2057,13 @@ impl Drop for Discarded {
         if self.rows.is_empty() && self.indexes.is_empty() && self.segments.is_empty() {
             return;
         }
-        off_the_async_threads(self.taken());
+        let (whole, free) = (self.whole.take(), self.taken());
+        match whole {
+            Some(whole) => {
+                crate::freed::carrying(Some(whole), || off_the_async_threads(free));
+            }
+            None => off_the_async_threads(free),
+        }
     }
 }
 
@@ -2422,12 +2542,20 @@ pub(crate) fn curves(indexes: &Indexes) -> Vec<SegmentCurve> {
 /// the partition with it (see [`crate::Partition::figures`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Figures {
+    /// As [`State::position`].
+    pub position: LogPosition,
     /// As [`State::resident`].
     pub resident: usize,
+    /// As [`State::resident_live`].
+    pub resident_live: usize,
     /// As [`State::unflushed`].
     pub unflushed: usize,
     /// As [`State::unflushed_bytes`].
     pub unflushed_bytes: usize,
+    /// As [`State::unflushed_live`].
+    pub unflushed_live: usize,
+    /// What the vectors of the live rows not yet flushed take.
+    pub unflushed_vectors: usize,
     /// Segments with an index file, and their rows as written.
     pub clustered: usize,
     pub clustered_rows: u64,
@@ -2492,9 +2620,13 @@ impl State {
     /// What the state comes to: a walk over its segments, not its rows.
     pub fn figures(&self) -> Figures {
         let mut figures = Figures {
+            position: self.position(),
             resident: self.resident(),
+            resident_live: self.resident_live(),
             unflushed: self.unflushed(),
             unflushed_bytes: self.unflushed_bytes(),
+            unflushed_live: self.unflushed_live(),
+            unflushed_vectors: self.unflushed_vectors(),
             probes: self.probes(),
             ..Figures::default()
         };
@@ -2588,16 +2720,69 @@ impl State {
     /// is counted as it is made.
     pub fn resident(&self) -> usize {
         let segments: usize = self.segments.iter().map(|segment| segment.resident).sum();
-        let codes: usize = self
-            .memtable
-            .indexes
-            .values()
-            .map(|index| match &index.vectors {
-                Some(Vectors::Binary(codes)) => codes.resident(),
-                _ => 0,
+        segments + self.unflushed_bytes()
+    }
+
+    /// About how many bytes the stored rows that `mutations`, written now in
+    /// `format`, write over take, if every row they write is one there
+    /// already: none if any adds a row, or if they cannot be made. A row
+    /// written again as it is counts for nothing, as in [`Self::foreseen`]:
+    /// it would otherwise make room for a larger one beside it.
+    pub fn replaced(&self, mutations: &[Mutation], format: u16) -> Option<usize> {
+        let mut draft = Draft::new(self, format);
+        draft.batch(mutations).ok()?;
+        let (ops, _) = draft.finish();
+        let mut bytes = 0;
+        // A row changed more than once counts once, by its last change.
+        let mut seen = std::collections::HashSet::new();
+        for op in ops.iter().rev() {
+            let (collection, id, object) = match op {
+                Op::Upsert { collection, object } => (*collection, object.id, Some(object)),
+                Op::Delete { collection, id } => (*collection, *id, None),
+                _ => continue,
+            };
+            if !seen.insert((collection, id)) || object.is_none() {
+                continue;
+            }
+            let live = self.row(collection, id)?;
+            // A segment holds its rows' vectors apart from them.
+            let apart = match live.object.vector {
+                Some(_) => 0,
+                None => live.vector.map_or(0, |vector| vector.len() * 4),
+            };
+            let codes = live.vector.map_or(0, |vector| vector.len() / 4);
+            bytes += object_bytes(live.object) + apart + codes;
+        }
+        Some(bytes)
+    }
+
+    /// [`Self::resident`], less the share of it that rows deleted or
+    /// replaced still take until a merge leaves them out: what the tenant's
+    /// data is charged at, so that deleting rows makes room at once.
+    pub fn resident_live(&self) -> usize {
+        let segments: usize = self
+            .segments
+            .iter()
+            .map(|segment| {
+                let (all, dead) = segment.weights();
+                live_share(segment.resident, all, dead)
             })
             .sum();
-        segments + self.memtable.bytes + codes
+        segments + self.unflushed_live()
+    }
+
+    /// What the rows not yet flushed come to in [`Self::resident_live`]: their
+    /// vectors are held whole until they are, so this is more than they will
+    /// come to in a segment.
+    pub fn unflushed_live(&self) -> usize {
+        let memtable = &self.memtable;
+        live_share(self.unflushed_bytes(), memtable.bytes, memtable.dead_bytes)
+    }
+
+    /// What the vectors of the live rows not yet flushed take: what a flush
+    /// frees where they are then read from local disk.
+    pub fn unflushed_vectors(&self) -> usize {
+        self.memtable.vectors
     }
 
     /// How many rows are live. What a writer does in memory as it commits
@@ -2721,28 +2906,40 @@ impl State {
     }
 
     /// What `mutations`, written now in `format`, will want: the vectors
-    /// to be made, and about the most bytes they will add to what is held
-    /// until the next flush (DW-1052). Counted from the rows the commit
-    /// would hold, so a row changed in part is counted whole, once for each
-    /// change of it, one written again as it is not at all, and one with no
-    /// vector yet as if it had one.
+    /// to be made, and about the bytes they will add to what is held until
+    /// the next flush (DW-1052). Counted from the rows the commit would
+    /// hold, so a row changed in part is counted whole, once for each change
+    /// of it, one written again as it is not at all, and one whose vector is
+    /// still to be made as if it had it. About, and not a ceiling: the codes
+    /// its vectors are searched by are taken as a quarter of a byte a dimension, and can
+    /// come to a few bytes a row more, as can room kept spare.
     pub fn foreseen(
         &self,
         mutations: &[Mutation],
         format: u16,
     ) -> (Vec<(Embedding, String)>, usize) {
         let mut draft = Draft::new(self, format);
-        // One that cannot be made now adds nothing: its commit refuses it,
-        // unless another write makes it possible in between, and then it is
-        // taken uncounted.
-        let _ = draft.batch(mutations);
-        let bytes = draft.held_bytes();
-        let (_, wanted) = draft.finish();
+        // One that cannot be made now is refused by its commit, unless
+        // another write makes it possible in between: it is reckoned from
+        // what it carries, so that it is not then taken uncounted.
+        let made = draft.batch(mutations).is_ok();
+        // None of a batch that cannot be made.
+        let wanted = draft.wanted();
+        let bytes = match made {
+            true => draft.held_bytes(&wanted),
+            false => mutations.iter().map(carried_bytes).sum(),
+        };
         let wanted = wanted
             .into_iter()
             .map(|wanted| (wanted.embedding, wanted.text))
             .collect();
         (wanted, bytes)
+    }
+
+    /// Why `mutations`, written now in `format`, could not be made, if they
+    /// could not.
+    pub fn cannot_be_made(&self, mutations: &[Mutation], format: u16) -> Option<StorageError> {
+        Draft::new(self, format).batch(mutations).err()
     }
 
     pub fn get(&self, collection: &CollectionName, id: ObjectId) -> Option<Live<'_>> {
@@ -2976,11 +3173,15 @@ impl State {
                     rows,
                     dead,
                     deaths,
+                    dead_bytes,
+                    vectors,
                     indexes,
                     ..
                 } = &mut self.memtable;
                 if !dead[row] {
                     *deaths += 1;
+                    *dead_bytes += object_bytes(&rows[row].object);
+                    *vectors -= vector_bytes(&rows[row].object);
                 }
                 dead[row] = true;
                 (rows.as_slice(), &*indexes, row)
@@ -3296,6 +3497,7 @@ impl State {
                         object: object.clone(),
                     };
                     self.memtable.bytes += row_bytes(&row);
+                    self.memtable.vectors += vector_bytes(&row.object);
                     self.memtable.sizes.add(&row);
                     self.memtable.rows.push(row);
                     self.memtable.dead.push(false);
@@ -3336,7 +3538,7 @@ impl State {
         self.answers.stamp(now)
     }
 
-    /// The merge most worth doing, if any: see [`planned_run`]; and the
+    /// The merge most worth doing, if any: see [`planned_run_of`]; and the
     /// keys of the segments whose stale rewrite it leaves as over the cap.
     /// `spilled` as [`Self::merge_reckoning`] takes it.
     pub(crate) fn merge_within(
@@ -3344,6 +3546,36 @@ impl State {
         merging: &Merging,
         spilled: Option<usize>,
     ) -> (Option<Merge>, Vec<String>) {
+        self.merge_judged(merging, spilled, false)
+    }
+
+    /// [`Self::merge_within`] while dead rows are being reclaimed: a segment
+    /// is stale by the share of its rows or of its bytes that are dead, so
+    /// that a few large ones are not left among many small ones, and what is
+    /// due by the ordinary rule is made too.
+    pub(crate) fn merge_reclaiming(
+        &self,
+        merging: &Merging,
+        spilled: Option<usize>,
+    ) -> (Option<Merge>, Vec<String>) {
+        self.merge_judged(merging, spilled, true)
+    }
+
+    fn merge_judged(
+        &self,
+        merging: &Merging,
+        spilled: Option<usize>,
+        by_bytes: bool,
+    ) -> (Option<Merge>, Vec<String>) {
+        let stale = |at: usize| {
+            let segment = &self.segments[at];
+            let by_rows = is_stale(segment.dead.rows(), segment.dead.count(), merging);
+            by_rows
+                || by_bytes && {
+                    let (all, dead) = segment.weights();
+                    is_stale(all, dead, merging)
+                }
+        };
         let sizes = self.segments.iter();
         let sizes: Vec<(usize, usize)> = sizes
             .map(|segment| {
@@ -3353,7 +3585,7 @@ impl State {
                 )
             })
             .collect();
-        let planned = planned_run(&sizes, merging, &|run| {
+        let reckoned = |run: std::ops::Range<usize>| {
             // Nothing is reckoned with no cap to hold it to.
             if merging.build_at_most == usize::MAX && merging.room == usize::MAX {
                 return 0;
@@ -3364,7 +3596,8 @@ impl State {
             };
             self.merge_reckoning(&merge, merging.clustered_above, spilled)
                 .peak()
-        });
+        };
+        let planned = planned_run_of(&sizes, merging, &reckoned, &stale);
         let key = |at: usize| self.segments[at].meta.key.clone();
         let merge = planned.run.map(|run| Merge {
             keys: run.clone().map(key).collect(),
@@ -3754,9 +3987,23 @@ impl State {
 
     /// Whether every segment's dead rows are just those the live map does
     /// not lead to, and counted as many: what a segment's [`DeadRows`] must
-    /// always be. For tests.
+    /// always be. And whether the memtable's counts of its dead rows' bytes
+    /// and of its live rows' vectors are what its rows come to. For tests.
     #[doc(hidden)]
     pub fn dead_rows_agree(&self) -> bool {
+        let memtable = &self.memtable;
+        let dead = memtable.rows.iter().zip(&memtable.dead);
+        let dead = dead.filter(|(_, dead)| **dead);
+        let dead: usize = dead.map(|(row, _)| object_bytes(&row.object)).sum();
+        if dead != memtable.dead_bytes {
+            return false;
+        }
+        let live = memtable.rows.iter().zip(&memtable.dead);
+        let live = live.filter(|(_, dead)| !**dead);
+        let live: usize = live.map(|(row, _)| vector_bytes(&row.object)).sum();
+        if live != memtable.vectors {
+            return false;
+        }
         self.segments.iter().enumerate().all(|(at, segment)| {
             let dead = &segment.dead;
             let marked = (0..dead.rows()).filter(|row| dead.is_dead(*row)).count();
@@ -3892,6 +4139,7 @@ impl State {
             #[cfg(test)]
             probe: None,
             held: None,
+            whole: None,
             rows: Vec::new(),
             indexes: Indexes::new(),
             bytes: segments.iter().map(|segment| segment.resident).sum(),
@@ -4106,6 +4354,8 @@ impl State {
                         self.live.insert(key, Location::Segment(index, at));
                         self.memtable.dead[*row] = true;
                         self.memtable.deaths += 1;
+                        self.memtable.dead_bytes += object_bytes(&self.memtable.rows[*row].object);
+                        self.memtable.vectors -= vector_bytes(&self.memtable.rows[*row].object);
                     }
                     !still
                 })
@@ -4215,6 +4465,7 @@ impl State {
             rows,
             dead,
             deaths,
+            dead_bytes,
             indexes,
             bytes,
             sizes,
@@ -4225,6 +4476,7 @@ impl State {
             #[cfg(test)]
             probe: None,
             held: None,
+            whole: None,
             rows: rows.drain(..held).collect(),
             indexes: std::mem::take(indexes),
             segments: Vec::new(),
@@ -4234,6 +4486,8 @@ impl State {
         };
         *bytes = rows.iter().map(row_bytes).sum();
         discarded.bytes -= *bytes;
+        // Every one of those taken out was dead.
+        *dead_bytes = dead_bytes.saturating_sub(discarded.bytes);
         dead.drain(..held);
         *deaths -= held;
         if let Some(Kept {
@@ -4445,11 +4699,13 @@ mod tests {
     fn a_row_dropped_before_it_has_a_vector_is_not_counted_with_one() {
         let mut wide = schema("wide");
         wide.embedding.dimensions = 4096;
+        wide.embedding.provider = EmbeddingProvider::Local;
+        wide.embedding.properties = vec!["k".into()];
         let name = wide.name.clone();
         let row = Mutation::Upsert {
             collection: name.clone(),
             id: oid(1),
-            properties: Default::default(),
+            properties: serde_json::Map::from_iter([("k".into(), "text".into())]),
             vector: None,
             only_if_version: None,
         };
@@ -4459,6 +4715,52 @@ mod tests {
         let dropped = State::default().bytes_to_be_held(&[create, row, drop]);
         assert!(kept >= 4096 * 4, "{kept}");
         assert!(dropped < 4096, "{dropped}");
+    }
+
+    /// A row of a collection that embeds nothing is never given a vector, so
+    /// a new one is not charged for one, and a correction of one takes no
+    /// more than the row it writes over (DW-1052).
+    #[test]
+    fn a_row_that_will_have_no_vector_is_not_charged_for_one() {
+        let mut built = Built::new(&["a"]);
+        built.commit(vec![without_vector(0, 1)]);
+        let name = CollectionName::new("a").unwrap();
+        let new = |vector| Mutation::Upsert {
+            collection: name.clone(),
+            id: oid(2),
+            properties: serde_json::Map::from_iter([("n".into(), json!(2))]),
+            vector,
+            only_if_version: None,
+        };
+        let held = |mutation| built.state.bytes_to_be_held(&[mutation]);
+        assert_eq!(held(new(Some(vec![0.0, 0.0]))), held(new(None)) + 2 * 4);
+
+        let correction = [Mutation::Increment {
+            collection: name.clone(),
+            id: oid(1),
+            property: "n".into(),
+            by: 1.0,
+        }];
+        assert_eq!(
+            Some(built.state.bytes_to_be_held(&correction)),
+            built.state.replaced(&correction, FORMAT_VERSION)
+        );
+    }
+
+    /// A write that cannot be made as it is weighed, its collection not there
+    /// yet, is reckoned from what it carries: another may make it possible
+    /// before it is committed (DW-1052).
+    #[test]
+    fn a_write_that_cannot_be_made_yet_is_reckoned_from_what_it_carries() {
+        let row = Mutation::Upsert {
+            collection: schema("later").name,
+            id: oid(1),
+            properties: Default::default(),
+            vector: Some(vec![0.0; 1024]),
+            only_if_version: None,
+        };
+        let reckoned = State::default().bytes_to_be_held(&[row]);
+        assert!(reckoned >= 4096, "{reckoned}");
     }
 
     fn without_vector(collection: u64, id: u128) -> Op {
@@ -5015,6 +5317,87 @@ mod tests {
                 proptest::prop_assert!(held <= cap, "{run:?} holds {held} of {cap}");
             }
         }
+    }
+
+    /// Many tiny rows deleted beside one large live one give back no more than
+    /// they took: the large one is charged at least what it is alone (DW-1052).
+    #[test]
+    fn many_tiny_rows_dead_beside_a_large_one_give_back_no_more_than_they_took() {
+        let large = || {
+            let mut large = upsert(0, 0, 0);
+            if let Op::Upsert { object, .. } = &mut large {
+                let text = Value::Text("x".repeat(100_000));
+                object.properties.insert("k".into(), text);
+            }
+            large
+        };
+        let mut alone = Built::new(&["a"]);
+        alone.commit(vec![large()]);
+        alone.flush();
+        let alone = alone.state.resident_live();
+
+        let mut built = Built::new(&["a"]);
+        let mut rows: Vec<Op> = (1..=2_000).map(|n| upsert(0, n, n as i64)).collect();
+        rows.push(large());
+        built.commit(rows);
+        built.flush();
+        built.commit((1..=2_000).map(|n| delete(0, n)).collect());
+        let left = built.state.resident_live();
+        assert!(
+            left >= alone,
+            "{left} left of the {alone} the large row takes"
+        );
+    }
+
+    /// While dead rows are reclaimed, a segment is rewritten for the share of
+    /// its bytes that are dead, however few of its rows they are (DW-1052).
+    #[test]
+    fn one_large_row_dead_among_many_small_ones_is_reclaimed_for_its_bytes() {
+        let mut built = Built::new(&["a"]);
+        let mut rows: Vec<Op> = (1..200).map(|n| upsert(0, n, n as i64)).collect();
+        let mut large = upsert(0, 0, 0);
+        if let Op::Upsert { object, .. } = &mut large {
+            let text = Value::Text("x".repeat(100_000));
+            object.properties.insert("k".into(), text);
+        }
+        rows.push(large);
+        built.commit(rows);
+        built.flush();
+        let before = built.state.resident_live();
+        built.commit(vec![delete(0, 0)]);
+        assert!(built.state.resident_live() < before / 2);
+
+        let reclaimed = Merging {
+            stale: crate::RECLAIMED_STALE,
+            ..Merging::default()
+        };
+        let by_rows = built.state.merge_within(&reclaimed, None).0;
+        assert!(by_rows.is_none(), "one row in 200 is not a share of them");
+        let by_bytes = built.state.merge_reclaiming(&reclaimed, None).0;
+        assert_eq!(by_bytes.map(|merge| merge.run), Some(0..1));
+    }
+
+    /// While dead rows are reclaimed, a segment is rewritten with at least a
+    /// twentieth of it dead, and left short of that.
+    #[test]
+    fn a_segment_is_reclaimed_at_a_twentieth_of_it_dead_and_not_before() {
+        let mut built = Built::new(&["a"]);
+        built.commit((0..200).map(|n| upsert(0, n, n as i64)).collect());
+        built.flush();
+        let reclaimed = Merging {
+            stale: crate::RECLAIMED_STALE,
+            ..Merging::default()
+        };
+        let planned = |built: &Built| {
+            let planned = built.state.merge_reclaiming(&reclaimed, None).0;
+            planned.map(|merge| merge.run)
+        };
+
+        built.commit((0..9).map(|n| delete(0, n)).collect());
+        assert_eq!(planned(&built), None, "9 rows of 200 are under it");
+
+        built.commit(vec![delete(0, 9)]);
+        assert_eq!(planned(&built), Some(0..1), "10 rows of 200 are at it");
     }
 
     /// A plan is held to the cap by what its build holds as it will be
@@ -7225,10 +7608,12 @@ mod tests {
 
         /// A segment's dead rows are just those the live map does not lead
         /// to, and counted as many, after any run of writes, deletes,
-        /// flushes and merges: what a scan and a walk read them by.
+        /// flushes and merges: what a scan and a walk read them by. So are
+        /// the memtable's counts of its dead rows' bytes and of its live
+        /// rows' vectors.
         #[test]
         fn a_segments_dead_rows_are_what_the_live_map_leaves_after_anything(
-            steps in proptest::collection::vec((0u8..4, 0u128..90), 1..120),
+            steps in proptest::collection::vec((0u8..5, 0u128..90), 1..120),
         ) {
             let mut built = Built::new(&["notes"]);
             for (step, id) in steps {
@@ -7236,6 +7621,7 @@ mod tests {
                     0 => built.commit(vec![upsert(0, id, id as i64)]),
                     1 => built.commit(vec![delete(0, id)]),
                     2 => built.flush(),
+                    3 => built.commit(vec![without_vector(0, id)]),
                     _ => {
                         built.merge();
                     }

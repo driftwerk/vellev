@@ -597,7 +597,7 @@ fn same(a: &str, b: &str) -> bool {
 /// The routes only an admin key reaches: the tenants themselves, their
 /// keys, backing them up and putting them back as they were. Every other
 /// route that needs a key is one tenant's, or one of [`EVERY_KEY`].
-pub const ADMIN_ONLY: [&str; 9] = [
+pub const ADMIN_ONLY: [&str; 10] = [
     "/v1/tenants",
     "/v1/tenants/{tenant}",
     "/v1/tenants/{tenant}/keys",
@@ -607,6 +607,13 @@ pub const ADMIN_ONLY: [&str; 9] = [
     "/v1/tenants/{tenant}/restore",
     "/v1/tenants/{tenant}/backups",
     "/v1/tenants/{tenant}/backups/status",
+    "/v1/tenants/{tenant}/backups/shipping-restart",
+];
+
+/// The routes that commit a restore, and take as long as one.
+const RESTORING: [&str; 2] = [
+    "/v1/tenants/{tenant}/restore",
+    "/v1/tenants/{tenant}/backups/shipping-restart",
 ];
 
 /// The routes every key reaches, which say nothing of any tenant: what the
@@ -1006,7 +1013,11 @@ async fn forwarded(
         match node.tenant(&tenant).await {
             Err(NodeError::Elsewhere { holder, .. }) => holder,
             // Waited for long enough: not waited for again by the handler.
-            Err(error @ NodeError::Opening { .. }) => return Err(error.into()),
+            // A second wait for a held copy would outlast a client's try
+            // (DW-1214).
+            Err(error @ (NodeError::Opening { .. } | NodeError::CopyHeld { .. })) => {
+                return Err(error.into())
+            }
             _ => return Ok(next.run(request).await),
         }
     };
@@ -1015,13 +1026,14 @@ async fn forwarded(
     }
     // A restore sent on is made by the holder, which may be a node of the
     // release before that would not count it: no restore is asked of it
-    // while one runs (DW-672).
-    if matched.is_some_and(|route| route.as_str() == "/v1/tenants/{tenant}/restore") {
+    // while one runs (DW-672). Starting shipping again commits one.
+    let restoring = matched.is_some_and(|route| RESTORING.contains(&route.as_str()));
+    if restoring {
         node.no_older_node_runs().await?;
     }
-    let timeout = match matched {
-        Some(route) if route.as_str() == "/v1/tenants/{tenant}/restore" => RESTORE_TIMEOUT,
-        _ => FORWARD_TIMEOUT,
+    let timeout = match restoring {
+        true => RESTORE_TIMEOUT,
+        false => FORWARD_TIMEOUT,
     };
     let (parts, body) = request.into_parts();
     let body = buffered(&app, body).await?;
@@ -1049,7 +1061,8 @@ async fn forwarded(
                 let request = Request::from_parts(parts, Body::from(body));
                 return Ok(next.run(request).await);
             }
-            Ok(Err(error)) => return Err(error.after(HANDING_OVER_RETRY)),
+            // A refusal that says how long to wait keeps its own (DW-1214).
+            Ok(Err(error)) => return Err(error.or_after(HANDING_OVER_RETRY)),
             // Too late to be sent on with time to be done.
             Err(_) => return Ok(answer.into_response()),
         };
@@ -1232,6 +1245,7 @@ fn described() -> (Router<App>, OpenApi) {
         .routes(routes!(api::set_restore_window))
         .routes(routes!(api::back_up, api::backups))
         .routes(routes!(api::backup_status))
+        .routes(routes!(api::restart_shipping))
         .routes(routes!(api::revoke_key))
         .routes(routes!(api::changes))
         .routes(routes!(api::collections))

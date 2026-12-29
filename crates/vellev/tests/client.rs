@@ -1730,6 +1730,15 @@ struct Handing {
 
 impl Handing {
     async fn over(cluster: Cluster, made: impl FnOnce(App) -> App) -> Self {
+        Self::adjusted(cluster, |settings| settings, made).await
+    }
+
+    /// As [`Self::over`], with the peer's node of settings `adjusted`.
+    async fn adjusted(
+        cluster: Cluster,
+        adjusted: impl FnOnce(vellev_node::Settings) -> vellev_node::Settings,
+        made: impl FnOnce(App) -> App,
+    ) -> Self {
         let (url, asked) = refuser("unavailable", IS_STOPPING).await;
         let first = cluster.serve_advertising(&url).await;
         first.with_notes(supplied()).await;
@@ -1737,7 +1746,7 @@ impl Handing {
         let looking = releasing::Releasing::to(&cluster);
         let peer = cluster
             .coordinated_through(looking.clone())
-            .serve_made(|settings| settings, made)
+            .serve_made(adjusted, made)
             .await;
         Self {
             cluster,
@@ -1798,6 +1807,31 @@ async fn a_write_a_stopping_holder_refused_is_sent_to_the_next_and_applied_once(
     let (_, found) = next.get(&object(1)).await;
     assert_eq!(found["properties"]["n"], 2, "added to 1 once");
     assert_eq!(waits(&peer, "let_go"), Some(1.0));
+}
+
+/// DW-1214. A write whose holder stops, and whose tenant then cannot be opened
+/// here as its copy is in use, is told that refusal's own wait.
+#[tokio::test]
+async fn a_write_refused_for_a_held_copy_after_a_handover_keeps_that_wait() {
+    let adjusted = |settings| vellev_node::Settings {
+        copy_waited_for_from: Some(0),
+        copy_let_go_within: Duration::from_millis(300),
+        ..settings
+    };
+    let made = |app: App| app.waiting_out_stops(NEVER, WAITING_ROOM);
+    let handing = Handing::adjusted(Cluster::new(), adjusted, made).await;
+    let (asked, peer) = (handing.asked, handing.peer);
+    let acme = tenant("acme");
+    let held = peer.node.reader(&acme, vellev_node::Freshness::Eventual);
+    let _held = held.await.unwrap();
+
+    let write = asking(&peer, Method::PUT, &object(2), stored());
+    until("the first is asked", || asked.load(Ordering::SeqCst) == 1).await;
+    handing.first.stop().await;
+    let (status, wait, body) = write.await.unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_ne!(body["error"]["message"], IS_STOPPING, "{body}");
+    assert_eq!(wait.as_deref(), Some("5"), "{body}");
 }
 
 /// With room for one write, which must give it back between its two waits.
@@ -3403,6 +3437,27 @@ async fn a_write_too_large_to_hold_is_sent_once_and_to_one_node() {
     .expect("failed at once, with no wait")
     .unwrap_err();
     assert_eq!(failed.code(), Some(Code::TooLarge), "{failed}");
+    assert!(!failed.is_unknown_outcome());
+    assert_eq!((first.asked("acme"), second.asked("acme")), (1, 0));
+}
+
+/// A write past its tenant's share of a node is past it however often it is
+/// sent (DW-1052).
+#[tokio::test]
+async fn a_write_past_its_tenants_share_is_sent_once_and_to_one_node() {
+    let over = || (507, failure("over_capacity"));
+    let first = Stub::answering(move |_, _| over()).await;
+    let second = Stub::answering(move |_, _| over()).await;
+    let client = Client::connect(&[&first.url, &second.url], KEY, tries(4)).unwrap();
+    let notes = client.tenant(&tenant("acme")).collection(&notes_named());
+    let failed = tokio::time::timeout(
+        Duration::from_secs(30),
+        notes.put(oid(1), &content("fox", 1, None)),
+    )
+    .await
+    .expect("failed at once, with no wait")
+    .unwrap_err();
+    assert_eq!(failed.code(), Some(Code::OverCapacity), "{failed}");
     assert!(!failed.is_unknown_outcome());
     assert_eq!((first.asked("acme"), second.asked("acme")), (1, 0));
 }
