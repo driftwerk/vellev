@@ -980,6 +980,8 @@ async fn an_index_over_the_cap_is_left_alone_and_takes_no_turn() {
         assert_eq!(writer.rows_pass().await.unwrap(), None);
     }
     assert_eq!(writer.index_repair_waits(), None, "nothing failed");
+    // And no round is to be woken for it.
+    assert_eq!(writer.index_repair_due_in(), None);
     assert_eq!(store.put_so_far(), put);
     assert_eq!(builds.turns_taken(), taken);
     assert_eq!(lost.committed().await.log_position, position);
@@ -1174,6 +1176,45 @@ async fn a_restore_in_place_to_before_a_repair_does_not_hide_a_damaged_index() {
         let successor = clustered(cluster.writer().await);
         assert_eq!(missing(&successor), 0);
     }
+}
+
+/// A segment whose index file a newer release wrote is left to it, and counted
+/// as given up on, so that a round is asked for for the one behind it.
+#[tokio::test]
+async fn a_newer_releases_index_is_set_aside_and_the_segment_behind_it_is_due() {
+    let cluster = Cluster::new().await;
+    let writer = one_segment(&cluster).await;
+    a_segment(&writer, ROWS + 1).await;
+    drop(writer);
+
+    let committed = cluster.committed().await;
+    let head = committed.manifest.expect("a checkpoint").0;
+    let frame = cluster.blobs.get(&head).await.unwrap();
+    let manifest: Manifest = format::decode(&head, Kind::Manifest, &frame).unwrap();
+    let named: Vec<String> = manifest
+        .segments
+        .iter()
+        .map(|segment| segment.index.clone().expect("an index"))
+        .collect();
+    assert_eq!(named.len(), 2);
+    let older = cluster.blobs.get(&named[0]).await.unwrap();
+    let older: SegmentIndex = format::decode(&named[0], Kind::Index, &older).unwrap();
+    let newer = format::encode_as(Kind::Index, format::FORMAT_VERSION + 1, &older).unwrap();
+    cluster.blobs.put(&named[0], newer).await.unwrap();
+    let damaged = Bytes::from_static(b"not an index");
+    cluster.blobs.put(&named[1], damaged).await.unwrap();
+
+    let writer = clustered(cluster.writer().await);
+    assert_eq!(missing(&writer), 2);
+    assert_eq!(writer.rows_pass().await.unwrap(), None);
+    assert_eq!(writer.index_repairs_given_up(), 1);
+    assert!(writer.index_repair_due(), "the one behind it");
+
+    assert!(writer.rows_pass().await.unwrap().is_some());
+    assert_eq!(missing(&writer), 1);
+    // All that is missing now is the newer release's to read.
+    assert!(!writer.index_repair_due());
+    assert_eq!(writer.index_repair_due_in(), None);
 }
 
 #[tokio::test]

@@ -5965,6 +5965,15 @@ impl Inner {
             given_up: self.given_up.clone(),
         };
         let leaves = LeavesRepairs(Arc::downgrade(&work.writer));
+        // When to try for a missing index file again: see
+        // [`Writer::index_repair_due_in`]. Read at the opening and after each
+        // round, so that one put off is tried with nothing written, and one
+        // missing at the opening a wait after it, not at once.
+        let repair_due = |work: &TenantWork| {
+            let wait = work.writer.index_repair_due_in();
+            wait.map(|wait| Instant::now() + wait)
+        };
+        let mut repair_at = repair_due(work);
         let work = Arc::downgrade(work);
         let maintaining = tokio::spawn(async move {
             let (_ends, _leaves) = (ends, leaves);
@@ -5975,7 +5984,9 @@ impl Inner {
                 let wait = match work.upgrade() {
                     Some(work) if !work.held() => lapsed_every,
                     _ if told => Duration::ZERO,
-                    _ => every,
+                    _ => repair_at.map_or(every, |at| {
+                        every.min(at.saturating_duration_since(Instant::now()))
+                    }),
                 };
                 // Told, or only time to look: either way a round is run.
                 told |= tokio::time::timeout(wait, flushed.notified()).await.is_ok();
@@ -6006,6 +6017,7 @@ impl Inner {
                     }
                     Err(error) => tracing::warn!(tenant = %work.id, %error, "compaction failed"),
                 }
+                repair_at = repair_due(&work);
             }
         });
         hold.stops(maintaining.abort_handle());

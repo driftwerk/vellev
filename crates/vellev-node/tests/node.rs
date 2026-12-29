@@ -14208,6 +14208,99 @@ async fn damage_indexes(cluster: &Cluster) -> usize {
     damaged
 }
 
+/// Settings whose timed rounds are an hour apart, so that no test waits one
+/// out.
+fn rounds_an_hour_apart(cluster: &Cluster, flush_rows: usize) -> Settings {
+    Settings {
+        restore_window: Duration::from_secs(24 * 60 * 60),
+        ..indexing(cluster, flush_rows)
+    }
+}
+
+/// A tenant of `cluster`, shut down with one segment whose index file is
+/// damaged.
+async fn lacking_an_index(cluster: &Cluster) -> TenantId {
+    let node = cluster.node_from(rounds_an_hour_apart(cluster, 50_000));
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    written(&opened, 1..4_101).await;
+    opened.flush().await.unwrap();
+    drop(opened);
+    node.shutdown().await;
+    assert_eq!(damage_indexes(cluster).await, 1);
+    acme
+}
+
+/// Move the runtime's clock on by `by`, and leave it running.
+async fn moved_on(by: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    tokio::time::resume();
+}
+
+/// A repair put off, as one that failed, is made when its wait ends, on a
+/// tenant nothing more is written to.
+#[tokio::test]
+async fn a_repair_put_off_is_made_once_its_wait_ends_with_nothing_more_written() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let acme = lacking_an_index(&cluster).await;
+
+    let node = cluster.node_from(rounds_an_hour_apart(&cluster, 100));
+    let opened = node.tenant(&acme).await.unwrap();
+    opened.writer().panic_merges_in_build(true);
+    let rounds = opened.rounds_ended();
+    // A flush, for a round, whose repair fails.
+    written(&opened, 5_000..5_100).await;
+    until_repaired("the round with the failed repair", || {
+        opened.writer().index_repairs_given_up() == 1 && opened.rounds_ended() > rounds
+    })
+    .await;
+    opened.writer().panic_merges_in_build(false);
+    assert_eq!(node.segments().index_missing, 1);
+
+    moved_on(Duration::from_secs(61)).await;
+    until_repaired("a round when the wait ended", || {
+        node.segments().index_missing == 0
+    })
+    .await;
+}
+
+/// A tenant opened with an index file missing already is given it with nothing
+/// written, a wait after the opening and not at once: so that one opened over
+/// and over does not try a repair that fails at each opening.
+#[tokio::test]
+async fn a_tenant_opened_lacking_an_index_is_given_it_after_a_wait_not_at_once() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let acme = lacking_an_index(&cluster).await;
+
+    let node = cluster.node_from(rounds_an_hour_apart(&cluster, 50_000));
+    let opened = node.tenant(&acme).await.unwrap();
+    // A repair begun before the wait is over would fail, and be counted.
+    opened.writer().panic_merges_in_build(true);
+    assert_eq!(node.segments().index_missing, 1);
+    moved_on(Duration::from_secs(30)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        opened.writer().index_repairs_given_up(),
+        0,
+        "tried too soon"
+    );
+    opened.writer().panic_merges_in_build(false);
+
+    moved_on(Duration::from_secs(31)).await;
+    until_repaired("a round a wait after the opening", || {
+        node.segments().index_missing == 0
+    })
+    .await;
+}
+
 /// A tenant restored past two damaged index files is given both again with
 /// nothing written to it and no timed round due: the restore asks for a
 /// round, and each repair that leaves one missing asks for the next.

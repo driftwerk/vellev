@@ -5183,7 +5183,41 @@ impl Writer {
         self.index_given_up.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// How many index repairs have failed or been stopped.
+    /// How long until a round should try for a missing index file again:
+    /// until the soonest wait ends of those a repair could make, or a wait
+    /// from now for one that none holds, as one not yet tried. None while
+    /// there is none to make: nothing is missing, or all that is missing is
+    /// too large for the cap or set aside as a newer release's. Never zero,
+    /// so that whoever sleeps this long and finds no repair made does not
+    /// spin.
+    #[doc(hidden)]
+    pub fn index_repair_due_in(&self) -> Option<Duration> {
+        if self.is_closed() || self.partition.figures().index_missing == 0 {
+            return None;
+        }
+        let above = self.merging.clustered_above;
+        let found = self.partition.read(|state| state.unindexed(above));
+        let cap = self.merging.build_at_most;
+        let now = Instant::now();
+        let held_off = *lock(&self.index_held_off);
+        let failed = lock(&self.index_failed);
+        let left = lock(&self.index_left);
+        found
+            .iter()
+            .filter(|unindexed| !left.contains(&unindexed.key) && unindexed.peak() <= cap)
+            .map(|unindexed| {
+                let failed = failed.get(&unindexed.key).map(|(_, until)| *until);
+                failed
+                    .max(held_off)
+                    .map(|until| until.saturating_duration_since(now))
+                    .filter(|wait| !wait.is_zero())
+                    .unwrap_or(INDEX_REPAIR_AGAIN)
+            })
+            .min()
+    }
+
+    /// How many index repairs have failed, been stopped or been set aside,
+    /// their file being a newer release's.
     #[doc(hidden)]
     pub fn index_repairs_given_up(&self) -> u64 {
         self.index_given_up.load(Ordering::SeqCst)
@@ -5422,6 +5456,8 @@ impl Writer {
                     let newer = matches!(error.root(), StorageError::UnsupportedVersion { .. });
                     if newer {
                         lock(&self.index_left).insert(unindexed.key.clone());
+                        // Counted, so that those behind it get a round.
+                        self.index_given_up.fetch_add(1, Ordering::SeqCst);
                         return Ok(None);
                     }
                     let unusable = matches!(
