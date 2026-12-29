@@ -12,7 +12,7 @@ fresh() { # IMAGE : sets db, the database and bucket of this run
   docker run -d --name minio --network prove -p 127.0.0.1:59000:9000 -v store:/data \
     -e MINIO_ROOT_USER=vellevkey -e MINIO_ROOT_PASSWORD=vellevsecret \
     vellev-minio:built server /data >/dev/null
-  curl -sf --retry 60 --retry-all-errors --retry-delay 1 http://127.0.0.1:59000/minio/health/ready >/dev/null
+  curl -sf --retry 60 --retry-all-errors --retry-delay 1 http://127.0.0.1:59000/minio/health/cluster >/dev/null
   python3 -I "$here/s3sig.py" mkbucket 127.0.0.1:59000 "$db"
   docker exec pg psql -q -U vellev -c "create database \"$db\"" >/dev/null
   curl -sf -X POST $control/reset >/dev/null

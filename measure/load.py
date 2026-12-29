@@ -171,12 +171,18 @@ if mode == "verify":
 if mode in ("drop", "alter"):
     state = json.load(open(OUT))
     start, _ = state["acked"]["t1"][0 if mode == "drop" else -1]
+    start += mode == "alter"
     if mode == "drop":
         change = '{"op":"delete","collection":"docs","id":"%s"}' % uid(1, start)
     else:
         words, sent = ROWS[start % len(ROWS)]
         change = upsert(1, start, json.dumps({"body": words + " altered"}) + ',"vector":"' + sent + '"')
-    status, reply, _ = call("POST", "/v1/tenants/t1/changes", ('{"changes":[' + change + ']}').encode(), 600, str(uuid.uuid4()))
+    named = str(uuid.uuid4())
+    for _ in range(600):
+        status, reply, headers = call("POST", "/v1/tenants/t1/changes", ('{"changes":[' + change + ']}').encode(), 600, named)
+        if status not in (429, 503):
+            break
+        time.sleep(float(headers.get("retry-after") or 1))
     print(mode, uid(1, start), status, reply[:200])
     sys.exit(0 if status == 200 else 1)
 
