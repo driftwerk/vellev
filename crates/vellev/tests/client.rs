@@ -970,6 +970,12 @@ mod releasing {
         async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>> {
             self.inner.committed(key).await
         }
+        async fn committed_held(
+            &self,
+            key: &PartitionKey,
+        ) -> Result<Option<(Committed, Option<NodeId>)>> {
+            self.inner.committed_held(key).await
+        }
 
         async fn cleaned(&self, key: &PartitionKey) -> Result<Option<Cleaned>> {
             self.inner.cleaned(key).await
