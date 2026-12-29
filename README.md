@@ -1086,7 +1086,8 @@ dead connection passes to another node rather than waiting with it:
   Postgres cannot be reached such writes fail too, those that would be
   refused among them. A tenant that has been removed is answered 404.
   Such a write can also be taken into one commit with writes that change
-  something: if that commit fails, it is answered `uncertain` as they are.
+  something or name a request: if that commit fails, it is answered
+  `uncertain` as they are.
   So may a write the node has taken in as it gives the tenant up, and has
   not yet come to ask about.
 - A writer whose commit failed, or was given up, stops renewing its lease,

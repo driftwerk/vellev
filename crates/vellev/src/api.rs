@@ -1169,8 +1169,10 @@ pub struct Deleting {
 /// still the tenant's, and answers `unavailable` (503), with nothing done,
 /// where it is not or the coordinator does not answer, as during an outage
 /// of it. A removed tenant is answered 404. Such a write can also be taken
-/// into one commit with writes that change something: if that commit fails,
-/// it is answered `uncertain` (503) as they are.
+/// into one commit with writes that change something or name a request: if
+/// that commit fails, it is answered `uncertain` (503) as they are. So may a
+/// write the node has taken in as it gives the tenant up, and has not yet
+/// come to ask about.
 #[utoipa::path(
     delete,
     path = "/v1/tenants/{tenant}/collections/{collection}/objects/{id}",
