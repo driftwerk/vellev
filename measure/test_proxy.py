@@ -122,6 +122,16 @@ class Through(unittest.TestCase):
         stats = self.ask("GET", "/stats")
         self.assertEqual((stats["refused_other"], stats["upstream_errors"]), (1, 2))
 
+    def test_an_upload_dropped_midway_is_closed_and_neither_passed_on_nor_counted(self):
+        for target in (LOG, "/bkt/t1/0/segment/1-1-ab.segment"):
+            with socket.create_connection(("127.0.0.1", self.proxy.server_port), timeout=10) as client:
+                client.sendall(f"PUT {target} HTTP/1.1\r\nHost: proxy:9000\r\nContent-Length: 100\r\n\r\nshort".encode())
+                client.shutdown(socket.SHUT_WR)
+                self.assertEqual(client.recv(1000), b"", target)
+        self.assertEqual(SEEN, [])
+        stats = self.ask("GET", "/stats")
+        self.assertEqual((stats["upstream_errors"], stats["refused_other"], stats["passed"]), (0, 0, {}))
+
     def test_nothing_is_refused_without_a_throttle(self):
         self.assertEqual(self.send("PUT", LOG, body=b"q")[0], 200)
         self.assertEqual(self.ask("GET", "/stats")["refused_log"], 0)

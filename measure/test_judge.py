@@ -7,7 +7,12 @@ import judge
 RUN = {"build": "change", "arm": "throttle10", "throttle": "10", "rows": "ok",
        "after_load": "oomkilled=false running=true", "after_check": "oomkilled=false running=true",
        "end_final": "exit=0 oomkilled=false running=true"}
-LOAD = {"cgroup_samples": 700, "peak_anon": 1 << 30, "took": 150,
+def acked_at(at, tenants=64):
+    return {f"t{t}": at for t in range(1, tenants + 1)}
+
+
+# Long after any throttle these tests make.
+LOAD = {"cgroup_samples": 700, "peak_anon": 1 << 30, "took": 150, "last_acked": acked_at(2_000_000_000),
         "cgroup_first": 0.3, "cgroup_last": 150.4, "cgroup_gap": 0.4,
         "throttle": {"started": 60, "writers_acked_before": 64}}
 PROXY = {"refused_log": 500, "refused_other": 0, "windows": [[100.0, 110.0]], "landed_after_refusals": [9]}
@@ -88,6 +93,30 @@ class Rules(unittest.TestCase):
         self.assertTrue(failed and nothing)
 
 
+    def test_the_change_must_have_all_64_acked_after_the_throttle(self):
+        # PROXY's throttle ends at 110.
+        stuck = dict(acked_at(120.0), t7=105.0)
+        for last_acked in (stuck, acked_at(110.0), acked_at(120.0, 63), {}):
+            self.assertTrue(judged("load", last_acked=last_acked)[1], last_acked)
+        self.assertEqual(judged("load", last_acked=acked_at(110.1)), ([], []))
+
+    def test_the_acks_of_main_and_of_a_killed_run_decide_nothing(self):
+        load = dict(LOAD, last_acked={})
+        self.assertEqual(judge.judge_run(dict(RUN, build="main", arm="throttle30", throttle="10"),
+                                         load, PROXY, LOGS), ([], []))
+        killed = dict(RUN, after_load="oomkilled=true running=false")
+        self.assertFalse([why for why in judge.judge_run(killed, load, PROXY, LOGS)[1] if "acknowledged" in why])
+
+    def test_a_killed_runs_samples_may_end_before_the_load_does(self):
+        cover = "the memory samples do not cover the whole load"
+        load = dict(LOAD, cgroup_last=40)
+        killed = dict(RUN, after_load="oomkilled=true running=false")
+        self.assertNotIn(cover, judge.judge_run(killed, load, PROXY, LOGS)[1])
+        self.assertIn(cover, judge.judge_run(RUN, load, PROXY, LOGS)[1])
+        # Its start and its gaps still count.
+        self.assertIn(cover, judge.judge_run(killed, dict(load, cgroup_first=3), PROXY, LOGS)[1])
+
+
 class Table(unittest.TestCase):
     def table(self, change={}, main={}, run={}):
         """(verdict, printed) of a throttle30 arm with these peaks and, in the
@@ -109,6 +138,12 @@ class Table(unittest.TestCase):
             with contextlib.redirect_stdout(said):
                 verdict = judge.table(out, "throttle30", 3)
             return verdict, said.getvalue()
+
+    def test_how_many_were_acked_after_the_throttle_is_printed_for_every_run(self):
+        verdict, said = self.table(main={"last_acked": acked_at(200.0, 5)})
+        self.assertEqual(verdict, 0, said)
+        self.assertEqual(said.count("tenants acked after the throttle 5,"), 3, said)
+        self.assertEqual(said.count("tenants acked after the throttle 64,"), 3, said)
 
     def test_the_proxys_502s_are_printed(self):
         self.assertIn("proxy 502s 7", self.table()[1])
@@ -179,7 +214,7 @@ class Line60(unittest.TestCase):
     def test_a_stop_then_a_let_go_under_the_load_passes(self):
         verdict, said = self.table(stop(70) + let_go(70.001))
         self.assertEqual(verdict, 0, said)
-        self.assertIn("reached True, under the throttle or 15 s after True", said)
+        self.assertIn("reached True, under the throttle True", said)
 
     def test_let_go_before_the_stop_is_not_the_point(self):
         self.assertEqual(self.table(let_go(70) + stop(71))[0], 2)
@@ -198,12 +233,12 @@ class Line60(unittest.TestCase):
         for log in (stop(20) + let_go(21), stop(104) + let_go(106)):
             verdict, said = self.table(log)
             self.assertEqual(verdict, 0, said)
-            self.assertIn("reached True, under the throttle or 15 s after False", said)
+            self.assertIn("reached True, under the throttle False", said)
 
     def test_a_pass_says_whether_the_point_was_met_while_the_throttle_was_on(self):
         said = self.table(stop(70) + let_go(71))[1]
         self.assertIn("VERDICT line60: PASS; a stop and let-go while the throttle was on: in 3 run(s)", said)
-        # Within the 15 s after it, which is not while it was on.
+        # Just after it ended, which is not while it was on.
         said = self.table(stop(95) + let_go(96))[1]
         self.assertIn("VERDICT line60: PASS; no run of the change", said)
         self.assertIn("that case was not tested", said)

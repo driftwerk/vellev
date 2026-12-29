@@ -203,6 +203,7 @@ assert s == 200, "the model never answered"
 stop = threading.Event()
 done = threading.Event()
 lock = threading.Lock()
+last_acked = {}  # tenant: when its last acknowledgement came
 acked = {n: [] for n in names}
 refused = {n: [] for n in names}
 unknown = {n: [] for n in names}
@@ -238,6 +239,7 @@ def writer(name):
         counted("write", status)
         if status == 200 or status in FINAL:
             if status == 200:
+                last_acked[name] = time.time()
                 acked[name].append((n, PER_REQUEST))
                 latency.append(time.time() - began)
             else:
@@ -385,6 +387,7 @@ times = [s["t"] for s in cgroup]
 summary = {
     "cgroup_first": times[0] if times else None, "cgroup_last": times[-1] if times else None,
     "cgroup_gap": max((b - a for a, b in zip(times, times[1:])), default=None),
+    "last_acked": last_acked,
     "began": began, "took": took, "rows": sum(c for spans in acked.values() for _, c in spans),
     "batch_bytes": len(batch(1, 0, PER_REQUEST)), "throttle": throttle,
     "peak_anon": max((s.get("cg_anon", 0) for s in cgroup), default=0),

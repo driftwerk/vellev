@@ -40,11 +40,13 @@ For each of throttle10 and throttle30, every run of `change`: not killed for
 memory in any phase, peak under the line, and every acknowledged write read
 back. Every kill is reported, on either build.
 
-In every arm, a run of `change` also stops a pass if the node was not running
+In every arm, a run of `change` is also a FAIL if the node was not running
 when the load ended, after the row check or when it was removed at the end, or
 if it was started again for any reason. A node that is stopping is waited for
 before it is removed, and its exit code and OOM flag are recorded. A kill
-during the first start is a kill, not a run that did not happen.
+during the first start is a kill, not a run that did not happen. The exception:
+a first start that never got ready but is still running, or whose container is
+gone, is NOT A PASS.
 
 1,741 MiB stays the limit for `change` whatever `main` does. If `main` goes
 over it too, the report says so and does not blame `change` for going over, but
@@ -72,16 +74,20 @@ The same figure is recorded for `main`, where it judges nothing.
 - not all 64 had written when it started;
 - the rows could not be checked, or the node's state was not recorded;
 - there are fewer than 100 memory samples, they do not cover the whole load (the
-  first more than 2 s in, or the last more than 2 s before its end), or two
-  follow each other more than 2 s apart. The first, the last and the longest gap
-  are recorded. A peak seen over the line still counts;
+  first more than 2 s in, or, unless the node was killed, the last more than 2 s
+  before its end), or two follow each other more than 2 s apart. The first, the
+  last and the longest gap are recorded. A peak seen over the line still counts;
+- (`change`, not killed) not all 64 tenants had a write acknowledged after the
+  throttle ended: a node that stops taking writes holds little memory for want
+  of load. For `main` the number is only printed, as writers closed by the
+  throttle are the fault being fixed. It is printed for every run;
 - (throttle10, change) no key was refused at least 4 times and then landed, or
   the node never logged `a head file was not put; trying again`. Four is one put
   by the store client (1 try and 3 more): fewer could be the client's own
   retries, which main has too;
 - fewer than three runs of either build.
 
-The same holds for runs of `main`.
+The same holds for runs of `main`, apart from the rules marked for `change`.
 
 ## The point where DW-1052 saw kills
 
@@ -94,8 +100,8 @@ A run reached it only if `at the memory line: a merge is stopped` is followed by
 `let go of a tenant at the memory line`, both logged while the load is running:
 not during the row check, and not after a restart. The first line names no
 tenant, so the two are matched by order and time, not by tenant. Each run also
-says whether that happened while the throttle was on or within 15 s after it
-ended; that is reported and decides nothing. If no run reached it, the point was
+says whether that happened under the throttle, which means only while it was
+on; that is reported and decides nothing. If no run reached it, the point was
 not tested, and the report says so.
 
 ## Kills and rows

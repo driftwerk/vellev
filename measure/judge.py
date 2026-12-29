@@ -20,8 +20,7 @@ GAP_AT_MOST = 2
 # line60: how far over its own line a run of the change may not go. It is the
 # room the real line leaves under the limit.
 OVER_AT_MOST = 307 << 20
-# How long after the throttle a stop and let-go still count as met under it.
-AFTER_THROTTLE = 15
+TENANTS = 64
 STOPPED = "at the memory line: a merge is stopped"
 LET_GO = "let go of a tenant at the memory line"
 LOG_LINES = {
@@ -82,10 +81,20 @@ def stops_then_let_go(path, began, ended):
     return pairs
 
 
-def under_throttle(pairs, windows, after=AFTER_THROTTLE):
-    """Whether a pair lies within a throttle or the `after` seconds past it."""
-    return any(on <= stopped and let_go <= off + after
+def under_throttle(pairs, windows):
+    """Whether a pair lies within a throttle, while it was on."""
+    return any(on <= stopped and let_go <= off
                for stopped, let_go in pairs for on, off in windows)
+
+
+def acked_after_throttle(load, proxy):
+    """How many tenants had a write acknowledged after the throttle ended, or
+    None if there was no throttle."""
+    windows = proxy.get("windows") or []
+    if not windows:
+        return None
+    ended = max(off for _, off in windows)
+    return sum(at > ended for at in load.get("last_acked", {}).values())
 
 
 def over_line(run, load):
@@ -120,7 +129,9 @@ def judge_run(run, load, proxy, logs):
     if not load or load.get("cgroup_samples", 0) < 100:
         nothing.append("no memory samples")
     first, last, gap = (load.get(key) for key in ("cgroup_first", "cgroup_last", "cgroup_gap"))
-    if None in (first, last, gap) or first > GAP_AT_MOST or last < load.get("took", 0) - GAP_AT_MOST:
+    # A killed node's samples end with it.
+    cut_short = not killed and last is not None and last < load.get("took", 0) - GAP_AT_MOST
+    if None in (first, last, gap) or first > GAP_AT_MOST or cut_short:
         nothing.append("the memory samples do not cover the whole load")
     elif gap > GAP_AT_MOST:
         nothing.append(f"the memory samples have a gap of {gap:.1f} s, over {GAP_AT_MOST}")
@@ -132,6 +143,12 @@ def judge_run(run, load, proxy, logs):
             failed.append(f"peak anon went {over_line(run, load) / 2**20:.1f} MiB over its line, 307 or more")
     elif load["peak_anon"] >= PASS_LINE:
         failed.append(f"{OVER_LINE}: {load['peak_anon']}, the line {PASS_LINE}")
+    # A node that stopped taking writes holds little memory for want of load.
+    # main may: writers closed by the throttle are the fault being fixed.
+    if run.get("build") == "change" and not killed:
+        after = acked_after_throttle(load, proxy)
+        if after != TENANTS:
+            nothing.append(f"tenants acknowledged after the throttle ended: {after}, not all {TENANTS}")
     wanted = float(run.get("throttle", 0))
     throttle = load.get("throttle", {})
     if not proxy.get("refused_log"):
@@ -174,7 +191,7 @@ def table(out, arm, wanted_runs):
         pairs = stops_then_let_go(f"{out}/{name}.node.log", began, began + load.get("took", 0)) if began else []
         reached = bool(pairs)
         reached_by_change += reached and run.get("build") == "change"
-        reached_while_on += run.get("build") == "change" and under_throttle(pairs, proxy.get("windows") or [], 0)
+        reached_while_on += run.get("build") == "change" and under_throttle(pairs, proxy.get("windows") or [])
         leases_lost = [v for k, v in load.get("last_metrics", {}).items() if 'change="lost"' in k]
         print(f"{name}: leases lost {leases_lost}, peak anon {load.get('peak_anon', 0) / 2**20:.0f} MiB (line {PASS_LINE / 2**20:.0f}), "
               f"killed {any('oomkilled=true' in str(v) for v in run.values())}, restarts {restarts}, "
@@ -182,7 +199,8 @@ def table(out, arm, wanted_runs):
               f"write statuses {statuses}, log puts refused {proxy.get('refused_log')}, "
               f"proxy 502s {proxy.get('upstream_errors')} (502s and 503s to other than log puts {proxy.get('refused_other')}), "
               f"memory samples {load.get('cgroup_first')} to {load.get('cgroup_last')} s, longest gap {load.get('cgroup_gap')} s, {logs}, "
-              f"line point reached {reached}, under the throttle or {AFTER_THROTTLE} s after "
+              f"tenants acked after the throttle {acked_after_throttle(load, proxy)}, "
+              f"line point reached {reached}, under the throttle "
               f"{under_throttle(pairs, proxy.get('windows') or [])}")
         if arm == "line60" and load.get("peak_anon"):
             print(f"  peak anon over its own line ({node_line(int(run.get('line', 85))) / 2**20:.0f} MiB) by "

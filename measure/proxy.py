@@ -125,7 +125,15 @@ class Proxy(BaseHTTPRequestHandler):
         if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
             self.close_connection = True
             return self.answer(501, [], b"the proxy does not pass chunked requests")
-        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            body = self.rfile.read(length)
+        except OSError:
+            body = None
+        # The client went away mid-upload: there is nothing to pass on or answer.
+        if body is None or len(body) < length:
+            self.close_connection = True
+            return
         if STATE.refuses(self.command, self.path):
             return self.own(503, [("Content-Type", "application/xml")], SLOW_DOWN)
         try:
