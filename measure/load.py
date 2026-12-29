@@ -1,16 +1,22 @@
-"""Load for DW-1170 against one local vellev node, made-up data only. Copied
-from DW-1052's harness and changed to 64 tenants and a throttle.
+"""Load for DW-1170's second memory run (DESIGN-2.md) against one local vellev
+node, made-up data only. Each of 64 tenants writes one row every 2 s; before the
+throttle all writes stop, and once the proxy refuses log puts all 64 send one
+large batch at once.
 
 load.py MODE BASE METRICS SECONDS CONTAINER OUT.json [CONTROL THROTTLE_SECONDS THROTTLE_AT]
 MODE: throttle      make the load, throttle the proxy's log puts; writes OUT.json and OUT.sum.json
       verify        every row checked against OUT.json
       drop | alter  spoil one acknowledged row, to show verify sees it
 
+THROTTLE_SECONDS 0 makes the small writes only.
 507 and 413 are final: the batch is not sent again and must not be held.
 Anything else but 200 is sent again under the same name, and counted.
 """
-import array, base64, concurrent.futures, http.client, json, math, os, random, struct, subprocess, sys
+import base64, concurrent.futures, http.client, json, os, random, statistics, struct, subprocess, sys
 import threading, time, urllib.error, urllib.request, uuid
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rows as row_check
 
 mode, BASE, METRICS, SECONDS, CONTAINER, OUT = sys.argv[1:7]
 CONTROL, THROTTLE, THROTTLE_AT = (sys.argv[7:10] + ["", "0", "0"])[:3]
@@ -18,7 +24,10 @@ SECONDS, THROTTLE, THROTTLE_AT = float(SECONDS), float(THROTTLE), float(THROTTLE
 KEY = "dev-key"
 DIMS = 768
 TENANTS = 64
-PER_REQUEST = 210  # about 1 MiB; the real size is reported
+SMALL, LARGE = 1, 300  # rows; the large batch is about 1.4 MiB, its real size reported
+EVERY = 2  # seconds between one tenant's small writes, and the embedding tenant's
+# No write in flight for this long before the throttle starts.
+PAUSE = 5.2
 FINAL = {507, 413}
 
 
@@ -90,56 +99,11 @@ def pages(name):
             return
 
 
-def floats(b64):
-    a = array.array("f")
-    a.frombytes(base64.b64decode(b64))
-    return a
-
-
-def same_vector(held, sent):
-    """The same bits, or the same direction where the store keeps unit length."""
-    if held == sent:
-        return True
-    a, b = floats(held or ""), floats(sent)
-    if len(a) != len(b):
-        return False
-    la, lb = math.sqrt(sum(x * x for x in a)), math.sqrt(sum(x * x for x in b))
-    return la > 0 and lb > 0 and all(abs(x / la - y / lb) < 1e-5 for x, y in zip(a, b))
-
-
 def check_tenant(state, name):
     """(line to print, rows wrong in any way) for one tenant."""
     t = int(name[1:])
-    acked_spans = state["acked"][name]
-    # Every batch of a run holds the same number of rows, so a row's batch
-    # is found by its number without listing every number sent.
-    spans = acked_spans + state["refused"][name] + state["unknown"][name]
-    per = spans[0][1] if spans else 1
-    kind = {first: "refused" for first, _ in state["refused"][name]}
-    kind.update({first: "unknown" for first, _ in state["unknown"][name]})
-    kind.update({first: "acked" for first, _ in acked_spans})
-    acked = sum(c for _, c in acked_spans)
-    unknown = sum(c for _, c in state["unknown"][name])
-    seen = set()
-    acked_held = unknown_held = wrong = refused_held = unsent = 0
-    for row in pages(name):
-        i = int(row["id"][-12:], 16)
-        was = kind.get(i - i % per)
-        if was is None or row["id"] != uid(t, i) or i in seen:
-            unsent += 1
-            continue
-        seen.add(i)
-        words, sent = ROWS[i % len(ROWS)]
-        if row["properties"] != {"body": words} or not same_vector(row.get("vector_base64"), sent):
-            wrong += 1
-        acked_held += was == "acked"
-        unknown_held += was == "unknown"
-        refused_held += was == "refused"
-    missing = acked - acked_held
-    line = (f"{name}: acked {acked} held {len(seen) + unsent} missing {missing} wrong {wrong} "
-            f"refused_yet_held {refused_held} never_sent_yet_held {unsent} "
-            f"unanswered {unknown} of which held {unknown_held}")
-    return line, missing + wrong + refused_held + unsent
+    return row_check.check(name, state["acked"][name], state["refused"][name], state["unknown"][name],
+                           pages(name), lambda n: ROWS[n % len(ROWS)], lambda n: uid(t, n))
 
 
 if mode == "verify":
@@ -170,8 +134,9 @@ if mode == "verify":
 
 if mode in ("drop", "alter"):
     state = json.load(open(OUT))
-    start, _ = state["acked"]["t1"][0 if mode == "drop" else -1]
-    start += mode == "alter"
+    first, count = state["acked"]["t1"][0 if mode == "drop" else -1]
+    start = first if mode == "drop" else first + count - 1
+    assert mode == "drop" or start != state["acked"]["t1"][0][0], "only one acknowledged row to spoil"
     if mode == "drop":
         change = '{"op":"delete","collection":"docs","id":"%s"}' % uid(1, start)
     else:
@@ -216,8 +181,14 @@ unknown = {n: [] for n in names}
 emb = {"acked": 0, "sent": 0}
 status_counts = {"write": {}, "search": {}, "embed": {}}
 lost = {"write_no_reply": 0, "search_no_reply": 0, "embed_no_reply": 0}
-in_flight = set()
-throttle = {"asked": THROTTLE, "started": None, "writers_acked_before": 0, "in_flight_at_start": 0}
+throttle = {"asked": THROTTLE, "started": None}
+pause = threading.Event()  # writes stop before the throttle
+release = threading.Event()  # the proxy refuses: the large batches are sent
+over = threading.Event()  # the throttle has ended
+emb_idle = threading.Event()
+waiting = set()  # tenants that have stopped, with no write in flight
+large = {}  # tenant: when its large batch was first sent, and every answer to it
+acked_before = {}  # tenant: its last acknowledgement before the throttle
 latency = []
 
 
@@ -226,39 +197,71 @@ def counted(kind, status):
         status_counts[kind][str(status)] = status_counts[kind].get(str(status), 0) + 1
 
 
-def writer(name):
-    t, n, named = int(name[1:]), 0, None
-    while not stop.is_set():
-        named = named or str(uuid.uuid4())
-        body = batch(t, n, PER_REQUEST)
-        began = time.time()
-        in_flight.add(name)
-        try:
-            status, reply, headers = call("POST", f"/v1/tenants/{name}/changes", body, named=named)
-        except (OSError, http.client.HTTPException):
-            with lock:
-                lost["write_no_reply"] += 1
-            stop.wait(0.5)
-            continue
-        finally:
-            in_flight.discard(name)
-        counted("write", status)
-        if status == 200 or status in FINAL:
-            if status == 200:
-                if not stop.is_set():  # an answer awaited past the end is not a write under load
-                    last_acked[name] = time.time()
-                acked[name].append((n, PER_REQUEST))
-                latency.append(time.time() - began)
-            else:
-                refused[name].append((n, PER_REQUEST))
-            n += PER_REQUEST
-            named = None
+def send(name, count, n, named, body, answers):
+    """One try. True when the batch is answered for good."""
+    began = time.time()
+    try:
+        status, reply, headers = call("POST", f"/v1/tenants/{name}/changes", body, named=named)
+    except (OSError, http.client.HTTPException):
+        # A dropped connection is recorded as status 0 and ends the held span
+        # like an answer: what the node holds after it is not known.
+        if answers is not None:
+            answers.append([time.time(), 0])
+        with lock:
+            lost["write_no_reply"] += 1
+        stop.wait(0.5)
+        return False
+    if answers is not None:
+        answers.append([time.time(), status])
+    counted("write", status)
+    if status == 200 or status in FINAL:
+        if status == 200:
+            if not stop.is_set():  # an answer awaited past the end is not a write under load
+                last_acked[name] = time.time()
+            acked[name].append((n, count))
+            latency.append(time.time() - began)
         else:
-            if status not in (429, 503):
-                print("write", name, status, reply[:200], flush=True)
-            stop.wait(float(headers.get("retry-after") or 1))
-    if named is not None:
-        unknown[name].append((n, PER_REQUEST))
+            refused[name].append((n, count))
+        return True
+    if status not in (429, 503):
+        print("write", name, status, reply[:200], flush=True)
+    stop.wait(float(headers.get("retry-after") or 1))
+    return False
+
+
+def write(name, count, n, body=None, answers=None):
+    """A batch of count rows from row n, again under one name until it is
+    answered for good. False if the load ended first."""
+    named = str(uuid.uuid4())
+    body = body or batch(int(name[1:]), n, count)
+    while not stop.is_set():
+        if send(name, count, n, named, body, answers):
+            return True
+    unknown[name].append((n, count))
+    return False
+
+
+def writer(name):
+    n, sent_large = 0, not THROTTLE
+    while not stop.is_set():
+        if pause.is_set() and not sent_large:
+            # Made before the wait, so that all 64 are sent at once.
+            body = batch(int(name[1:]), n, LARGE)
+            with lock:
+                waiting.add(name)
+            while not release.wait(0.05):
+                if stop.is_set():
+                    return
+            large[name] = {"sent": time.time(), "answers": []}
+            if not write(name, LARGE, n, body, large[name]["answers"]):
+                return
+            n, sent_large = n + LARGE, True
+            continue
+        began = time.time()
+        if not write(name, SMALL, n):
+            return
+        n += SMALL
+        (stop if sent_large else pause).wait(max(0, EVERY - (time.time() - began)))
 
 
 def searcher():
@@ -278,6 +281,11 @@ def searcher():
 def embedder():
     n = 0
     while not stop.is_set():
+        if pause.is_set() and not over.is_set():
+            emb_idle.set()
+            over.wait(0.1)
+            continue
+        began = time.time()
         n += 1
         # New text each time, or nothing is embedded.
         body = EMB.replace(b'"body": "', b'"body": "%d ' % n)
@@ -288,14 +296,38 @@ def embedder():
             counted("embed", s)
             if s == 200:
                 emb["acked"] = n
-            else:
-                stop.wait(1)
         except (OSError, http.client.HTTPException):
             lost["embed_no_reply"] += 1
-            stop.wait(1)
+        (stop if over.is_set() else pause).wait(max(0, EVERY - (time.time() - began)))
 
 
-samples, cgroup = [], []
+samples, cgroup, fine = [], [], []
+# The two figures read together for limits 6 and 7.
+FIGURES = {"vellev_allocator_allocated_bytes": "allocated", "vellev_unflushed_rows": "unflushed_rows"}
+
+
+def figures():
+    """Every 0.1 s from the start of the pause until the throttle ends, and once
+    a second otherwise."""
+    last = 0.0
+    while not done.is_set():
+        fast = pause.is_set() and not over.is_set()
+        now = time.time()
+        if now - last < (0.1 if fast else 1):
+            done.wait(0.01)
+            continue
+        last = now
+        row = {"at": now, "fast": fast, "allocated": None, "unflushed_rows": None}
+        try:
+            with urllib.request.urlopen(METRICS + "/metrics", timeout=2) as r:
+                for line in r.read().decode().splitlines():
+                    key, _, value = line.rpartition(" ")
+                    if key in FIGURES:
+                        row[FIGURES[key]] = float(value)
+        except (OSError, http.client.HTTPException, ValueError):
+            pass
+        row["took"] = time.time() - now
+        fine.append(row)
 
 
 def inspect(what):
@@ -342,17 +374,26 @@ def sample():
 
 
 def throttler():
-    """Once, at THROTTLE_AT or as soon after as all writers have had a write
-    acknowledged."""
-    while THROTTLE and not done.is_set():
-        writing = sum(1 for spans in acked.values() if spans)
-        if time.time() - began >= THROTTLE_AT and writing == TENANTS:
-            throttle["writers_acked_before"] = writing
-            throttle["in_flight_at_start"] = len(in_flight)
-            throttle["started"] = time.time() - began
-            urllib.request.urlopen(urllib.request.Request(f"{CONTROL}/throttle?seconds={THROTTLE}", method="POST"), timeout=10).read()
+    """Once, at THROTTLE_AT or as soon after as all 64 have had a write
+    acknowledged: stop the writes, wait until none is in flight and then PAUSE
+    more, throttle, and let the large batches go."""
+    if not THROTTLE:
+        return
+    while time.time() - began < THROTTLE_AT or sum(1 for spans in acked.values() if spans) < TENANTS:
+        if stop.wait(0.1):
             return
-        done.wait(0.2)
+    pause.set()
+    while len(waiting) < TENANTS or not emb_idle.is_set():
+        if stop.wait(0.05):
+            return
+    if stop.wait(PAUSE):
+        return
+    acked_before.update(last_acked)
+    throttle["started"] = time.time() - began
+    urllib.request.urlopen(urllib.request.Request(f"{CONTROL}/throttle?seconds={THROTTLE}", method="POST"), timeout=10).read()
+    release.set()
+    stop.wait(THROTTLE)
+    over.set()
 
 
 def watch():
@@ -371,7 +412,7 @@ def watch():
 
 began = time.time()
 writers = [threading.Thread(target=writer, args=(n,)) for n in names]
-others = [threading.Thread(target=f) for f in (searcher, embedder, read_cgroup, sample, throttler, watch)]
+others = [threading.Thread(target=f) for f in (searcher, embedder, read_cgroup, sample, figures, throttler, watch)]
 for th in writers + others:
     th.start()
 while time.time() - began < SECONDS and not stop.is_set():
@@ -396,13 +437,16 @@ summary = {
     "cgroup_gap": max((b - a for a, b in zip(times, times[1:])), default=None),
     "last_acked": last_acked,
     "began": began, "took": took, "rows": sum(c for spans in acked.values() for _, c in spans),
-    "batch_bytes": len(batch(1, 0, PER_REQUEST)), "throttle": throttle,
+    "batch_bytes": [len(batch(1, 0, SMALL)), len(batch(1, 0, LARGE))], "throttle": throttle,
+    "readings": len([f for f in fine if f["fast"]]),
+    "reading_took": statistics.median([f["took"] for f in fine if f["fast"]] or [0]),
     "peak_anon": max((s.get("cg_anon", 0) for s in cgroup), default=0),
     "peak_current": max((s.get("cg_current", 0) for s in cgroup), default=0),
     "cgroup_samples": len(cgroup), "statuses": status_counts, "lost": lost,
     "write_p50": pct(latency, .5), "write_p99": pct(latency, .99),
     "last_metrics": samples[-1] if samples else {},
 }
-json.dump({"acked": acked, "refused": refused, "unknown": unknown, "emb": emb, "samples": samples, "cgroup": cgroup}, open(OUT, "w"))
+json.dump({"acked": acked, "refused": refused, "unknown": unknown, "emb": emb, "samples": samples, "cgroup": cgroup,
+           "fine": fine, "large": large, "acked_before": acked_before}, open(OUT, "w"))
 json.dump(summary, open(OUT.removesuffix(".json") + ".sum.json", "w"))
 print("SUMMARY", json.dumps(summary), flush=True)

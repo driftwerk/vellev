@@ -33,6 +33,7 @@ class State:
             self.refused_log = 0
             self.refused_other = 0  # 502s and 503s of our own to other than log puts: must stay 0
             self.first_refused = self.last_refused = None
+            self.tenants_refused = {}  # tenant: when a log put of its was first refused
             self.passed = collections.Counter()
             self.by_key = collections.Counter()  # refusals of a key not yet landed
             self.landed = []  # refusals a key met before a put of it passed
@@ -53,6 +54,8 @@ class State:
             self.by_key[target.partition("?")[0]] += 1
             self.first_refused = self.first_refused or now
             self.last_refused = now
+            # /bucket/tenant/partition/log/NAME.log
+            self.tenants_refused.setdefault(urllib.parse.unquote(target).split("/")[2], now)
             return True
 
     def passed_on(self, method, target, status):
@@ -67,6 +70,7 @@ class State:
         with self.lock:
             return {"windows": self.windows, "refused_log": self.refused_log, "refused_other": self.refused_other,
                     "first_refused": self.first_refused, "last_refused": self.last_refused,
+                    "tenants_refused": self.tenants_refused,
                     "passed": dict(self.passed), "landed_after_refusals": self.landed,
                     "refused_never_landed": len(self.by_key), "upstream_errors": self.upstream_errors,
                     "now": time.time()}

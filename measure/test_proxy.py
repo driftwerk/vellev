@@ -132,6 +132,17 @@ class Through(unittest.TestCase):
         stats = self.ask("GET", "/stats")
         self.assertEqual((stats["upstream_errors"], stats["refused_other"], stats["passed"]), (0, 0, {}))
 
+    def test_each_refused_tenant_is_recorded_with_its_first_refusal(self):
+        self.ask("POST", "/throttle?seconds=30")
+        self.send("PUT", LOG, body=b"q")
+        first = self.ask("GET", "/stats")["tenants_refused"]
+        self.assertEqual(list(first), ["t1"])
+        self.send("PUT", LOG, body=b"q")
+        self.send("PUT", LOG.replace("/t1/", "/t2/"), body=b"q")
+        then = self.ask("GET", "/stats")["tenants_refused"]
+        self.assertEqual((sorted(then), then["t1"]), (["t1", "t2"], first["t1"]))
+        self.assertLessEqual(then["t1"], then["t2"])
+
     def test_nothing_is_refused_without_a_throttle(self):
         self.assertEqual(self.send("PUT", LOG, body=b"q")[0], 200)
         self.assertEqual(self.ask("GET", "/stats")["refused_log"], 0)

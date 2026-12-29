@@ -1,3 +1,3 @@
-# MinIO is now built from source: run 52550245552 could not pull it (DESIGN.md).
+# The second memory run (DESIGN-2.md): the same two builds as the first.
 main=81107d26a79891b528eb3412675892376406722b
 change=dcb956d00cda2cfbf0ff3477c9e64480283d0738
