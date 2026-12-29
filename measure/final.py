@@ -297,12 +297,36 @@ def one_run(number, step, arm, acknowledged, reached):
     died, oom = not running(), killed_for_memory()
     peak = sampler.stop()
     assert sampler.read, f"no memory was sampled from {sampler.path}"
-    # After the peak is read, so that counting is not in it.
-    found = None if died or status != 200 else rows()
-    if not died:
-        sh("docker", "kill", "node")
-
+    # Before the count, so that no sample of it is among the node's figures.
     lines, fields = probed()
+    invalid = None
+    if not died and not came:
+        invalid = "never became ready"
+    elif not died and status != 200:
+        invalid = f"never answered 200, last status {status}"
+    # After the peak is read, so that counting is not in it.
+    counted = not died and invalid is None
+    found = rows() if counted else None
+    died_counting = False
+    if counted:
+        if found is None:
+            # Docker may say a dying node is running for a moment yet.
+            time.sleep(5)
+        gone = not running()
+    if not died:
+        # A node that has died cannot be killed: that must not end the script.
+        sh("docker", "kill", "node", check=False)
+    if counted:
+        # Asked again: it may have been killed for memory as it was looked at.
+        oom = killed_for_memory()
+        died_counting = gone or oom
+    if died:
+        state = "KILLED"
+    elif invalid:
+        state = f"INVALID ({invalid})"
+    else:
+        state = "DIED-WHILE-COUNTING" if died_counting else "survived"
+
     for line in lines:
         print(f"LOG run={number} step={step} arm={arm} {line}")
     opened = next((f for f in fields if "opt.dirty_decay_ms" in f), {})
@@ -318,12 +342,13 @@ def one_run(number, step, arm, acknowledged, reached):
     void = " VOID-ARM-decay-not-0-and-0" if arm == "decay" and decay != ("0", "0") else ""
     line = (f"RESULT job={JOB} try={TRY} run={number}of{len(RUNS)} size_asked={SIZE} size_reached={reached} "
             f"step={step} commit={os.environ.get(step.upper(), '?')} arm={arm} "
-            f"{'KILLED' if died else 'survived'} oom_killed={oom} ready={came} answered_after={answered}s "
+            f"{state} oom_killed={oom} ready={came} answered_after={answered}s "
             f"read_tries={','.join(tries) or '-'} peak_anon={peak}MiB spare={2048 - peak}MiB "
             f"{judge(acknowledged, found)} decay_ms={decay[0]}/{decay[1]} {node} "
             f"marks={','.join(f'{k}:{v}' for k, v in sorted(marks.items())) or '-'}{void}")
     print(line, flush=True)
-    return {"step": step, "arm": arm, "died": died, "line": line, "fields": fields, "marks": marks}
+    return {"step": step, "arm": arm, "died": died, "survived": not died and invalid is None,
+            "line": line, "fields": fields, "marks": marks}
 
 
 def missing_of(run):
@@ -356,9 +381,9 @@ def main():
     results = [one_run(n, step, arm, acknowledged, reached) for n, (step, arm) in enumerate(RUNS, 1)]
     print("\n".join(r["line"] for r in results), flush=True)
     # The plan's kill rule: whoever watches cancels the run and says so.
-    by = {(r["step"], r["arm"]): r["died"] for r in results}
-    for (step, arm), died in by.items():
-        if step == S2 and died and by.get((S1, arm)) is False:
+    by = {(r["step"], r["arm"]): r for r in results}
+    for (step, arm), run in by.items():
+        if step == S2 and run["died"] and (S1, arm) in by and by[(S1, arm)]["survived"]:
             print(f"RESULT ALARM step 2 killed where step 1 survived: job={JOB} try={TRY} arm={arm}", flush=True)
     if JOB == "trial":
         missing = [f"{r['step']}: {m}" for r in results for m in missing_of(r)]
