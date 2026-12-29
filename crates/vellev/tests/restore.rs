@@ -230,3 +230,96 @@ async fn a_restore_is_not_sent_on_while_a_node_of_the_release_before_runs() {
         .await;
     assert_eq!(titles(&holding).await, ["note 1"]);
 }
+
+/// Start `acme`'s shipping again, naming the request `request`.
+async fn restart(served: &Served, request: &str) -> (StatusCode, Value) {
+    served
+        .call_headed(
+            Some(KEY),
+            Method::POST,
+            "/v1/tenants/acme/backups/shipping-restart",
+            Some(json!({})),
+            &[("x-vellev-request", request)],
+        )
+        .await
+}
+
+/// DW-1139: a run stalled with the backup store ahead is started again over
+/// the API, and the same request asked again is answered the same, with
+/// nothing more committed.
+#[tokio::test]
+async fn shipping_is_started_again_over_the_api_and_asked_again_answers_the_same() {
+    const STATUS: &str = "/v1/tenants/acme/backups/status";
+    let cluster = Cluster::new();
+    let backups = memory();
+    let shipping = |settings: vellev_node::Settings| vellev_node::Settings {
+        backups: Some(backups.clone()),
+        backups_scheduled: false,
+        shipping: true,
+        ..settings
+    };
+    let first = cluster.serve_unstarted_with(shipping).await;
+    first.with_notes(supplied()).await;
+    first.put(&object(1), titled(1)).await;
+    first.node.begin_shipping().await.unwrap();
+    first.node.ship_due().await.unwrap();
+    let shipped = first.ok(Method::GET, STATUS, None).await["shipped"]
+        .as_u64()
+        .expect("shipped");
+    first.stop().await;
+
+    // A link past everything committed, as a database put back leaves. A
+    // node looks for one as it first ships a run.
+    let links = backups.list("").await.unwrap();
+    let link = links.iter().find(|file| file.key.ends_with(".link"));
+    let (under, _) = link.expect("a link").key.rsplit_once('/').unwrap();
+    let ahead = shipped + 100;
+    let planted = format!("{under}/{ahead:020}.link");
+    backups
+        .put(&planted, bytes::Bytes::from_static(b"ahead"))
+        .await
+        .unwrap();
+    let served = cluster.serve_unstarted_with(shipping).await;
+    served.put(&object(2), titled(2)).await;
+    served.node.ship_due().await.unwrap();
+    let status = served.ok(Method::GET, STATUS, None).await;
+    let why = status["stalled"].as_str().unwrap_or_default();
+    assert!(why.starts_with("T8: "), "{status}");
+
+    let request = vellev_core::RequestId::generate().to_string();
+    let (status, made) = restart(&served, &request).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(made.as_object().map(|fields| fields.len()), Some(2));
+    assert_eq!(made["shared"], json!(shipped), "{made}");
+    assert!(made["base"].as_u64() > Some(ahead), "{made}");
+    let committed = served.ok(Method::GET, STATUS, None).await["committed"].clone();
+    let (status, again) = restart(&served, &request).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again, made);
+    let after = served.ok(Method::GET, STATUS, None).await;
+    assert_eq!(after["committed"], committed, "{after}");
+    assert!(after["stalled"].is_null(), "{after}");
+}
+
+/// DW-1139: starting shipping again commits a restore, so it is not sent on
+/// to the holder while a node of protocol 3 runs: the holder may be it.
+#[tokio::test]
+async fn starting_shipping_again_is_not_sent_on_while_a_node_of_protocol_3_runs() {
+    let cluster = Cluster::new();
+    let (holding, other) = (cluster.serve().await, cluster.serve().await);
+    holding.with_notes(supplied()).await;
+    holding.put(&object(1), titled(1)).await;
+    let old = vellev_core::NodeId::generate("old");
+    // Written as a number: this protocol must stay past it.
+    let before = vellev_storage::coordinator::Versions {
+        format: 1,
+        protocol: 3,
+    };
+    cluster.coordinator().announce(&old, before).await.unwrap();
+
+    let (status, body) = other
+        .post("/v1/tenants/acme/backups/shipping-restart", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.to_string().contains("old-"), "names the node: {body}");
+}

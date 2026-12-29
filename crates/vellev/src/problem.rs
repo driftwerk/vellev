@@ -83,6 +83,14 @@ impl ApiError {
         }
     }
 
+    /// This failure, with `wait` to wait where it has none of its own.
+    pub(crate) fn or_after(self, wait: std::time::Duration) -> Self {
+        Self {
+            retry_after: self.retry_after.or(Some(wait)),
+            ..self
+        }
+    }
+
     /// A request that is invalid in a way HTTP has its own status for.
     pub fn refused(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
@@ -283,9 +291,13 @@ impl From<NodeError> for ApiError {
             NodeError::BackingUp(_)
             | NodeError::Restoring(_)
             | NodeError::NotLost(_)
+            | NodeError::NotRestartable(_)
             | NodeError::Keyed(_) => Self::new(Code::Conflict, error.to_string()),
             NodeError::Purging { wait, .. } => {
                 Self::new(Code::Purging, error.to_string()).after(wait)
+            }
+            NodeError::Opening { wait, .. } | NodeError::CopyHeld { wait, .. } => {
+                Self::unavailable(error.to_string()).after(wait)
             }
             NodeError::Reused { .. } => {
                 Self::refused(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
@@ -311,11 +323,12 @@ impl From<NodeError> for ApiError {
             }
             NodeError::Limited { wait, .. }
             | NodeError::Backlogged { wait, .. }
-            | NodeError::Full { wait, .. } => Self {
+            | NodeError::Full { wait, .. }
+            | NodeError::OwnWrites { wait, .. } => Self {
                 retry_after: Some(wait),
                 ..Self::new(Code::Limited, error.to_string())
             },
-            NodeError::Opening { wait, .. } => Self::unavailable(error.to_string()).after(wait),
+            NodeError::OverCapacity { .. } => Self::new(Code::OverCapacity, error.to_string()),
             NodeError::TooLarge { limit, .. } => {
                 let message = error.to_string();
                 let mut error = Self::new(Code::TooLarge, message);
@@ -387,6 +400,7 @@ mod tests {
         let refused = NodeError::Full {
             tenant: TenantId::new("code").unwrap(),
             wait: std::time::Duration::from_secs(1),
+            why: "the node has no memory for more writes now",
         };
         let ApiError {
             status,

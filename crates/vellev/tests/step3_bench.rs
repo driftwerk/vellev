@@ -32,7 +32,7 @@ use object_store::local::LocalFileSystem;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use vellev::server::{App, Limits};
-use vellev_bench::fixture::{Fixture, Row};
+use vellev_bench::fixture::{Fixture, Row, DIMENSIONS};
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
     ObjectId, Property, TenantId,
@@ -133,6 +133,7 @@ fn every_arm_is_a_pool_a_node_could_run() {
 struct Bench {
     arm: Arm,
     fixture: PathBuf,
+    dimensions: usize,
     out: PathBuf,
     data: PathBuf,
     soak: Duration,
@@ -173,9 +174,11 @@ impl Bench {
         let path = |name: &str| {
             PathBuf::from(std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set")))
         };
+        let fixture = path("STEP3_FIXTURE");
         Bench {
             arm: Arm::named(&std::env::var("STEP3_ARM").expect("STEP3_ARM must be set")),
-            fixture: path("STEP3_FIXTURE"),
+            dimensions: Fixture::at(&fixture).expect("the fixture").dimensions(),
+            fixture,
             out: path("STEP3_OUT"),
             data: path("STEP3_DATA"),
             soak: Duration::from_secs(env("STEP3_SOAK_SECS", 1_800)),
@@ -203,6 +206,7 @@ impl Bench {
     fn is_measurement(&self) -> bool {
         self.soak >= Duration::from_secs(1_800)
             && self.scale == 1.0
+            && self.dimensions == DIMENSIONS
             && self.rows_a_second == 1_000
             && self.readers == 2 * self.threads
             && self.flush_rows == 10_000
@@ -223,7 +227,7 @@ impl Bench {
             "threads": self.threads, "flush_rows": self.flush_rows, "scale": self.scale,
             "budget_share": self.budget_share, "active": self.active,
             "rotate_s": self.rotate.as_secs(), "window_s": self.window.as_secs(),
-            "as_image": self.as_image, "seed": self.seed,
+            "as_image": self.as_image, "seed": self.seed, "dimensions": self.dimensions,
         })
     }
 
@@ -233,6 +237,7 @@ impl Bench {
         Bench {
             arm: Arm::B,
             fixture: PathBuf::new(),
+            dimensions: DIMENSIONS,
             out: PathBuf::new(),
             data: PathBuf::new(),
             soak: Duration::from_secs(1_800),
@@ -263,7 +268,8 @@ impl Bench {
 fn a_run_off_any_workload_value_is_a_smoke() {
     assert!(Bench::measured().is_measurement());
     type Moving = fn(&mut Bench);
-    let moved: [(&str, Moving); 9] = [
+    let moved: [(&str, Moving); 10] = [
+        ("dimensions", |b| b.dimensions = 1024),
         ("soak", |b| b.soak = Duration::from_secs(1_799)),
         ("scale", |b| b.scale = 0.5),
         ("rate", |b| b.rows_a_second = 999),

@@ -155,44 +155,29 @@ impl<'a> Draft<'a> {
     }
 
     /// About how many bytes the rows the ops write take in memory until
-    /// they are flushed, a code for each vector among them.
-    pub(crate) fn held_bytes(&self) -> usize {
-        // As they were before the batch, and then as it declares them: a
-        // collection dropped later in it still holds the rows written first.
-        let mut dimensions: HashMap<CollectionId, usize> = HashMap::new();
-        let before = self.state.catalog();
-        // Rows still waiting for a vector, by collection, and what each is
-        // counted as taking for it.
-        let mut waiting: HashMap<CollectionId, usize> = HashMap::new();
-        let mut total = 0;
-        for op in &self.pending.ops {
-            match op {
-                Op::CreateCollection { id, schema } => {
-                    dimensions.insert(*id, schema.embedding.dimensions as usize);
-                }
-                Op::Upsert { collection, object } => {
-                    let declared = dimensions.get(collection).copied().unwrap_or_else(|| {
-                        before
-                            .schema(*collection)
-                            .map_or(0, |schema| schema.embedding.dimensions as usize)
-                    });
-                    // One still to be given its vector is held with it.
+    /// they are flushed, a code for each vector among them. Those of
+    /// `wanted`, as [`Self::wanted`] says, are held with the vector to be
+    /// made for them: no other row without one is ever given it.
+    pub(crate) fn held_bytes(&self, wanted: &[Wanted]) -> usize {
+        let made: HashMap<usize, usize> = wanted
+            .iter()
+            .map(|wanted| (wanted.op, wanted.embedding.dimensions as usize))
+            .collect();
+        self.pending
+            .ops
+            .iter()
+            .enumerate()
+            .filter_map(|(at, op)| match op {
+                Op::Upsert { object, .. } => {
                     let (dimensions, unmade) = match &object.vector {
                         Some(vector) => (vector.len(), 0),
-                        None => (declared, declared * 4),
+                        None => made.get(&at).map_or((0, 0), |&made| (made, made * 4)),
                     };
-                    *waiting.entry(*collection).or_default() +=
-                        unmade + if unmade > 0 { dimensions / 4 } else { 0 };
-                    total += object_bytes(object) + unmade + dimensions / 4;
+                    Some(object_bytes(object) + unmade + dimensions / 4)
                 }
-                // Dropped, they are never given one.
-                Op::DropCollection { collection } => {
-                    total -= waiting.remove(collection).unwrap_or(0);
-                }
-                _ => {}
-            }
-        }
-        total
+                _ => None,
+            })
+            .sum()
     }
 
     /// The ops to log, and the objects they leave still to be given a
@@ -200,13 +185,20 @@ impl<'a> Draft<'a> {
     /// batch that first left it with the text it ends with and no vector:
     /// a later batch that only changed something else is not to blame.
     pub fn finish(self) -> (Vec<Op>, Vec<Wanted>) {
+        let wanted = self.wanted();
+        (self.pending.ops, wanted)
+    }
+
+    /// The objects the ops leave still to be given a vector: see
+    /// [`Self::finish`].
+    pub(crate) fn wanted(&self) -> Vec<Wanted> {
         let Pending {
             catalog,
             ops,
             ends,
             texts,
             ..
-        } = self.pending;
+        } = &self.pending;
         let mut wanting: HashMap<RowKey, Wanted> = HashMap::new();
         for (op, written) in ops.iter().enumerate() {
             let batch = ends.partition_point(|end| *end <= op);
@@ -254,7 +246,7 @@ impl<'a> Draft<'a> {
         }
         let mut wanted: Vec<Wanted> = wanting.into_values().collect();
         wanted.sort_unstable_by_key(|wanted| wanted.op);
-        (ops, wanted)
+        wanted
     }
 }
 

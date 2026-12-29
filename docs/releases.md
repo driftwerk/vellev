@@ -57,8 +57,8 @@ on one of 4. A segment is stored once what is replayed comes to a lot with
 more log still to apply, and such an open needs uploads: while the store
 refuses them, writes to the tenant are unavailable until they work again,
 and reads are answered from a read copy, which holds the whole backlog in
-memory (DW-1214). A read that finds no copy loads one; if the tenant's
-open for writes is still under way, it waits for that to end first.
+memory (DW-1214), except while a try at the open is under way: see below.
+Each try lets the copy go and the next read loads it again.
 Nothing is lost. A tenant with less waiting, or past that only by the last
 few logs applied together (up to 16), stores nothing as it opens, and
 opens as before. No size is a clean limit on memory. On 2 GiB nodes
@@ -66,11 +66,49 @@ running the code before this change, with a write as the first request
 after each restart: 62 MiB waiting, no kill seen in 9 restarts (peak up to
 1,504 MiB); 95 MiB, one of 9 restarts killed, at 1,988 MiB; 125 MiB in 16
 small writes, 9 of 9 up (peak up to 1,536 MiB), while one write of 125 MiB
-was killed three times. A read followed by a write can still get such
-a node killed (DW-1214). A start can also be killed near the final commit
+was killed three times. A read alone, or a read followed by a write, can
+still get such a node killed (DW-1214). A start can also be killed near the final commit
 and come up on the next one: seen once, at 1,908 MiB, with the cause
 suspected and not measured. One write large enough is never split, and can
 kill the node on every restart.
+
+While a node loads a tenant it opens to write to it, it keeps no copy of
+that tenant for reads, so that the unflushed rows are not in memory twice.
+An open given up as stalled can still hold memory for a while, beside a copy
+loaded after it.
+Reads of the tenant on that node wait for the writer; before, a copy
+opened earlier answered them. A read that has waited 25 s gets `503
+unavailable` with `Retry-After: 15`, which the Rust client waits and
+retries; a caller with no retries, or with a time limit under 25 s, gets
+an error where it used to get an answer. The open first waits for
+requests still using the copy, and for a copy still being loaded: after
+15 s it gives up, having replayed nothing, and the write gets a 503 to be
+sent again (`vellev_opens_given_up_for_a_copy_total` counts these). It
+does not wait for a small copy that is up to date, one under 1/64 of the
+node's memory limit at the default unflushed bound, or under 32 MiB on a
+node with no bound. A text search holds no copy while its text is
+embedded. Before all that, while the open sizes what there is to replay and
+waits its turn, the node opens no new copy of the tenant: one already open
+goes on answering, and a read of a tenant with none waits for the writer,
+for the same 25 s a try. That wait for the copy comes once the open has
+its place among the node's opens, so one slow copy keeps that place, and
+the memory set aside for the open, for up to 15 s a try: the single place
+where more than 16 MiB waits to be replayed, one of four otherwise. After
+giving up, new reads of the tenant on the
+node are held off for 15 s more, and take no copy, so that the next try
+finds it free once the reads already running end. A read held off waits 25
+s at most and then gets `503 unavailable` with `Retry-After: 15`, also
+where reads are held off longer: the Rust client retries it, and a caller
+with no retries gets the error. Tries that keep giving up hold reads off
+for 60 s at most from the first; for the next 30 s a try that finds the
+copy in use looks for it for 200 ms and gives up with what is left of the
+30 s as its `Retry-After`, and one that comes within 1 s of such a look is
+refused at once, with `Retry-After: 5`, and holds no read off. A read that
+runs longer than the write's tries last still has the write fail, with
+nothing written, until it ends. Once the 30 s are over, tries that keep
+giving up can hold reads off for another 60 s. A read that waits twice, as
+a text search can, may be counted twice in
+`vellev_reads_waited_for_writer_total`.
 
 A node that is killed while it builds those lots leaves what it stored, which
 is deleted only after a later commit. So that a node killed again and again
@@ -87,6 +125,48 @@ scraped, so the warning is the reliable sign. If such a node opens the tenant
 and stays up, there is nothing to do: lots are tried again after the tenant's
 next commit. If it is killed, start it with more memory. Waiting a day has lots
 tried again, and does not help a node too small to finish.
+
+A node now refuses writes it used to take. One write holding more than a
+sixteenth of the node's memory is refused with 413 `too_large`, and one that
+would take a tenant's data past its share of the node with 507
+`over_capacity`, a new code that a client of 0.1 reads as unknown. A write
+refused with 413 can be sent as smaller batches. That does not help a tenant
+refused with 507, which is over its share: delete rows, or use a node with more
+memory. The cap on one write, 128 MiB on a node of 2 GiB, is not shown to be
+safe: a write under it may still get a node killed as it restarts.
+
+A tenant's share is `VELLEV_TENANT_MEMORY_PERCENT` of the cgroup's
+`memory.max`, 25 unless set; 0 turns it off. **A tenant already over its share
+when the node is upgraded is refused writes that add to it from then on**:
+delete rows, raise the share, or give the node more memory. A write that only
+changes rows there are, taking no more between them than they did, is taken a
+twelfth past it. A tenant further past than that is refused every write that
+adds anything, one that makes a row smaller among them, as the old row stays
+until a merge leaves it out: delete rows first. Deletes, and writes that change
+nothing, are not refused for the share. New counters: `vellev_writes_over_capacity_total`,
+`vellev_writes_held_for_own_writes_total`,
+`vellev_writes_held_for_dead_rows_total`,
+`vellev_writes_held_at_memory_line_total` (those of the writes held for memory
+that were refused at the whole node's line),
+`vellev_writes_held_for_vectors_total`,
+`vellev_writes_held_for_unflushable_total` and
+`vellev_writes_never_fitting_total`.
+
+**The share limits one tenant's size. It is not a promise that a node can
+always be restarted.** It was measured with one tenant, of one layout of
+segments, on a node of 2 GiB. Two large tenants opening together are not
+measured, and that the same percentage holds on a larger node is assumed. A
+tenant already over its share is not helped by it: in our measurement a node
+of 2 GiB was killed while opening one holding 904 MiB, with nothing waiting to
+be saved, on 6 of 6 first starts. No rows were lost, and a node of 8 GiB
+opened a tenant of 1,094 MiB.
+Earlier releases have no limit on how much one tenant holds in total.
+
+**Nor does the share count a read copy of the tenant.** A node opening a tenant
+to write to it lets go of that copy first, so that the two are not in memory
+together, unless the copy is small and up to date, as described above. An open
+given up as stalled can still hold memory for a while
+(`vellev_opens_abandoned_bytes`).
 
 A node no longer opens every tenant with a backlog of log at once. It first
 sizes what each has to replay, four tenants at a time. A tenant with nothing
@@ -106,10 +186,8 @@ tried again when next asked for. Should work of it that cannot be stopped
 leave no room, tenants with a backlog are refused until it ends; see
 `vellev_opens_abandoned_bytes`.
 
-This keeps a node from being killed for opening many backlogs together only
-where the tenants it has loaded come to 1,229 MiB or less, the backlog
-counted. Above that no claim is made. Small opens do not limit what is
-loaded, and neither do tenants already open.
+Taking turns does not make sure that a node is not killed as it opens: small
+opens do not limit what is loaded, and neither do tenants already open.
 
 The workspace's version is 0.2.0 from the change that added what follows
 on restores, deletes and reads. Upgrade every node before asking for a
@@ -465,10 +543,11 @@ whole (write beside it and rename), so that none is read half-written.
   outside the node and sending the vectors.
 - **A text is cut to 51,200 characters before a local model is given
   it.** No model here reads more than 512 tokens of a text, so most
-  vectors are unchanged. One can differ where much of the text before
-  the cut is what a tokenizer makes one token of or none: unbroken runs
-  of more than a hundred letters and digits, such as long hex, white
-  space, control characters and characters of no width. A
+  vectors are unchanged. One can differ only where the text before the
+  cut, short of any word the cut splits, comes to fewer than 512 tokens,
+  as where much of it is what a tokenizer makes one token of or none:
+  unbroken runs of more than a hundred letters and digits, such as long
+  hex, white space, control characters and characters of no width. A
   text-embeddings-inference server is given the whole text, so of such a
   text it reads further than a local model does.
 - **Bedrock calls are the node's**, ten in all, shared among the regions

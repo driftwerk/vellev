@@ -367,6 +367,22 @@ mod tests {
     }
 
     #[test]
+    fn each_summary_is_headed_with_the_size_searched() {
+        let size = Size {
+            rows: 10,
+            dimensions: 1024,
+        };
+        let out = summary(&[], &[], &[], &[], &gate(&[], &[], vec![]), size, "");
+        let heading = "# vellev against Weaviate, 10 rows at 1024 dimensions\n";
+        assert!(out.starts_with(heading), "{out}");
+        let one = alone("vellev", size);
+        assert!(
+            one.starts_with("# vellev alone, 10 rows at 1024 dimensions\n"),
+            "{one}"
+        );
+    }
+
+    #[test]
     fn keyword_latency_has_a_row_for_each_engine_and_case() {
         let r = |v| Repeated {
             median: v,
@@ -381,28 +397,18 @@ mod tests {
             refused: 0,
         }];
         let gate = gate(&[], &[], vec![]);
+        let size = Size {
+            rows: 10,
+            dimensions: 1024,
+        };
         let out = summary(
             &[],
             &[],
             &[("vellev", &points[..]), ("weaviate", &points[..])],
             &[],
             &gate,
-            Size {
-                rows: 10,
-                dimensions: 1024,
-            },
+            size,
             "",
-        );
-        let heading = "# vellev against Weaviate, 10 rows at 1024 dimensions\n";
-        assert!(out.starts_with(heading), "{out}");
-        let size = Size {
-            rows: 10,
-            dimensions: 1024,
-        };
-        let one = alone("vellev", size);
-        assert!(
-            one.starts_with("# vellev alone, 10 rows at 1024 dimensions\n"),
-            "{one}"
         );
         for engine in ["vellev", "weaviate"] {
             let row = format!("| {engine} | mid | 7.5 | 1.00 | 2.00 (2.00–2.00) |");
