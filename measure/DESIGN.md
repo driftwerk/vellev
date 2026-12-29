@@ -24,6 +24,16 @@ and searches run at 5 a second. 150 s of load. At 60 s, or as soon after as all
 
 Each arm is one job of at most 60 minutes.
 
+MinIO is built once per run from github.com/minio/minio at commit
+`07c3a429bfed433e49018cb0f78a52145d4bedeb` (tag
+`RELEASE.2025-09-07T16-13-09Z`), in the official `golang:1.24` image with CGO
+off and Go's checksum check on, and put in a small image on the pinned Python
+base. The reason: its image can no longer be pulled from quay.io or Docker Hub.
+Postgres and Python are pinned by digest.
+
+Run 52550245552 stopped in setup, when the MinIO image could not be pulled. It
+has no result: nothing was measured.
+
 ## Memory
 
 Held against the line: the peak of the cgroup's `memory.stat` `anon`, read from

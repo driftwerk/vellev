@@ -41,9 +41,49 @@ jobs:
           path: ${{ runner.temp }}/${{ matrix.name }}.tar.gz
           retention-days: 3
 
+  # MinIO from source: its image can no longer be pulled (DESIGN.md).
+  minio:
+    name: Build MinIO
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Build
+        run: |
+          set -euo pipefail
+          tag=RELEASE.2025-09-07T16-13-09Z
+          commit=07c3a429bfed433e49018cb0f78a52145d4bedeb
+          git init -q src
+          git -C src fetch -q --depth 1 https://github.com/minio/minio "refs/tags/$tag"
+          [ "$(git -C src rev-parse 'FETCH_HEAD^{commit}')" = "$commit" ]
+          git -C src checkout -q "$commit"
+          mkdir image
+          # Go's checksum check is on by default and nothing here turns it off.
+          docker run --rm -v "$PWD/src:/src" -v "$PWD/image:/out" -w /src -e CGO_ENABLED=0 golang:1.24 bash -c '
+            set -euo pipefail
+            git config --global --add safe.directory /src
+            go version
+            go env GOSUMDB GONOSUMDB GOFLAGS
+            [ "$(go env GOSUMDB)" = sum.golang.org ]
+            ldflags=$(MINIO_RELEASE=RELEASE go run buildscripts/gen-ldflags.go 2025-09-07T16:13:09Z)
+            go build -tags kqueue -trimpath -ldflags "$ldflags" -o /out/minio .
+          '
+          docker image inspect -f 'Go image: {{index .RepoDigests 0}}' golang:1.24
+          printf '%s\n' \
+            'FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f' \
+            'COPY minio /usr/bin/minio' \
+            'ENTRYPOINT ["/usr/bin/minio"]' > image/Dockerfile
+          docker build -q -t vellev-minio:built image
+          docker run --rm vellev-minio:built --version
+          docker save vellev-minio:built | gzip -1 > "$RUNNER_TEMP/minio.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-minio
+          path: ${{ runner.temp }}/minio.tar.gz
+          retention-days: 3
+
   check:
     name: The harness can fail
-    needs: build
+    needs: [build, minio]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
