@@ -1,0 +1,28 @@
+name: Scratch drop order
+
+# DO NOT MERGE. The drop order in `blocking_held` is reversed on this branch,
+# so the test run here is expected to fail with "the tracker went first".
+
+on:
+  push:
+    branches: [scratch/dw-1214-drop-order]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+
+jobs:
+  drop-order:
+    name: Reversed drop order
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          cargo test --locked -p vellev-storage --lib \
+            what_held_work_made_is_dropped_before_the_tracker -- --nocapture

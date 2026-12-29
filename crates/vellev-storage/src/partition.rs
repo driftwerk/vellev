@@ -2149,7 +2149,9 @@ async fn blocking_held<T: Send + 'static>(
     whole: Option<crate::freed::Whole>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<(T, Option<crate::freed::Whole>)> {
-    blocking(move || (work(), whole)).await
+    // DO NOT MERGE: the drop order reversed, to see the test fail.
+    let (whole, made) = blocking(move || (whole, work())).await?;
+    Ok((made, whole))
 }
 
 /// Run `work` off the async threads without waiting for a turn: for what
