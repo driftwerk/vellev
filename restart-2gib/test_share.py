@@ -1,5 +1,7 @@
 """How share.py scores a start. No node, no docker: python3 -B test_share.py"""
+import json
 import os
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -225,7 +227,8 @@ class Speed(unittest.TestCase):
         self.assertEqual(rules.speed_runner([1.0] * 10 + [3.0] * 2), "passes")
         self.assertEqual(rules.speed_runner([1.0] * 9 + [3.0] * 3), "no result")
         self.assertEqual(rules.speed_runner([1.0] * 2 + [1.2] * 10), "too slow")
-        self.assertEqual(rules.speed_runner([1.0] * 11), "no result")
+        self.assertEqual(rules.speed_runner([1.0] * 11), "not measured")
+        self.assertEqual(rules.speed_runner([]), "not measured")
 
     def test_both_runners_must_pass(self):
         self.assertTrue(rules.speed_verdict({1: [1.0] * 12, 2: [1.1] * 12}).startswith("choice II"))
@@ -254,7 +257,37 @@ class Speed(unittest.TestCase):
             self.assertIsNotNone(speed.wrong_allocator(kind, log), (kind, log))
 
 
+    def test_imports_as_its_job_runs_it(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        code = "import sys; sys.path.insert(0, sys.argv[1]); sys.argv = ['speed.py', '1']; import speed"
+        got = subprocess.run([sys.executable, "-B", "-c", code, here], capture_output=True, text=True,
+                             env={**os.environ, "TEST": "speed"})
+        self.assertEqual(got.returncode, 0, got.stderr)
+
+    def test_a_real_body(self):
+        changes = json.loads(speed.body(1))["changes"]
+        self.assertEqual(len(changes), speed.WRITE_ROWS)
+        self.assertEqual(changes[0]["id"], share.row_id(speed.TENANT, speed.WRITE_ROWS))
+
+    def test_a_slow_warm_up_stops_the_job(self):
+        for seconds, stops in ((120, False), (121, True)):
+            with mock.patch.object(speed.time, "time", side_effect=[0, seconds]), \
+                    mock.patch.object(speed, "say") as say, mock.patch.object(share, "void") as void:
+                speed.warm_up([], lambda *a: None)
+            self.assertEqual(void.called, stops, seconds)
+            self.assertIn(f"seconds={seconds}.0", say.call_args.args[0])
+
+
 class Logs(unittest.TestCase):
+    def test_both_log_formats(self):
+        said = 'JUDGE {"test": "speed", "job": 1, "pair": 1, "ratio": 1.0}'
+        for before in ("", "\ufeff2026-01-01T00:00:00.0Z ", "speed, job 1\tTest\t2026-01-01T00:00:00.0Z ",
+                       "speed, job 1\tTest\t\ufeff2026-01-01T00:00:00.0Z "):
+            self.assertIsNotNone(rules.JUDGE.match(before + said), before)
+        lines = ["speed, job %d\tTest\t2026-01-01T00:00:00.0Z " % job + said.replace('"job": 1', '"job": %d' % job)
+                 for job in (1, 2) for _ in range(12)]
+        self.assertTrue(rules.judged(lines)["C write speed"].startswith("choice II"))
+
     def test_the_lines_are_read(self):
         lines = ['2026-01-01T00:00:00.0Z JUDGE {"test": "drain", "job": %d, "start": %d, "kind": "time", "value": 1}'
                  % key for key in EVERY]
@@ -270,7 +303,7 @@ class Tests(unittest.TestCase):
     def test_together_sends_both_and_reads_only_b(self):
         read = mock.Mock(return_value=(True, "read"))
         with mock.patch.object(share, "read_both", read), mock.patch.object(share, "say"):
-            ok, said = share.together({"b": 1}, "ledger", lambda: (True, "written"))
+            ok, said = share.together({"b": 1}, "ledger", lambda: (True, "written"), [])
         self.assertTrue(ok)
         self.assertEqual(read.call_args.args[2], ("b",))
 
@@ -280,6 +313,25 @@ class Tests(unittest.TestCase):
         self.assertEqual(got[0], "over")
         self.assertEqual(create.call_args.kwargs["extra"], [share.ALLOCATOR, share.NO_MERGES])
         self.assertTrue(any(line.startswith("JUDGE") and '"over"' in line for line in said))
+
+    def test_together_needs_200_on_the_first_try_of_both(self):
+        for write, read, measured in (("200@0.1s", "b: 200@0.1s", True),
+                                      ("503@0.1s, 200@1.2s", "b: 200@0.1s", False),
+                                      ("200@0.1s", "b: 503@0.1s, 200@1.2s", False)):
+            first = []
+            with mock.patch.object(share, "read_both", lambda *a: (True, read)), mock.patch.object(share, "say"):
+                share.together({}, None, lambda: (True, write), first)
+            self.assertEqual(first, [measured], (write, read))
+
+    def test_together_scores_by_the_first_try(self):
+        for first, anon, score in ((True, 1000, "measured"), (False, 1000, "not measured"), (False, 1800, "over")):
+            def stood(ids, ledger, write, told):
+                told.append(first)
+                return True, "both"
+
+            with mock.patch.object(share, "TEST", "together"), mock.patch.object(share, "together", stood):
+                got, _, _ = OneStart.start(self, anon_mib=anon)
+            self.assertEqual(got[0], score, (first, anon))
 
     def test_drain_runs_with_merges_and_prints_its_line(self):
         with mock.patch.object(share, "TEST", "drain"):

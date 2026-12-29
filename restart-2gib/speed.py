@@ -4,7 +4,8 @@ no restart backlog. The rule is in rules.py.
 speed.py JOB    (image tagged vellev:build; the settings are test values)
 
 Each round is a fresh node at 2 GiB and an empty database, and 40 writes of 1,000
-rows, one after another, timed until nothing waits and no tenant is unsettled.
+rows, one after another, timed until nothing waits and no tenant is unsettled. A
+first round is not counted: if it takes over 120 s, set-up and all, the job stops.
 """
 import json
 import os
@@ -22,6 +23,8 @@ sys.argv = ARGS
 
 WRITES, WRITE_ROWS, FLUSH_ROWS = 40, 1_000, 5_000
 ROUND_WITHIN, AGAIN_AFTER = 600, 0.2
+WARMUP_WITHIN = 120
+TENANT = "a"  # one of share.TENANTS
 KINDS = {"normal": "_RJEM_MALLOC_CONF=confirm_conf:true", "decay0": share.ALLOCATOR}
 
 
@@ -48,6 +51,11 @@ def wrong_allocator(kind, log):
     return None
 
 
+def body(i):
+    """The i-th write of a round."""
+    return share.docs_write(TENANT, i * WRITE_ROWS, WRITE_ROWS)[0]
+
+
 def one_round(kind, name, bodies):
     """Seconds the writes took on a fresh node of `kind`, and how many were refused."""
     sh("docker", "rm", "-f", "node", check=False)
@@ -62,12 +70,12 @@ def one_round(kind, name, bodies):
     wrong = wrong_allocator(kind, share.whole_log())
     if wrong:
         share.void(f"round {name}: {wrong}")
-    share.tenant("s")
-    share.collection("s", "docs", share.STUB)
+    share.tenant(TENANT)
+    share.collection(TENANT, "docs", share.STUB)
     refused, began = 0, time.time()
     for body in bodies:
         while True:
-            status, said, _ = share.post("s", body)
+            status, said, _ = share.post(TENANT, body)
             if status == 200:
                 break
             if status not in (429, 503) or time.time() - began > ROUND_WITHIN:
@@ -94,6 +102,17 @@ def pairs(bodies, run=one_round):
     return ratios
 
 
+def warm_up(bodies, run=one_round):
+    """The round that is not counted, timed whole: the job stops if rounds this
+    long would not fit it."""
+    began = time.time()
+    run("normal", "warm-up, not counted", bodies)  # the stub works out its vectors once
+    took = time.time() - began
+    say(f"WARMUP seconds={took:.1f}, set-up included; the most allowed is {WARMUP_WITHIN}")
+    if took > WARMUP_WITHIN:
+        share.void(f"the warm-up round took {took:.1f} s, over {WARMUP_WITHIN}")
+
+
 def main():
     built = os.environ.get("BUILT_SHA")
     say(f"BUILD {built}, image {sh('docker', 'image', 'inspect', '-f', '{{.Id}}', 'vellev:build').strip()}")
@@ -101,8 +120,8 @@ def main():
         share.void(f"the built commit is {built}, not {share.BUILD}")
     share.stub_answers()
     share.volumes("models")
-    bodies = [share.docs_write("s", i * WRITE_ROWS, WRITE_ROWS)[0] for i in range(WRITES)]
-    one_round("normal", "warm-up, not counted", bodies)  # the stub works out its vectors once
+    bodies = [body(i) for i in range(WRITES)]
+    warm_up(bodies)
     ratios = pairs(bodies)
     say(f"DONE speed job {JOB}: this runner {rules.speed_runner(ratios)}; "
         f"ratios sorted {[round(r, 3) for r in sorted(ratios)]}")

@@ -36,7 +36,7 @@ NO_MERGES = "VELLEV_MERGE_BUILD_BYTES=1"
 # must read 0 for a start to be measured, the last says whether a was let go.
 MERGE_FIGURES = ("vellev_merge_build_largest_bytes", "vellev_merges_ended_total", "vellev_tenants_let_go_total")
 TEST = os.environ.get("TEST", "")
-assert TEST in ("", "drain", "together")
+assert TEST in ("", "drain", "together", "speed")  # speed.py imports this file
 DRAINING, DRAIN_EVERY = "vellev_merge_draining_bytes", 0.1
 # Printed after each step, for information: no score reads them.
 TOLD = ("vellev_allocator_allocated_bytes", "vellev_allocator_resident_bytes", "vellev_local_models_loaded")
@@ -956,8 +956,9 @@ def text_write(n, ledger, maybe):
     return ok, ", ".join(tries)
 
 
-def together(ids, ledger, write):
-    """The write to a and the read of b, sent at the same moment."""
+def together(ids, ledger, write, first):
+    """The write to a and the read of b, sent at the same moment. `first` is told
+    whether each got 200 on its first try."""
     barrier, sent = threading.Barrier(2), {}
 
     def one(name, step):
@@ -970,6 +971,7 @@ def together(ids, ledger, write):
         read = pool.submit(one, "read", lambda: read_both(ids, ledger, ("b",)))
         (write_ok, write_said), (read_ok, read_said) = written.result(), read.result()
     say(f"TOGETHER sent {abs(sent['write'] - sent['read']) * 1000:.1f} ms apart")
+    first.append(write_said.startswith("200@") and read_said.startswith("b: 200@"))
     return write_ok and read_ok, f"write: {write_said}; read {read_said}"
 
 
@@ -1281,8 +1283,9 @@ def one_start(n, fill_ledger, backlog, outside):
     reads = ("read", lambda: read_both(ids, ledger))
     write = ("text write", lambda: text_write(n, ledger, maybe))
     steps = [reads, write, ("read again", reads[1])] if CELL == "R" else [write, reads]
+    first_try = []
     if TEST == "together":
-        steps = [("write and read together", lambda: together(ids, ledger, write[1]))]
+        steps = [("write and read together", lambda: together(ids, ledger, write[1], first_try))]
     readings, answered, wrong_content, draining = [], 0, False, None
     for name, step in steps:
         if failures:
@@ -1346,6 +1349,8 @@ def one_start(n, fill_ledger, backlog, outside):
     let_go = a_let_go(log, readings)
     if TEST == "together" and (killed or sampler.anon >> 20 > ANON_LINE_MIB):
         score = "over"  # whatever else the start shows
+    elif TEST == "together" and score == "measured" and first_try != [True]:
+        score, why = "not measured", "the write and the read did not each get 200 on their first try"
     if TEST == "together":
         say("JUDGE " + json.dumps({"test": TEST, "job": JOB, "start": n, "score": score, "lost": lost}))
     if TEST == "drain":

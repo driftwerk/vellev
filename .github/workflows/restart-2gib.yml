@@ -95,5 +95,5 @@ jobs:
           # No job is green without its own last word, however it ended.
           if [ "$TEST" != speed ] && ! grep -q '^STATE OK' share.out; then status=1; fi
           if ! grep -q "$want" share.out; then status=1; fi
-          { echo '```'; grep -E '^(PROOF|MODEL|STATE|JUDGE|DRAIN|TOGETHER|SPEED|DONE|LETGO|RESULT|TALLY|PASS|FAIL|VOID|FINDING|MEMORY|CHECK|SAMPLES|WRONG)' share.out || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '```'; grep -E '^(PROOF|MODEL|STATE|JUDGE|DRAIN|TOGETHER|WARMUP|SPEED|DONE|LETGO|RESULT|TALLY|PASS|FAIL|VOID|FINDING|MEMORY|CHECK|SAMPLES|WRONG)' share.out || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status

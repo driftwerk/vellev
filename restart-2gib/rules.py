@@ -75,7 +75,7 @@ def together_verdict(starts):
 def speed_runner(ratios):
     """One runner's pairs, each the decay-0 time over the normal time."""
     if len(ratios) != PAIRS:
-        return "no result"
+        return "not measured"
     ranked = sorted(ratios)
     if ranked[HIGH] <= SLOWDOWN:
         return "passes"
@@ -91,11 +91,16 @@ def speed_verdict(runners):
     return f"{choice} (runners: {', '.join(got)})"
 
 
+# A downloaded job log starts a line with the time; `gh run view --log` puts the
+# job's and the step's names, each ended by a tab, before it.
+JUDGE = re.compile(r"^(?:[^\t]*\t[^\t]*\t)?\ufeff?(?:\S+Z )?JUDGE (\{.*\})\s*$")
+
+
 def judged(lines):
     """The three verdicts from a run's log lines."""
     drain, together, speed = {}, {}, {}
     for line in lines:
-        found = re.match(r"^\ufeff?(?:\S+Z )?JUDGE (\{.*\})\s*$", line)
+        found = JUDGE.match(line)
         if not found:
             continue
         got = json.loads(found[1])
