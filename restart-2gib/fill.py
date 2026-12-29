@@ -3,10 +3,10 @@ folder on a loop mount (LOOP) or on the volume like the rest (PLAIN).
 
 fill.py ARM JOB    (image tagged vellev:build; the settings are test values)
 
-Each fill starts from empty volumes and a new database, and prints one
-FILL_RESULT line. After a kill the kernel's whole report is printed.
+Each fill starts from empty volumes and a new database, and has one FILL_RESULT
+line, also when it was not run. After a kill the kernel's whole report is printed.
 """
-import os, sys, time, traceback
+import os, subprocess, sys, traceback
 
 ARM, JOB = sys.argv[1], int(sys.argv[2])
 assert ARM in ("LOOP", "PLAIN")
@@ -17,6 +17,7 @@ from share import say, sh, sql
 
 FILLS = 3
 KEYS = ("anon", "file", "file_dirty", "file_writeback", "file_mapped", "slab")
+STARTED, SAID = set(), set()  # fills whose node was started, and whose line is out
 
 
 class Stopped(BaseException):
@@ -32,10 +33,11 @@ share.fill_problem = share.finding = share.void = stop_fill
 
 
 class Sampler(share.Sampler):
-    """share.py's readings, and memory.stat at the highest memory.current."""
+    """share.py's readings; memory.stat at the highest memory.current, and each
+    of its figures' own highest."""
 
     def __init__(self):
-        self.top, self.at_top = 0, {}
+        self.top, self.at_top, self.most = 0, {}, {}
         super().__init__()
 
     def run(self):
@@ -44,11 +46,17 @@ class Sampler(share.Sampler):
                 with open(f"{self.base}/memory.current") as f:
                     current = int(f.read())
                 stat = self.fields("memory.stat")
+                now = {key: int(stat[key]) for key in KEYS}
                 self.read += 1
-                self.anon = max(self.anon, int(stat["anon"]))
+                for key, value in now.items():
+                    self.most[key] = max(self.most.get(key, 0), value)
+                self.anon = max(self.anon, now["anon"])
+                self.window = max(self.window, now["anon"])
                 if current >= self.top:  # of equal readings, the latest
-                    self.top, self.at_top = current, {key: int(stat[key]) for key in KEYS}
+                    self.top, self.at_top = current, now
                 self.oom_kills = max(self.oom_kills, int(self.fields("memory.events")["oom_kill"]))
+                with open(f"{self.base}/memory.peak") as f:
+                    self.peak = max(self.peak, int(f.read()))
             except (OSError, KeyError, ValueError):
                 pass
             self.done.wait(0.02)
@@ -57,11 +65,28 @@ class Sampler(share.Sampler):
 share.Sampler = Sampler
 
 
+def one_line(why):
+    return " ".join(str(why).split())[:600]
+
+
+def no_line_yet(n, why):
+    """The line of a fill that has no figures."""
+    if n not in SAID:
+        SAID.add(n)
+        word = "no_result" if n in STARTED else "not_run"
+        say(f"FILL_RESULT arm={ARM} job={JOB} fill={n} {word} completed=no exit=- why={one_line(why)}")
+
+
+def kernel():
+    return sh("sudo", "dmesg", check=False)
+
+
 def clear(segments):
     """Nothing of an earlier fill is left, and the host's page cache is dropped."""
     sh("docker", "rm", "-f", "node", "control", check=False)
-    if segments and os.path.exists(share.FROZEN):
-        sh("sudo", "umount", segments)
+    if segments:
+        if subprocess.run(["sudo", "mountpoint", "-q", segments]).returncode == 0:
+            sh("sudo", "umount", segments)
         sh("sudo", "rm", "-f", share.FROZEN)
     for volume in ("data", "models", "modeldata"):
         sh("docker", "volume", "rm", "-f", volume)
@@ -69,15 +94,40 @@ def clear(segments):
     sh("sudo", "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches")
 
 
-def one_fill(n):
-    say(f"FILL_START arm={ARM} job={JOB} fill={n} at {share.now()}")
-    ledger, sampler, segments = None, None, None
-    why, node_id, report = "", "", ""
-    clear(None)  # so that the first fill starts as the others do
-    sh("sudo", "dmesg", "-C")
+def model(n):
+    """The node that downloads the model, before the filling node. A kill of it
+    is its own report, never a killed fill. Whether the fill may go on."""
+    why = None
     try:
         share.volumes("data", "models")
         share.fetch_model()
+    except (Stopped, Exception) as e:
+        why = str(e)
+    report = kernel()
+    killed = "oom-kill:" in report or (share.node_exists() and share.oom_killed())
+    if not killed and why is None:
+        return True
+    if killed:
+        say(f"MODEL_KILLED arm={ARM} job={JOB} fill={n}: the model-download node was killed for memory")
+    else:
+        say(f"MODEL_FAILED arm={ARM} job={JOB} fill={n}: {one_line(why)}")
+    if share.node_exists():
+        say(share.node_log(60))
+    say(f"KERNEL since fill {n} began, whole:\n{report}")
+    no_line_yet(n, "the model-download node was killed" if killed else why)
+    return False
+
+
+def one_fill(n):
+    say(f"FILL_START arm={ARM} job={JOB} fill={n} at {share.now()}")
+    ledger, sampler, segments = None, None, None
+    why, node_id = "", ""
+    clear(None)  # so that the first fill starts as the others do
+    sh("sudo", "dmesg", "-C")
+    if not model(n):
+        clear(None)
+        return False
+    try:
         data = sh("docker", "volume", "inspect", "-f", "{{.Mountpoint}}", "data").strip()
         segments = f"{data}/store/a/0/segment"
         sh("sudo", "mkdir", "-p", segments)
@@ -92,6 +142,7 @@ def one_fill(n):
         share.create("base", extra=[f"VELLEV_FLUSH_ROWS={share.FILL_FLUSH_ROWS}"])
         node_id = share.inspect("{{.Id}}")
         sampler = share.start()
+        STARTED.add(n)
         if not share.ready(300):
             stop_fill("filling node 1 did not become ready")
         share.limit_proof()
@@ -117,42 +168,71 @@ def one_fill(n):
         say(traceback.format_exc())
     if sampler:
         sampler.stop()
-    report = sh("sudo", "dmesg", check=False)
+    report = kernel()
     killed = bool(sampler and sampler.oom_kills)
     killed = killed or any("oom-kill:" in line and node_id and node_id in line for line in report.splitlines())
+    status, code = "none", "-"
     if share.node_exists():
         killed = killed or share.oom_killed()
-        state = share.inspect("{{.State.Status}} exit={{.State.ExitCode}}")
+        status, code = share.inspect("{{.State.Status}} {{.State.ExitCode}}").split()
+        if status not in ("exited", "dead"):
+            code = "-"  # a node still up, or never started, has none
+    if n not in STARTED and not killed:
+        no_line_yet(n, why)
     else:
-        state = "no node"
-    top = sampler.at_top if sampler else {}
-    at_top = " ".join(f"{key}_MiB={top[key] >> 20}" if key in top else f"{key}_MiB=?" for key in KEYS)
-    say(f"FILL_RESULT arm={ARM} job={JOB} fill={n} killed={'yes' if killed else 'no'} "
-        f"completed={'no' if why or killed else 'yes'} rows_acknowledged={ledger.lines() if ledger else 0} "
-        f"anon_peak_MiB={sampler.anon >> 20 if sampler else '?'} "
-        f"highest_current_MiB={sampler.top >> 20 if sampler else '?'} at_it: {at_top}")
+        if not why and not killed and code != "0":
+            why = f"exit code {code} after docker stop"
+        completed = not why and not killed
+        top, most = (sampler.at_top, sampler.most) if sampler else ({}, {})
+        at_top, own = (" ".join(f"{key}_MiB={of[key] >> 20}" if key in of else f"{key}_MiB=-" for key in KEYS)
+                       for of in (top, most))
+        SAID.add(n)
+        say(f"FILL_RESULT arm={ARM} job={JOB} fill={n} killed={'yes' if killed else 'no'} "
+            f"completed={'yes' if completed else 'no'} exit={code} "
+            f"rows_acknowledged={ledger.lines() if ledger else 0} "
+            f"anon_peak_MiB={sampler.anon >> 20 if sampler else '-'} "
+            f"highest_current_MiB={sampler.top >> 20 if sampler else '-'} at_it: {at_top} own_max: {own}")
     if why or killed:
-        say(f"FILL_STOPPED arm={ARM} job={JOB} fill={n}: {why or 'killed'} (node: {state})")
-        say(share.node_log(60))
-        say(f"KERNEL since the limit proof, fill {n}, whole:\n{report}")
+        say(f"FILL_STOPPED arm={ARM} job={JOB} fill={n}: {one_line(why or 'killed')} (node: {status} exit={code})")
+        if share.node_exists():
+            say(share.node_log(60))
+        say(f"KERNEL since it was last cleared, fill {n}, whole:\n{report}")
     clear(segments)
     return not (why or killed)
 
 
-def main():
+def set_up():
     built = os.environ.get("BUILT_SHA")
     say(f"BUILD {built}, image {sh('docker', 'image', 'inspect', '-f', '{{.Id}}', 'vellev:build').strip()}")
     if built != share.BUILD:
-        say(f"the built commit is {built}, not {share.BUILD}")
-        sys.exit(1)
+        stop_fill(f"the built commit is {built}, not {share.BUILD}")
     say(f"HOST kernel {os.uname().release}")
     share.stub_answers()
-    done = [one_fill(n) for n in range(1, FILLS + 1)]
+
+
+def main():
+    """Every fill gets its line: one that fails to set up or to clean up leaves
+    those after it not run."""
+    broken, done = None, []
+    try:
+        set_up()
+    except (Stopped, Exception) as e:
+        say(traceback.format_exc())
+        broken = f"setup failed: {e}"
+    for n in range(1, FILLS + 1):
+        if broken:
+            no_line_yet(n, broken)
+            done.append(False)
+            continue
+        try:
+            done.append(one_fill(n))
+        except (Stopped, Exception) as e:
+            say(traceback.format_exc())
+            say(f"KERNEL at the failure of fill {n}, whole:\n{kernel()}")
+            broken = f"fill {n} failed in setup, reading or cleanup: {e}"
+            no_line_yet(n, broken)
+            done.append(False)
     sys.exit(0 if all(done) else 1)
 
 
-try:
-    main()
-except Stopped as e:
-    say(f"SETUP failed: {e}")
-    sys.exit(1)
+main()

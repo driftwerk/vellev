@@ -76,5 +76,5 @@ jobs:
           python3 -u "$RUNNER_TEMP/restart-2gib/fill.py" ${{ matrix.arm }} ${{ matrix.job }} | tee fill.out || status=$?
           # No job is green with fewer than three fills said.
           if [ "$(grep -c '^FILL_RESULT' fill.out)" != 3 ]; then status=1; fi
-          { echo '```'; grep -E '^(FILL_RESULT|FILL_STOPPED|SETUP)' fill.out || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '```'; grep -E '^(FILL_RESULT|FILL_STOPPED|MODEL_|SETUP)' fill.out || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status
