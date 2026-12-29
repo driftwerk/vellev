@@ -158,7 +158,9 @@ impl GroupCommitter {
     /// under way is given up where it is, which leaves the writer closed if
     /// it had begun to be made, and its callers are told its outcome is
     /// unknown; whoever waits behind it, or comes later, is told the writer
-    /// is closed, nothing of theirs having been made.
+    /// is closed, nothing of theirs having been made. So is a caller under
+    /// way that named no request, where its group was only asking who is
+    /// current, which makes no commit (DW-1261).
     pub fn stop(&self) {
         self.stop.notify_one();
     }
