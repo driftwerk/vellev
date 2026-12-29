@@ -70,6 +70,17 @@ const RESTORED_DECODED_AT_ONCE: usize = 2;
 
 /// How many segments an open fetches besides what the node has spare.
 const FETCHED_AHEAD: usize = 2;
+
+/// The share of a segment's bytes dead at which it is rewritten while dead
+/// rows are being reclaimed. Small enough that a tenant let a twelfth past its
+/// capacity to correct rows, with this much of every segment dead, is still
+/// within the sixth over that it may hold with the dead: 13/12 / 0.95 is
+/// under 7/6. Larger, such a tenant would be told to wait for ever. A
+/// segment's indexes and what it keeps for merges do not change that: its
+/// live rows are charged the same share of all it holds as the rows' own
+/// bytes and vectors are live, so it holds under 1 / 0.95 of what is charged.
+#[doc(hidden)]
+pub const RECLAIMED_STALE: f64 = 0.05;
 /// How many times in all a restore from another store tries a step on
 /// local disk that did not answer in time, as it loads the state.
 const RELOAD_TRIES: usize = 3;
@@ -470,8 +481,12 @@ impl Lean {
     }
 
     /// Whether a walk that stops is not to fetch a file of `size` bytes.
-    fn passes_over(&self, size: Option<u64>) -> bool {
-        let over = self.stops && size.is_some_and(|size| size > self.limit as u64);
+    /// A checkpoint's manifest is never passed over, nor counted: it says
+    /// where the replay begins and is no part of it, however large.
+    fn passes_over(&self, key: &str, size: Option<u64>) -> bool {
+        let over = self.stops
+            && !crate::blobs::named_as_checkpoint(key)
+            && size.is_some_and(|size| size > self.limit as u64);
         if over {
             self.passed_over.store(true, Ordering::Relaxed);
         }
@@ -479,7 +494,9 @@ impl Lean {
     }
 
     fn read(&self, key: &str, bytes: usize) {
-        self.spent.fetch_add(bytes, Ordering::Relaxed);
+        if !crate::blobs::named_as_checkpoint(key) {
+            self.spent.fetch_add(bytes, Ordering::Relaxed);
+        }
         let mut sizes = self.sizes.lock().expect("sizes lock");
         sizes.insert(key.to_string(), bytes);
     }
@@ -639,7 +656,7 @@ impl Ahead {
             .map(|(key, size)| async move {
                 // Not fetched by a walk that stops: that walk then asks for
                 // it alone, sees it is too large and ends.
-                if lean.as_ref().is_some_and(|lean| lean.passes_over(size)) {
+                if lean.as_ref().is_some_and(|lean| lean.passes_over(&key, size)) {
                     return None;
                 }
                 // Held until the bytes fetched are let go. One whose size
@@ -816,6 +833,16 @@ impl Partition {
         }
     }
 
+    /// As [`Self::reached`], by the position published with the last change:
+    /// it takes no lock of the state's, so never waits behind a search.
+    pub fn reached_as_published(&self, incarnation: Incarnation, position: LogPosition) -> bool {
+        match self.incarnation.cmp(&incarnation) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => self.figures().position >= position,
+        }
+    }
+
     /// Wait, holding no thread, until [`Self::read`] would not have to for
     /// a change of the partition: a request does before it reads on an
     /// async thread.
@@ -846,6 +873,11 @@ impl Partition {
         self.state.figures()
     }
 
+    /// As [`Blobs::keeps_local`], of the store the partition's files are in.
+    pub fn keeps_local(&self) -> bool {
+        self.blobs.keeps_local()
+    }
+
     /// About how many bytes a checkpoint took out of this partition's state
     /// and has yet to free: a merge's replaced segments, with the rows of
     /// the flush committed with it. Not in [`Self::figures`], and held to
@@ -868,6 +900,14 @@ impl Partition {
     #[doc(hidden)]
     pub fn hold_frees(&self) -> Arc<FreesHeld> {
         self.state.hold_frees()
+    }
+
+    /// Keep `gone` until this partition's state is freed with all it was
+    /// made of, what is freed on another thread included, and whoever else
+    /// still holds it has let it go. Nothing is sent on it: its receivers
+    /// see it close. Only the first given is kept.
+    pub fn closing_once_freed(&self, gone: Arc<tokio::sync::watch::Sender<()>>) {
+        self.state.closing_once_freed(gone)
     }
 
     /// Change the state as `f` does, publishing all it then comes to: see
@@ -1478,7 +1518,11 @@ impl Partition {
                         let replaced = self.changing(|now| std::mem::replace(now, state));
                         // What is replaced was not this load's to hold, and its
                         // going is not booked to it.
-                        account::unbooked(|| off_the_async_threads(move || drop(replaced)));
+                        account::unbooked(|| {
+                            crate::freed::carrying(self.state.whole(), || {
+                                off_the_async_threads(move || drop(replaced))
+                            })
+                        });
                         Ok::<_, StorageError>(())
                     })
                 })
@@ -1548,7 +1592,7 @@ impl Partition {
                 Some(head) => head?,
                 None => {
                     if let Some(lean) = lean.as_ref().filter(|lean| lean.stops) {
-                        if lean.over() || lean.passes_over(self.size_of(&key).await) {
+                        if lean.over() || lean.passes_over(&key, self.size_of(&key).await) {
                             return Ok(None);
                         }
                     }
@@ -2732,7 +2776,8 @@ impl Writer {
         let mut building = self.building(Holder::Flush).await;
         tracing::info!(partition = %self.lease.key, "replayed; committing what was built");
         // No hold to ask here: the node drops an open whose lease is lost,
-        // and one its node has shut down is refused at `open_wanted`.
+        // and one its node has shut down is refused at `open_wanted`. A commit
+        // under a lease since taken or released is refused as fenced.
         self.flushing_after(
             &mut building,
             &|| false,
@@ -3142,6 +3187,20 @@ impl Writer {
     /// while every other write waits.
     pub fn wanted(&self, mutations: &[Mutation]) -> Vec<(Embedding, String)> {
         self.partition.wanted(mutations, self.writes())
+    }
+
+    /// [`State::cannot_be_made`] of a write made now.
+    pub fn cannot_be_made(&self, mutations: &[Mutation]) -> Option<StorageError> {
+        let format = self.writes();
+        self.partition
+            .read(|state| state.cannot_be_made(mutations, format))
+    }
+
+    /// [`State::replaced`] of a write made now.
+    pub fn replaced(&self, mutations: &[Mutation]) -> Option<usize> {
+        let format = self.writes();
+        self.partition
+            .read(|state| state.replaced(mutations, format))
     }
 
     /// [`State::foreseen`] of a write made now.
@@ -3837,25 +3896,47 @@ impl Writer {
         restore: Restore,
         adopting: Option<Lineage>,
     ) -> Result<LogPosition> {
-        self.put_back(head, restore.from, Some(restore), adopting)
+        let to = Some((head, restore.from));
+        self.put_back(to, LogPosition(0), Some(restore), adopting)
             .await
+    }
+
+    /// Commit a checkpoint of the partition as it is, with nothing to
+    /// replay, at a position past `floor`, recording `restore` with it
+    /// (DW-1139). Nothing the partition holds changes: what it is put back
+    /// to is read with writes already refused. Returns the position the
+    /// commit was made at.
+    pub async fn checkpoint_past(
+        &self,
+        floor: LogPosition,
+        restore: Restore,
+    ) -> Result<LogPosition> {
+        self.put_back(None, floor, Some(restore), None).await
     }
 
     async fn put_back(
         &self,
-        head: Option<&ManifestRef>,
-        position: LogPosition,
+        // None for the partition as it is.
+        to: Option<(Option<&ManifestRef>, LogPosition)>,
+        floor: LogPosition,
         restore: Option<Restore>,
         adopting: Option<Lineage>,
     ) -> Result<LogPosition> {
         self.not_lost()?;
         let _restoring = Restoring::begun(self).await;
         self.abreast().await?;
+        let (position, head) = match to {
+            Some((head, position)) => (position, head.cloned()),
+            None => {
+                let (position, head) = self.partition.read(State::at);
+                (position, head.map(ManifestRef))
+            }
+        };
         let at = Committed {
             generation: self.lease.generation,
             incarnation: self.partition.incarnation,
             log_position: position,
-            manifest: head.cloned(),
+            manifest: head,
             epoch: Default::default(),
         };
         let loading = Loading {
@@ -3882,7 +3963,7 @@ impl Writer {
         // would be a young file there, and a clean would walk past it to
         // the checkpoint before, which an earlier clean may have deleted.
         let current = self.partition.read(State::position);
-        let restored = following(current.max(position))?;
+        let restored = following(current.max(position).max(floor))?;
         let segment = match target.read(State::snapshot) {
             Some(mut snapshot) => {
                 target.read(|state| state.copy_rows(&mut snapshot, usize::MAX));
@@ -5064,13 +5145,30 @@ impl Writer {
             let spilled = spills.as_ref().map(Spills::held_going_up);
             // And what its turn takes of the allowance, if there is one.
             let limited = self.merge_builds.limited();
-            let merging = self.merging_in_room();
+            let (merging, reclaiming) = self.merging_in_room();
             let ((reckoned, over_cap), passed_over) = self.partition.read(|state| {
-                let (merge, over_cap) = state.merge_within(&merging, spilled);
+                let plan = |merging: &Merging| match reclaiming {
+                    true => state.merge_reclaiming(merging, spilled),
+                    false => state.merge_within(merging, spilled),
+                };
+                let (merge, over_cap) = plan(&merging);
                 // Whether the merge due was passed over for want of room,
                 // for another or for none.
-                let passed_over = merging.room != usize::MAX
-                    && state.merge_within(&self.merging, spilled).0 != merge;
+                let passed_over = merging.room != usize::MAX && {
+                    let unbounded = Merging {
+                        room: usize::MAX,
+                        ..merging
+                    };
+                    plan(&unbounded).0 != merge
+                };
+                // Only by a round that planned with it set: one planned
+                // before rows were to be reclaimed found nothing of theirs.
+                // And only where none is left with all the room there could
+                // be: one passed over is still to be made. Under this read,
+                // so that no delete comes between.
+                if reclaiming && merge.is_none() && !passed_over {
+                    self.partition.state.stop_reclaiming(state);
+                }
                 let reckoned = merge.map(|merge| match limited {
                     true => {
                         let above = merging.clustered_above;
@@ -5189,6 +5287,30 @@ impl Writer {
     #[doc(hidden)]
     pub fn merges_refused(&self) -> u64 {
         self.merges_refused.load(Ordering::SeqCst)
+    }
+
+    /// Have merges rewrite a segment with even a small share of its rows or
+    /// bytes dead, until none is left to merge: for a tenant whose dead rows take
+    /// memory it is short of. Each rewrite needs room for its build, as any
+    /// merge does.
+    pub fn reclaim_dead(&self) {
+        self.partition.state.start_reclaiming();
+    }
+
+    /// Whether dead rows are held that no merge will give back: a rewrite of
+    /// their segment is reckoned past the most a merge may build, however
+    /// long it waits for room.
+    pub fn reclaim_never_fits(&self) -> bool {
+        let spills = self.partition.blobs.spills();
+        let spilled = spills.as_ref().map(Spills::held_going_up);
+        let merging = Merging {
+            room: usize::MAX,
+            ..self.merging.reclaiming()
+        };
+        self.partition.read(|state| {
+            let (merge, over_cap) = state.merge_reclaiming(&merging, spilled);
+            merge.is_none() && !over_cap.is_empty()
+        })
     }
 
     /// Whether the tenant is spared: see [`Self::spare_merges`].
@@ -5603,12 +5725,20 @@ impl Writer {
         }
     }
 
-    /// [`Self::merging`], held to the room in memory there is now.
-    fn merging_in_room(&self) -> Merging {
-        Merging {
+    /// [`Self::merging`], held to the room in memory there is now, and
+    /// whether dead rows are being reclaimed: a merge is then planned by
+    /// [`State::merge_reclaiming`].
+    fn merging_in_room(&self) -> (Merging, bool) {
+        let reclaiming = self.partition.state.reclaiming();
+        let merging = match reclaiming {
+            true => self.merging.reclaiming(),
+            false => self.merging,
+        };
+        let merging = Merging {
             room: self.merge_builds.room(),
-            ..self.merging
-        }
+            ..merging
+        };
+        (merging, reclaiming)
     }
 
     /// Count a merge passed over for want of room, and say so once it has
@@ -5640,7 +5770,7 @@ impl Writer {
                 tracing::warn!(
                     partition = %self.lease.key,
                     segment = %key,
-                    "a segment half dead is not rewritten: its rewrite is reckoned over the cap"
+                    "a segment with dead rows is not rewritten: its rewrite is reckoned over the cap"
                 );
             }
         }
@@ -5653,9 +5783,13 @@ impl Writer {
     fn merge_planned(&self) -> Option<MergePlanned> {
         let spills = self.partition.blobs.spills();
         let spilled = spills.as_ref().map(Spills::held_going_up);
-        let merging = self.merging_in_room();
+        let (merging, reclaiming) = self.merging_in_room();
         self.partition.read(|state| {
-            let merge = state.merge_within(&merging, spilled).0?;
+            let merge = match reclaiming {
+                true => state.merge_reclaiming(&merging, spilled),
+                false => state.merge_within(&merging, spilled),
+            };
+            let merge = merge.0?;
             let above = self.merging.clustered_above;
             Some(MergePlanned {
                 run: state.merge_run(&merge),
@@ -5733,7 +5867,10 @@ impl Writer {
                 if let Some(build) = build {
                     let planned = reckoning.peak();
                     let reckoning = reckoning.gathered(copied, &vectors);
-                    if builds.gathered_over_plan(planned, reckoning.peak()) {
+                    // With no rows it may plan nothing, and the buffer of an
+                    // empty gathering is over 2.6 times that.
+                    if !file.rows.is_empty() && builds.gathered_over_plan(planned, reckoning.peak())
+                    {
                         tracing::error!(
                             partition = %key,
                             planned,
@@ -7446,6 +7583,9 @@ impl Blobs for Overlay {
         self.put_by_the_restore(key)?;
         self.primary.local(key).await
     }
+    fn keeps_local(&self) -> bool {
+        self.primary.keeps_local()
+    }
     fn parts<'a>(&'a self, key: &'a str) -> futures::stream::BoxStream<'a, Result<Bytes>> {
         use futures::StreamExt;
         if let Some(bytes) = self.memory.get(key) {
@@ -7838,6 +7978,42 @@ mod tests {
             "dropped, not built"
         );
         assert_eq!(writer.merge_builds.over_plan(), 1);
+    }
+
+    /// A merge of rows that have all been replaced, with no tombstones to
+    /// carry, plans no bytes: the buffer of its empty gathering is not
+    /// counted as over that.
+    #[tokio::test]
+    async fn a_merge_of_rows_all_replaced_is_not_counted_over_its_plan() {
+        let writer = writer().await.merging_with(MERGING);
+        writer.commit(vec![create()]).await.unwrap();
+        writer.commit((0..40).map(upsert).collect()).await.unwrap();
+        writer.flush().await.unwrap();
+        // Each row written again, changed: all that the segment holds is dead.
+        let replaced = (0..40).map(|n| match upsert(n) {
+            Mutation::Upsert {
+                collection,
+                id,
+                properties,
+                ..
+            } => Mutation::Upsert {
+                collection,
+                id,
+                properties,
+                vector: Some(vec![f32::from(n), 1.5]),
+                only_if_version: None,
+            },
+            other => other,
+        });
+        writer.commit(replaced.collect()).await.unwrap();
+        assert!(writer.merge().await.unwrap().is_some(), "no merge was due");
+        assert_eq!(writer.merge_builds.over_plan(), 0);
+        // The merged segment, with no rows, and after it the replacements,
+        // which the merge's commit flushed.
+        let rows: Vec<u64> = writer
+            .partition
+            .read(|state| state.segments().map(|segment| segment.rows).collect());
+        assert_eq!(rows, [0, 40]);
     }
 
     /// A commit of rows enough that a segment of them has a clustered index.
@@ -9615,6 +9791,9 @@ mod tests {
             async fn held(&self) -> Result<bool> {
                 Ok(true)
             }
+            async fn confirmed(&self) -> Result<bool> {
+                Ok(true)
+            }
             fn still(&self) -> bool {
                 true
             }
@@ -9670,6 +9849,9 @@ mod tests {
     #[async_trait::async_trait]
     impl crate::backups::Held for Always {
         async fn held(&self) -> Result<bool> {
+            Ok(true)
+        }
+        async fn confirmed(&self) -> Result<bool> {
             Ok(true)
         }
         fn still(&self) -> bool {

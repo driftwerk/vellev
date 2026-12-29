@@ -738,7 +738,9 @@ async fn vectors_made_ahead_are_used_only_for_the_text_and_embedding_the_commit_
 
 /// What a write is reckoned at and what it does, for several changes to the
 /// same rows in one write and after it, as `main` had them before the draft
-/// stopped copying the write (DW-1052).
+/// stopped copying the write (DW-1052). But for the size: a row left without
+/// a vector that none will be made for, as one a later change in the write
+/// writes over, is not charged for one.
 #[tokio::test]
 async fn a_write_is_reckoned_and_made_as_it_was_before() {
     let (_cluster, writer, _lengths) = embedding().await;

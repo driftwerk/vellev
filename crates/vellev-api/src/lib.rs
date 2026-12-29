@@ -156,6 +156,11 @@ pub enum Code {
     /// nothing: send it in smaller batches. A client of 0.1 reads it as
     /// `Unknown`.
     TooLarge = 14,
+    /// The tenant's data would not fit its share of the node with this
+    /// write; nothing of it was stored. Sending it again changes nothing:
+    /// delete rows first, or use a node with more memory. A client of 0.1
+    /// reads it as `Unknown`.
+    OverCapacity = 15,
     /// A code this client does not know, from a newer node.
     #[serde(other)]
     Unknown = 9,
@@ -182,6 +187,8 @@ impl Code {
             // not answer for its tenant, and nothing was done.
             Code::NotServedHere => 421,
             Code::TooLarge => 413,
+            // Insufficient Storage: not to be sent again as it is.
+            Code::OverCapacity => 507,
             Code::Internal | Code::Unknown => 500,
         }
     }
@@ -551,6 +558,26 @@ pub enum BackupState {
     /// The run stopped, and `stalled` says why. It never skips a commit:
     /// it stays stopped until an operator looks.
     Stalled,
+}
+
+/// A tenant's shipping started again after the coordinator's database was
+/// restored to an earlier time: the positions between `shared` and `base`
+/// are restored from nothing shipped.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ShippingRestarted {
+    /// The last position the database's history and what was shipped share;
+    /// 0 where they share none.
+    pub shared: u64,
+    /// The position the run is based at now.
+    pub base: u64,
+}
+
+impl ShippingRestarted {
+    pub fn new(shared: u64, base: u64) -> Self {
+        Self { shared, base }
+    }
 }
 
 /// What shipping a tenant's history to the backup store is doing, as the
@@ -2399,6 +2426,7 @@ mod tests {
             (Code::ModelUnavailable, 501),
             (Code::NotServedHere, 421),
             (Code::TooLarge, 413),
+            (Code::OverCapacity, 507),
             (Code::Internal, 500),
             (Code::Unknown, 500),
         ];
@@ -2422,6 +2450,7 @@ mod tests {
             Code::Purging,
             Code::NotServedHere,
             Code::TooLarge,
+            Code::OverCapacity,
         ];
         for (number, code) in numbered.into_iter().enumerate() {
             assert_eq!(code as usize, number, "{code:?}");

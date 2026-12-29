@@ -676,6 +676,22 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
     /// The committed state, as a follower reads it.
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>>;
 
+    /// The committed state and who holds the lease and has not let it run
+    /// out, as [`Self::committed`] and [`Self::holder`] say them, `None` for
+    /// a partition not registered. A coordinator of a database reads both in
+    /// one statement, so that they are of one moment, and judges the lease
+    /// by its own clock.
+    ///
+    /// There is no default: calling `committed` and then `holder` would read
+    /// them at two moments, so that a lease taken or run out, or a commit
+    /// made, between the two is told in one and not the other, and would make
+    /// two calls where this makes one. A coordinator that wraps another must
+    /// pass this call on to the inner one (as `Bounded` does).
+    async fn committed_held(
+        &self,
+        key: &PartitionKey,
+    ) -> Result<Option<(Committed, Option<NodeId>)>>;
+
     /// What a clean of the partition last recorded it deletes below, if
     /// any clean of this incarnation has: see [`Self::clean_below`]. Fails
     /// for a partition not registered.

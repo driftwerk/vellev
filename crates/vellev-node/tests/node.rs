@@ -3031,6 +3031,12 @@ struct Unrenewing {
     /// How many renewals of a claim are answered before the rest are
     /// refused, if any are to be.
     renewals_refused_after: std::sync::Mutex<Option<usize>>,
+    /// Once so many renewals have been asked for, each after finds the
+    /// claim on a backup another's.
+    disowned_after: std::sync::Mutex<Option<usize>>,
+    /// Whether, once a claim has been found another's, asking which tenant
+    /// of a name there is fails.
+    unknown_once_disowned: AtomicBool,
     /// Whether each renewal and release of a claim on a backup first looks
     /// for the claim having lapsed meanwhile, by taking it with an id of
     /// no one's.
@@ -3076,6 +3082,12 @@ struct Unrenewing {
     most_lease_releases_in_flight: AtomicUsize,
     /// Whether commits fail as a backend would, none of them landing.
     commits_failing: AtomicBool,
+    /// Whether the next look at what is committed waits for a permit from
+    /// [`Self::committed_gate`], and then finds nothing.
+    committed_vanishes: AtomicBool,
+    /// How many looks have come to wait so.
+    committed_waiting: AtomicUsize,
+    committed_gate: tokio::sync::Semaphore,
     /// What happens once, just after a claim on a backup is next taken.
     backup_claimed: Hook,
     /// How many claims on backups were asked for.
@@ -3141,6 +3153,8 @@ impl Unrenewing {
             renewals_failing: AtomicUsize::new(0),
             renewals_refused: AtomicBool::new(false),
             renewals_refused_after: std::sync::Mutex::new(None),
+            disowned_after: std::sync::Mutex::new(None),
+            unknown_once_disowned: AtomicBool::new(false),
             watching: AtomicBool::new(false),
             lapsed: AtomicBool::new(false),
             disowning_on_commit: AtomicBool::new(false),
@@ -3162,6 +3176,9 @@ impl Unrenewing {
             lease_releases_in_flight: AtomicUsize::new(0),
             most_lease_releases_in_flight: AtomicUsize::new(0),
             commits_failing: AtomicBool::new(false),
+            committed_vanishes: AtomicBool::new(false),
+            committed_waiting: AtomicUsize::new(0),
+            committed_gate: tokio::sync::Semaphore::new(0),
             backup_claimed: Hook::default(),
             claims: AtomicUsize::new(0),
             acquires_wait: AtomicBool::new(false),
@@ -3320,7 +3337,19 @@ impl Coordinator for Unrenewing {
         self.inner.holder(key).await
     }
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {
+        if self.committed_vanishes.swap(false, Ordering::SeqCst) {
+            self.committed_waiting.fetch_add(1, Ordering::SeqCst);
+            let permit = self.committed_gate.acquire().await;
+            permit.expect("committed gate").forget();
+            return Ok(None);
+        }
         self.inner.committed(key).await
+    }
+    async fn committed_held(
+        &self,
+        key: &PartitionKey,
+    ) -> Result<Option<(Committed, Option<NodeId>)>, CoordinatorError> {
+        self.inner.committed_held(key).await
     }
     async fn cleaned(
         &self,
@@ -3584,6 +3613,11 @@ impl Coordinator for Unrenewing {
         &self,
         tenant: &TenantId,
     ) -> Result<Option<vellev_storage::coordinator::Identity>, CoordinatorError> {
+        let after = *self.disowned_after.lock().unwrap();
+        let disowned = after.is_some_and(|after| self.renewals.load(Ordering::SeqCst) > after);
+        if disowned && self.unknown_once_disowned.load(Ordering::SeqCst) {
+            return Err(CoordinatorError::Backend("connection reset".into()));
+        }
         self.inner.identity(tenant).await
     }
 
@@ -3698,7 +3732,10 @@ impl Coordinator for Unrenewing {
         self.watch_lapse(tenant).await?;
         self.renewal_let_through().await?;
         let renewed = self.inner.renew_backup(tenant, claim, hold).await?;
-        Ok(renewed && !self.disowning.load(Ordering::SeqCst))
+        let asked = self.renewals.load(Ordering::SeqCst);
+        let after = *self.disowned_after.lock().unwrap();
+        let disowned = after.is_some_and(|after| asked > after);
+        Ok(renewed && !disowned && !self.disowning.load(Ordering::SeqCst))
     }
 
     async fn release_backup(
@@ -6086,7 +6123,10 @@ async fn pruning_stops_once_a_renewal_finds_the_claim_lost() {
         .await
         .unwrap();
     let first = node.back_up(&tenant("acme")).await.unwrap();
-    coordinator.disowning.store(true, Ordering::SeqCst);
+    // The next renewal confirms the claim before the record; the one after,
+    // before the first delete, finds it lost.
+    let confirming = coordinator.renewals.load(Ordering::SeqCst) + 1;
+    *coordinator.disowned_after.lock().unwrap() = Some(confirming);
     let second = node.back_up(&tenant("acme")).await.unwrap();
     assert_eq!(
         node.backups(&tenant("acme")).await.unwrap(),
@@ -8019,16 +8059,17 @@ async fn a_claim_renewed_slowly_before_a_delete_is_held_from_when_that_was_asked
     let first = node.back_up(&tenant("acme")).await.unwrap();
 
     // The next backup prunes the first: the claim is renewed before the
-    // delete, answered five seconds after it was asked, and never again;
-    // and the delete takes longer than the claim lasts.
+    // record is written and again before the delete, each answered five
+    // seconds after it was asked, and never again; and the delete takes
+    // longer than the claim lasts.
     tokio::time::pause();
     *store.deletes.lock().unwrap() = hold() * 2;
-    coordinator.renewals_answered.store(1, Ordering::SeqCst);
+    coordinator.renewals_answered.store(2, Ordering::SeqCst);
     let started = tokio::time::Instant::now();
     let second = node.back_up(&tenant("acme")).await.unwrap();
     took_about(
         started.elapsed(),
-        hold() - hold() / 3,
+        Duration::from_secs(5) + hold() - hold() / 3,
         "pruning stops a margin before the claim, renewed when asked, runs out",
     );
     *store.deletes.lock().unwrap() = Duration::ZERO;
@@ -8036,6 +8077,63 @@ async fn a_claim_renewed_slowly_before_a_delete_is_held_from_when_that_was_asked
         node.backups(&tenant("acme")).await.unwrap(),
         [first, second]
     );
+}
+
+/// DW-1244: a backup asks the coordinator for its claim before it records
+/// itself complete, and one that cannot, the coordinator failing or not
+/// answering as `knobs` say, fails and records nothing.
+async fn not_recorded_unconfirmed(knobs: impl FnOnce(&Unrenewing)) {
+    let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let store = Arc::new(SlowStore::new(Duration::ZERO));
+    let node = backing_up_through(&cluster, coordinator.clone(), store.clone()).await;
+    tokio::time::pause();
+    knobs(&coordinator);
+
+    let ended = node.back_up(&tenant("acme")).await;
+
+    assert!(ended.is_err(), "{ended:?}");
+    let records = store.list("_backups/acme/records/").await.unwrap();
+    assert!(records.is_empty(), "{records:?}");
+}
+
+#[tokio::test]
+async fn a_backup_whose_confirmation_fails_is_not_recorded_as_complete() {
+    not_recorded_unconfirmed(|coordinator| {
+        coordinator
+            .renewals_failing
+            .store(usize::MAX, Ordering::SeqCst);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_backup_whose_confirmation_goes_unanswered_is_not_recorded_as_complete() {
+    not_recorded_unconfirmed(|coordinator| {
+        coordinator.renewals_answered.store(0, Ordering::SeqCst);
+    })
+    .await;
+}
+
+/// The confirmation finds the claim another's, and whether the tenant was
+/// removed cannot be asked: the claim lost is what is said.
+#[tokio::test]
+async fn a_claim_found_lost_is_said_when_a_removal_cannot_be_checked() {
+    let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let store = Arc::new(SlowStore::new(Duration::ZERO));
+    let node = backing_up_through(&cluster, coordinator.clone(), store.clone()).await;
+    let asked = coordinator.renewals.load(Ordering::SeqCst);
+    *coordinator.disowned_after.lock().unwrap() = Some(asked);
+    coordinator
+        .unknown_once_disowned
+        .store(true, Ordering::SeqCst);
+
+    let ended = node.back_up(&tenant("acme")).await;
+
+    assert!(matches!(ended, Err(NodeError::ClaimLost(_))), "{ended:?}");
+    let records = store.list("_backups/acme/records/").await.unwrap();
+    assert!(records.is_empty(), "{records:?}");
 }
 
 /// A store one kind of request to which, once told, takes `long`.
@@ -9042,6 +9140,11 @@ struct ScratchDatabase {
 impl ScratchDatabase {
     /// One made through `admin`, the URL of a database that is there.
     async fn made_through(admin: &str) -> Self {
+        assert_eq!(
+            tokio::runtime::Handle::current().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread,
+            "dropping a database blocks the test's thread, so its tasks need another"
+        );
         let name = format!(
             "vellev_scratch_{}_{}",
             Utc::now().timestamp(),
@@ -9090,13 +9193,49 @@ impl Drop for ScratchDatabase {
     }
 }
 
+/// A login under way when a test's database is dropped, as a task its node
+/// left behind can have: Postgres drops no database while it waits for the
+/// answer to a login, for up to its `authentication_timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_login_under_way_does_not_hold_up_the_drop_of_a_database() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Ok(url) = std::env::var("VELLEV_TEST_DATABASE_URL") else {
+        eprintln!("VELLEV_TEST_DATABASE_URL is not set; skipping a Postgres node test");
+        return;
+    };
+    let database = ScratchDatabase::made_through(&url).await;
+    let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    let mut login = tokio::net::TcpStream::connect((options.get_host(), options.get_port()))
+        .await
+        .unwrap();
+    let asked = format!("user\0{}\0\0", options.get_username());
+    login.write_i32(8 + asked.len() as i32).await.unwrap();
+    login.write_i32(3 << 16).await.unwrap();
+    login.write_all(asked.as_bytes()).await.unwrap();
+    // The kind of the answer, its length, and what it asks for: 0 is nothing.
+    assert_eq!(login.read_u8().await.unwrap(), b'R');
+    login.read_i32().await.unwrap();
+    assert_ne!(login.read_i32().await.unwrap(), 0, "no password asked for");
+    tokio::spawn(async move {
+        // Long enough for the drop to have begun, on a slow runner too.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(login);
+    });
+
+    let began = std::time::Instant::now();
+    drop(database);
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(30), "{took:?}");
+}
+
 /// The adoption path end to end on the Postgres coordinator, as the node
 /// tests otherwise run it on the memory one alone: adopt with keys, the
 /// request made again answered as it was and the other way refused,
 /// back up under the lineage, restore its own, refuse a second adoption,
 /// and purge only what this cluster took. Skipped without
 /// `VELLEV_TEST_DATABASE_URL`, on a scratch database of its own.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn adoption_runs_end_to_end_on_postgres() {
     let Ok(url) = std::env::var("VELLEV_TEST_DATABASE_URL") else {
         eprintln!("VELLEV_TEST_DATABASE_URL is not set; skipping a Postgres node test");
@@ -13654,6 +13793,68 @@ async fn a_real_backup_taken_while_the_head_is_a_log_does_not_stop_the_plan() {
     assert_eq!(report.stopped["backup_needs"], 0, "{report:?}");
     assert_eq!(report.stopped.values().sum::<u64>(), 0, "{report:?}");
     assert!(report.candidate_links >= 2, "{report:?}");
+}
+
+/// DW-1214. A copy's poller whose look finds it should let the copy go, after
+/// a writer has taken the copy out, goes on: the writer may give up and put
+/// it back, and it must then still be followed.
+#[tokio::test]
+async fn a_copy_put_back_is_followed_though_its_poller_meant_to_let_it_go() {
+    let cluster = Cluster::new();
+    let acme = tenant("acme");
+    let first = cluster.node();
+    first.create_tenant(&acme).await.unwrap();
+    let written = first.tenant(&acme).await.unwrap();
+    written
+        .write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    drop(written);
+    first.shutdown().await;
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let settings = Settings {
+        warm: None,
+        copy_waited_for_from: Some(0),
+        copy_let_go_within: Duration::from_secs(1),
+        reads_held_off_for: Duration::from_millis(100),
+        follow_every: Duration::from_millis(20),
+        follow_idle: Duration::from_secs(4),
+        ..cluster.settings()
+    };
+    let node = Node::new(
+        coordinator.clone(),
+        cluster.store.clone(),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        settings,
+    );
+    let held = node.reader(&acme, Freshness::Eventual).await.unwrap();
+    coordinator.committed_vanishes.store(true, Ordering::SeqCst);
+    until("the poller's look", || {
+        coordinator.committed_waiting.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let opening = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        async move { node.tenant(&acme).await.map(|_| ()) }
+    });
+    until("the copy taken out", || node.copies() == 0).await;
+    coordinator.committed_gate.add_permits(1);
+    let refused = opening.await.unwrap();
+    assert!(
+        matches!(refused, Err(NodeError::CopyHeld { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(node.copies(), 1, "the copy was not put back");
+    drop(held);
+    // Only its poller lets an idle copy go.
+    // This wait must outlast `follow_idle`, which `until` hardly does.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while node.copies() != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the idle copy was never let go");
 }
 
 /// Two nodes of a cluster that keep marks of its database (DW-997), over a

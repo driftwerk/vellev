@@ -522,6 +522,10 @@ impl Held for Dead<'_> {
         Ok(now.is_none_or(|now| now.lineage != self.removed.lineage))
     }
 
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        self.held().await
+    }
+
     /// Nothing of this right runs out by the clock.
     fn still(&self) -> bool {
         true
