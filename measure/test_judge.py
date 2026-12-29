@@ -199,6 +199,15 @@ class Rules(unittest.TestCase):
         self.assertTrue(said(judged(sent_at=1.1, answered=6.0)[1]))
         self.assertEqual(said(judged(run_record("main"), sent_at=1.1, answered=6.0)[1]), [])
 
+    def test_a_batch_answered_503_and_sent_again_is_not_unanswered_again(self):
+        def answered_503_early(load, proxy, logs, data):
+            # Sent again at once, and not answered for good until long after.
+            data["large"]["t7"]["answers"] = [[ON + 3, 503], [ON + 12, 200]]
+
+        nothing = judged(edit=answered_503_early)[1]
+        self.assertTrue(any("unanswered at once" in why for why in nothing), nothing)
+        self.assertEqual(judged()[1], [])
+
     def test_throttle10_needs_a_put_that_landed_on_a_later_try(self):
         def never(load, proxy, logs, data):
             proxy["landed_after_refusals"] = [3]
@@ -279,6 +288,27 @@ class Readings(unittest.TestCase):
         self.assertEqual((taken["reading"], taken["retry"]), (None, None))
         self.assertIn("unflushed_rows moved", taken["why"])
         self.assertEqual(len(judged(rows_later=5300)[1]), 2)
+
+    def test_a_reading_without_unflushed_rows_is_no_sample(self):
+        def without(keep_before, keep_held, gone):
+            """unflushed_rows missing from all but so many readings each side."""
+            def cut(load, proxy, logs, data):
+                before = [s for s in data["fine"] if s["at"] < ON]
+                held = [s for s in data["fine"] if s["at"] > ON]
+                # Those before are kept from the latest, inside the 3 s.
+                for s in before[:len(before) - keep_before] + held[keep_held:]:
+                    # A figure that would move the reading, were it counted.
+                    s["allocated"] = 0
+                    gone(s)
+            return cut
+
+        for gone in (lambda s: s.update(unflushed_rows=None), lambda s: s.pop("unflushed_rows")):
+            # Not zero and not a change: the others give the same reading.
+            self.assertEqual(reading(edit=without(10, 40, gone))["reading"], 180 * MIB)
+            # Not "unchanged" either: it does not make up the numbers.
+            self.assertIn("9 readings before", reading(edit=without(9, 40, gone))["why"])
+            self.assertIn("9 readings while held", reading(edit=without(10, 9, gone))["why"])
+            self.assertIn("0 readings before", reading(edit=without(0, 0, gone))["why"])
 
     def test_a_figure_not_reported_or_a_span_too_short_means_no_reading(self):
         def silent(load, proxy, logs, data):
