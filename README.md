@@ -1529,12 +1529,13 @@ What holds on a local model:
 - A text is cut to its first 51,200 characters before it goes to a local
   model. No model here reads more than 512 tokens of a text, so for
   most texts nothing a model would have read is lost. A text's vector
-  can differ from what the uncut text gave before where much of its
-  first 51,200 characters is what a tokenizer makes one token of or
-  none: unbroken runs of more than a hundred letters and digits, such
-  as long hex, which are one token each whatever their length; and
-  white space, control characters and
-  characters of no width, which are dropped.
+  can differ from what the uncut text gave before only where its first
+  51,200 characters, short of any word the cut splits, come to fewer than
+  512 tokens, as where much of them is what a tokenizer makes one token
+  of or none: unbroken runs of more than a hundred letters and digits,
+  such as long hex, which are one token each whatever their length; and
+  white space, control characters and characters of no width, which are
+  dropped.
 
 What holds on Bedrock and HTTP endpoints:
 
