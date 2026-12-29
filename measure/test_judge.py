@@ -5,8 +5,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import judge
 
 RUN = {"build": "change", "arm": "throttle10", "throttle": "10", "rows": "ok",
-       "after_load": "oomkilled=false running=true", "after_check": "oomkilled=false running=true"}
+       "after_load": "oomkilled=false running=true", "after_check": "oomkilled=false running=true",
+       "end_final": "exit=0 oomkilled=false running=true"}
 LOAD = {"cgroup_samples": 700, "peak_anon": 1 << 30, "took": 150,
+        "cgroup_first": 0.3, "cgroup_last": 150.4, "cgroup_gap": 0.4,
         "throttle": {"started": 60, "writers_acked_before": 64}}
 PROXY = {"refused_log": 500, "refused_other": 0, "windows": [[100.0, 110.0]], "landed_after_refusals": [9]}
 LOGS = {"put_again": 3, "merge_stopped_at_line": 0, "let_go_at_line": 0}
@@ -51,6 +53,81 @@ class Rules(unittest.TestCase):
             ("logs", {"put_again": 0}),
         ]:
             self.assertTrue(judged(where, **changed)[1], changed)
+
+
+    def test_a_restart_or_a_node_gone_after_the_check_stops_a_pass(self):
+        for changed in [
+            {"restart_2g": "oomkilled=false running=true"},
+            {"after_check": "oomkilled=false running=false"},
+            {"end_final": "exit=101 oomkilled=false running=false"},
+            {"end_final": "gone"},
+            {"end_before_2g": "exit=1 oomkilled=false running=false"},
+        ]:
+            self.assertTrue(judged("run", **changed)[0], changed)
+
+    def test_a_state_not_recorded_proves_nothing(self):
+        for key in ("after_check", "end_final"):
+            run = {k: v for k, v in RUN.items() if k != key}
+            self.assertTrue(judge.judge_run(run, LOAD, PROXY, LOGS)[1], key)
+
+    def test_a_kill_at_the_first_start_is_a_kill(self):
+        run = {"build": "change", "arm": "throttle10", "rows": "unchecked",
+               "end_start": "exit=137 oomkilled=true running=false"}
+        failed, nothing = judge.judge_run(run, {}, {}, LOGS)
+        self.assertEqual(failed, ["killed for memory"])
+        self.assertTrue(nothing)
+
+    def test_samples_must_cover_the_load_without_a_long_gap(self):
+        for changed in [{"cgroup_first": 2.1}, {"cgroup_last": 147.9}, {"cgroup_gap": 2.1},
+                        {"cgroup_first": None}]:
+            self.assertTrue(judged("load", **changed)[1], changed)
+        self.assertEqual(judged("load", cgroup_first=2, cgroup_last=148, cgroup_gap=2), ([], []))
+
+    def test_a_peak_over_the_line_fails_though_samples_are_missing(self):
+        failed, nothing = judged("load", peak_anon=judge.PASS_LINE, cgroup_gap=30)
+        self.assertTrue(failed and nothing)
+
+
+class Table(unittest.TestCase):
+    def table(self, change={}, main={}, run={}):
+        """(verdict, printed) of a throttle30 arm with these peaks and, in the
+        change's runs, these records."""
+        with tempfile.TemporaryDirectory() as out:
+            for which, load in (("main", main), ("change", change)):
+                for rep in (1, 2, 3):
+                    name = f"{out}/throttle30-{which}-{rep}"
+                    kept = dict(RUN, build=which, arm="throttle30", throttle="30")
+                    files = {
+                        "run.json": dict(kept, **(run if which == "change" else {})),
+                        "sum.json": dict(LOAD, **load),
+                        "proxy.json": dict(PROXY, windows=[[100.0, 130.0]], upstream_errors=7),
+                    }
+                    for suffix, content in files.items():
+                        with open(f"{name}.{suffix}", "w") as f:
+                            json.dump(content, f)
+            said = io.StringIO()
+            with contextlib.redirect_stdout(said):
+                verdict = judge.table(out, "throttle30", 3)
+            return verdict, said.getvalue()
+
+    def test_the_proxys_502s_are_printed(self):
+        self.assertIn("proxy 502s 7", self.table()[1])
+
+    def test_over_the_line_with_main_under_it_fails(self):
+        self.assertEqual(self.table(change={"peak_anon": judge.PASS_LINE})[0], 1)
+
+    def test_over_the_line_as_main_is_not_blamed_and_not_a_pass(self):
+        over = {"peak_anon": judge.PASS_LINE}
+        verdict, said = self.table(change=over, main=over)
+        self.assertEqual(verdict, 2, said)
+        self.assertIn("main went over the line too", said)
+
+    def test_main_over_the_line_alone_does_not_stop_a_pass(self):
+        self.assertEqual(self.table(main={"peak_anon": judge.PASS_LINE})[0], 0)
+
+    def test_another_failure_still_fails_though_main_went_over(self):
+        over = {"peak_anon": judge.PASS_LINE}
+        self.assertEqual(self.table(change=over, main=over, run={"rows": "bad"})[0], 1)
 
 
 BEGAN = 1_800_000_000
@@ -122,6 +199,14 @@ class Line60(unittest.TestCase):
             verdict, said = self.table(log)
             self.assertEqual(verdict, 0, said)
             self.assertIn("reached True, under the throttle or 15 s after False", said)
+
+    def test_a_pass_says_whether_the_point_was_met_while_the_throttle_was_on(self):
+        said = self.table(stop(70) + let_go(71))[1]
+        self.assertIn("VERDICT line60: PASS; a stop and let-go while the throttle was on: in 3 run(s)", said)
+        # Within the 15 s after it, which is not while it was on.
+        said = self.table(stop(95) + let_go(96))[1]
+        self.assertIn("VERDICT line60: PASS; no run of the change", said)
+        self.assertIn("that case was not tested", said)
 
     def test_307_mib_over_the_line_fails_the_change_only(self):
         line, log = judge.node_line(60), stop(70) + let_go(70)

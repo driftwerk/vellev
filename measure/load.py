@@ -381,7 +381,10 @@ def pct(values, p):
     return values[int(p * (len(values) - 1))] if values else None
 
 
+times = [s["t"] for s in cgroup]
 summary = {
+    "cgroup_first": times[0] if times else None, "cgroup_last": times[-1] if times else None,
+    "cgroup_gap": max((b - a for a, b in zip(times, times[1:])), default=None),
     "began": began, "took": took, "rows": sum(c for spans in acked.values() for _, c in spans),
     "batch_bytes": len(batch(1, 0, PER_REQUEST)), "throttle": throttle,
     "peak_anon": max((s.get("cg_anon", 0) for s in cgroup), default=0),

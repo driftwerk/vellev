@@ -37,8 +37,22 @@ same.
 ## Pass
 
 For each of throttle10 and throttle30, every run of `change`: not killed for
-memory in any phase, running when the load ends, peak under the line, and every
-acknowledged write read back. Every kill is reported, on either build.
+memory in any phase, peak under the line, and every acknowledged write read
+back. Every kill is reported, on either build.
+
+In every arm, a run of `change` also stops a pass if the node was not running
+when the load ended, after the row check or when it was removed at the end, or
+if it was started again for any reason. A node that is stopping is waited for
+before it is removed, and its exit code and OOM flag are recorded. A kill
+during the first start is a kill, not a run that did not happen.
+
+1,741 MiB stays the limit for `change` whatever `main` does. If `main` goes
+over it too, the report says so and does not blame `change` for going over, but
+the arm is still not a pass.
+
+A line60 PASS is always quoted with whether a run of `change` had a stop and
+let-go while the throttle was on. If none did, the report says that case was
+not tested.
 
 line60 is not held to the 1,741 MiB figure. It passes if no run of `change` is
 killed or loses an acknowledged write, every run of `change` has a load peak of
@@ -51,11 +65,16 @@ The same figure is recorded for `main`, where it judges nothing.
 
 ## A run proves nothing, and the arm is not a pass, if
 
-- the proxy refused no log put, or refused anything else;
+- the proxy refused no log put, or itself answered 502 or 503 to anything else
+  at any time up to the end of the run (its 502s are printed);
 - there was not exactly one throttle of the asked length, or the load ended
   before it did;
 - not all 64 had written when it started;
-- the rows could not be checked, or there are too few memory samples;
+- the rows could not be checked, or the node's state was not recorded;
+- there are fewer than 100 memory samples, they do not cover the whole load (the
+  first more than 2 s in, or the last more than 2 s before its end), or two
+  follow each other more than 2 s apart. The first, the last and the longest gap
+  are recorded. A peak seen over the line still counts;
 - (throttle10, change) no key was refused at least 4 times and then landed, or
   the node never logged `a head file was not put; trying again`. Four is one put
   by the store client (1 try and 3 more): fewer could be the client's own

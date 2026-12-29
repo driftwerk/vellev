@@ -16,14 +16,28 @@ mkdir -p "$out"
 record() { python3 -I "$here/judge.py" record "$out/$name.run.json" "$@"; }
 record build="$build" arm="$arm" throttle="$throttle" line="$line" rows=unchecked
 
+final() { docker inspect -f 'exit={{.State.ExitCode}} oomkilled={{.State.OOMKilled}} running={{.State.Running}}' node 2>/dev/null || echo gone; }
+# remove LABEL : how the node ended goes on record, then it is removed. A node
+# that is stopping is waited for; one still running after 30 s is recorded so.
+remove() {
+  timeout 30 docker wait node >/dev/null 2>&1
+  record end_$1="$(final)"
+  docker rm -f node >/dev/null
+}
+
 fresh "$image" || { echo "$name NO RUN: no store"; exit 1; }
-node "$image" 2g "$line" || { echo "$name NO RUN: the node did not start"; exit 1; }
+node "$image" 2g "$line" || {
+  docker logs node > "$out/$name.node.log" 2>&1
+  remove start
+  echo "$name NO RUN: the node did not start"
+  exit 1
+}
 timeout $((seconds + 600)) python3 -I -u "$here/load.py" throttle $api $metrics "$seconds" node \
   "$out/$name.json" $control "$throttle" "$at" 2>&1 | tee "$out/$name.load"
 record load_rc="${PIPESTATUS[0]}" after_load="$(state)"
 curl -sf $control/stats > "$out/$name.proxy.json"
 docker logs node > "$out/$name.node.log" 2>&1
-[ -f "$out/$name.json" ] || { echo "$name NO RUN: the load wrote nothing"; exit 1; }
+[ -f "$out/$name.json" ] || { remove load; echo "$name NO RUN: the load wrote nothing"; exit 1; }
 
 check() { # check LABEL : every acknowledged row, on the node that runs now
   timeout 900 python3 -I -u "$here/load.py" verify $api x 0 node "$out/$name.json" 2>&1 | tee "$out/$name.$1" | grep -v '^t[0-9]*: .* missing 0 wrong 0 refused_yet_held 0 never_sent_yet_held 0 '
@@ -42,7 +56,7 @@ record after_check="$(state)"
 if [ "$(state)" != "$up" ] || [ $rows = 1 ]; then
   rows=1
   for memory in 2g 8g; do
-    docker rm -f node >/dev/null
+    remove before_$memory
     sleep 35
     if node "$image" $memory "$line"; then
       check restart-$memory; rows=$?
@@ -53,6 +67,8 @@ if [ "$(state)" != "$up" ] || [ $rows = 1 ]; then
   done
 fi
 case $rows in 0) record rows=ok ;; 3) record rows=bad ;; esac
-docker rm -f node >/dev/null
+# Again, so that a 502 during the row check or a restart is counted too.
+curl -sf $control/stats > "$out/$name.proxy.json"
+remove final
 cat "$out/$name.run.json"
 echo

@@ -31,7 +31,7 @@ class State:
             self.until = 0.0
             self.windows = []  # [on, off asked]
             self.refused_log = 0
-            self.refused_other = 0  # must stay 0
+            self.refused_other = 0  # 502s and 503s of our own to other than log puts: must stay 0
             self.first_refused = self.last_refused = None
             self.passed = collections.Counter()
             self.by_key = collections.Counter()  # refusals of a key not yet landed
@@ -92,6 +92,13 @@ class Proxy(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def own(self, status, headers, body):
+        """An answer of the proxy's own making, not the store's."""
+        if status in (502, 503) and not is_log_put(self.command, self.path):
+            with STATE.lock:
+                STATE.refused_other += 1
+        self.answer(status, headers, body)
+
     def forward(self, body):
         """Send the request on as it came; one more try on a kept connection
         that the store had closed."""
@@ -120,13 +127,13 @@ class Proxy(BaseHTTPRequestHandler):
             return self.answer(501, [], b"the proxy does not pass chunked requests")
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         if STATE.refuses(self.command, self.path):
-            return self.answer(503, [("Content-Type", "application/xml")], SLOW_DOWN)
+            return self.own(503, [("Content-Type", "application/xml")], SLOW_DOWN)
         try:
             got, reply = self.forward(body)
         except (OSError, http.client.HTTPException) as error:
             with STATE.lock:
                 STATE.upstream_errors += 1
-            return self.answer(502, [], repr(error).encode())
+            return self.own(502, [], repr(error).encode())
         STATE.passed_on(self.command, self.path, got.status)
         kept = [(n, v) for n, v in got.getheaders() if n.lower() not in HOP and n.lower() != "content-length"]
         length = got.getheader("Content-Length") if self.command == "HEAD" else None

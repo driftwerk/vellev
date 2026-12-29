@@ -1,6 +1,6 @@
 """The proxy against a stand-in store that checks each signature: 503s reach
 log puts and nothing else, and what passes still verifies. No containers."""
-import http.client, json, os, sys, threading, unittest
+import http.client, json, os, socket, sys, threading, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -109,6 +109,18 @@ class Through(unittest.TestCase):
         self.assertEqual(stats["landed_after_refusals"], [5])
         self.assertEqual(stats["refused_never_landed"], 0)
         self.assertEqual(SEEN[-1][3], b"q")
+
+    def test_a_502_of_the_proxys_to_anything_but_a_log_put_is_counted(self):
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            nobody = "127.0.0.1:%d" % taken.getsockname()[1]
+        self.addCleanup(setattr, proxy, "UPSTREAM", proxy.UPSTREAM)
+        proxy.UPSTREAM = nobody
+        self.assertEqual(self.send("PUT", LOG, body=b"q")[0], 502)
+        self.assertEqual(self.ask("GET", "/stats")["refused_other"], 0)
+        self.assertEqual(self.send("GET", LOG)[0], 502)
+        stats = self.ask("GET", "/stats")
+        self.assertEqual((stats["refused_other"], stats["upstream_errors"]), (1, 2))
 
     def test_nothing_is_refused_without_a_throttle(self):
         self.assertEqual(self.send("PUT", LOG, body=b"q")[0], 200)

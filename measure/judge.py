@@ -14,6 +14,9 @@ def node_line(percent):
 
 
 PASS_LINE = node_line(85)
+OVER_LINE = "peak anon at or over the line"
+# The longest the memory samples may leave unseen, at either end or between two.
+GAP_AT_MOST = 2
 # line60: how far over its own line a run of the change may not go. It is the
 # room the real line leaves under the limit.
 OVER_AT_MOST = 307 << 20
@@ -79,9 +82,9 @@ def stops_then_let_go(path, began, ended):
     return pairs
 
 
-def under_throttle(pairs, windows):
-    """Whether a pair lies within a throttle or the seconds just after it."""
-    return any(on <= stopped and let_go <= off + AFTER_THROTTLE
+def under_throttle(pairs, windows, after=AFTER_THROTTLE):
+    """Whether a pair lies within a throttle or the `after` seconds past it."""
+    return any(on <= stopped and let_go <= off + after
                for stopped, let_go in pairs for on, off in windows)
 
 
@@ -93,24 +96,42 @@ def over_line(run, load):
 def judge_run(run, load, proxy, logs):
     """(failures, reasons the run proves nothing) of one run."""
     failed, nothing = [], []
-    if "after_load" not in run:
-        return failed, ["no run: the store or the node did not start, or the load wrote nothing"]
     killed = any("oomkilled=true" in str(v) for v in run.values())
     if killed:
         failed.append("killed for memory")
-    elif run.get("after_load") != "oomkilled=false running=true":
+    for key, value in run.items():
+        if key.startswith("end_") and key != "end_final" and "running=false" in value and not killed:
+            failed.append(f"node had stopped when removed: {key} {value}")
+    if "after_load" not in run:
+        return failed, ["no run: the store or the node did not start, or the load wrote nothing"]
+    if not killed and run.get("after_load") != "oomkilled=false running=true":
         failed.append(f"node not running after the load: {run.get('after_load')}")
+    if any(key.startswith("restart_") for key in run):
+        failed.append("the node was started again")
+    for key in ("after_check", "end_final"):
+        if key not in run:
+            nothing.append(f"no node state recorded at {key}")
+        elif "running=true" not in run[key]:
+            failed.append(f"node not running at {key}: {run[key]}")
     if run.get("rows") == "bad":
         failed.append("acknowledged rows missing or wrong")
     elif run.get("rows") != "ok":
         nothing.append("rows not checked")
     if not load or load.get("cgroup_samples", 0) < 100:
         nothing.append("no memory samples")
+    first, last, gap = (load.get(key) for key in ("cgroup_first", "cgroup_last", "cgroup_gap"))
+    if None in (first, last, gap) or first > GAP_AT_MOST or last < load.get("took", 0) - GAP_AT_MOST:
+        nothing.append("the memory samples do not cover the whole load")
+    elif gap > GAP_AT_MOST:
+        nothing.append(f"the memory samples have a gap of {gap:.1f} s, over {GAP_AT_MOST}")
+    # A peak seen is over the line however much else went unseen.
+    if "peak_anon" not in load:
+        pass
     elif run.get("arm") == "line60":
         if over_line(run, load) >= OVER_AT_MOST:
             failed.append(f"peak anon went {over_line(run, load) / 2**20:.1f} MiB over its line, 307 or more")
     elif load["peak_anon"] >= PASS_LINE:
-        failed.append(f"peak anon {load['peak_anon']} at or over the line {PASS_LINE}")
+        failed.append(f"{OVER_LINE}: {load['peak_anon']}, the line {PASS_LINE}")
     wanted = float(run.get("throttle", 0))
     throttle = load.get("throttle", {})
     if not proxy.get("refused_log"):
@@ -136,6 +157,8 @@ def judge_run(run, load, proxy, logs):
 
 def table(out, arm, wanted_runs):
     verdict, seen, reached_by_change = 0, {"main": 0, "change": 0}, 0
+    change_over = change_failed_otherwise = main_over = False
+    reached_while_on = 0
     for path in sorted(glob.glob(f"{out}/*.run.json")):
         run = read(path)
         if run.get("arm") != arm:
@@ -151,11 +174,14 @@ def table(out, arm, wanted_runs):
         pairs = stops_then_let_go(f"{out}/{name}.node.log", began, began + load.get("took", 0)) if began else []
         reached = bool(pairs)
         reached_by_change += reached and run.get("build") == "change"
+        reached_while_on += run.get("build") == "change" and under_throttle(pairs, proxy.get("windows") or [], 0)
         leases_lost = [v for k, v in load.get("last_metrics", {}).items() if 'change="lost"' in k]
         print(f"{name}: leases lost {leases_lost}, peak anon {load.get('peak_anon', 0) / 2**20:.0f} MiB (line {PASS_LINE / 2**20:.0f}), "
               f"killed {any('oomkilled=true' in str(v) for v in run.values())}, restarts {restarts}, "
               f"rows {run.get('rows')}, acked rows {load.get('rows')}, 429s {statuses.get('429', 0)}, "
-              f"write statuses {statuses}, log puts refused {proxy.get('refused_log')}, {logs}, "
+              f"write statuses {statuses}, log puts refused {proxy.get('refused_log')}, "
+              f"proxy 502s {proxy.get('upstream_errors')} (502s and 503s to other than log puts {proxy.get('refused_other')}), "
+              f"memory samples {load.get('cgroup_first')} to {load.get('cgroup_last')} s, longest gap {load.get('cgroup_gap')} s, {logs}, "
               f"line point reached {reached}, under the throttle or {AFTER_THROTTLE} s after "
               f"{under_throttle(pairs, proxy.get('windows') or [])}")
         if arm == "line60" and load.get("peak_anon"):
@@ -163,21 +189,35 @@ def table(out, arm, wanted_runs):
                   f"{over_line(run, load) / 2**20:.1f} MiB")
         # main is what the change is compared with: what it does is reported,
         # and a run of it that proves nothing still spoils the comparison.
-        if run.get("build") == "change" and failed:
-            verdict = 1
+        if run.get("build") == "change":
+            over = sum(why.startswith(OVER_LINE) for why in failed)
+            change_over |= over > 0
+            change_failed_otherwise |= len(failed) > over
+        elif arm != "line60":
+            main_over |= load.get("peak_anon", 0) >= PASS_LINE
         if nothing and verdict == 0:
             verdict = 2
         for why in failed:
             print(f"  FAILED ({run.get('build')}): {why}")
         for why in nothing:
             print(f"  PROVES NOTHING: {why}")
+    if change_failed_otherwise or (change_over and not main_over):
+        verdict = 1
+    elif change_over:
+        print("main went over the line too: the change is not blamed for going over, and this is still not a pass")
+        verdict = 2
     if min(seen.values()) < wanted_runs:
         print(f"runs missing: {seen}, {wanted_runs} of each wanted")
         verdict = verdict or 2
     if arm == "line60" and not reached_by_change:
         print("no run of the change stopped a merge and let its tenant go at the line: the point was not tested")
         verdict = verdict or 2
-    print(f"VERDICT {arm}:", ("PASS", "FAIL", "NOT A PASS")[verdict])
+    quoted = ""
+    if arm == "line60" and verdict == 0:
+        quoted = (f"; a stop and let-go while the throttle was on: in {reached_while_on} run(s) of the change"
+                  if reached_while_on else
+                  "; no run of the change had a stop and let-go while the throttle was on: that case was not tested")
+    print(f"VERDICT {arm}: {('PASS', 'FAIL', 'NOT A PASS')[verdict]}{quoted}")
     return verdict
 
 
