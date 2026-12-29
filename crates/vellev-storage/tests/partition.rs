@@ -805,6 +805,41 @@ async fn a_stop_while_asking_who_is_current_leaves_an_unnamed_write_certainly_no
     );
 }
 
+/// DW-1261. A stop during a commit leaves its outcome unknown, also after a
+/// caller of the same writer was dropped while asking who is current.
+#[tokio::test]
+async fn a_stop_during_a_commit_is_uncertain_after_an_asking_was_dropped() {
+    let cluster = Cluster::new().await;
+    let unreliable = Arc::new(Unreliable::over(cluster.coordinator.clone()));
+    let writer = Arc::new(cluster.writer_on(unreliable.clone()).await);
+    writer.commit(vec![create("notes")]).await.unwrap();
+    let commits = GroupCommitter::spawn(writer.clone(), 8, 8);
+    // A check that runs to its end.
+    commits.submit(vec![delete("notes", 2)]).await.unwrap();
+
+    let gate = Arc::new(Gate::default());
+    *unreliable.read_gate.lock().unwrap() = Some(gate.clone());
+    let asking = writer.clone();
+    let dropped = tokio::spawn(async move { asking.commit(vec![delete("notes", 2)]).await });
+    gate.reached.notified().await;
+    dropped.abort();
+    assert!(dropped.await.unwrap_err().is_cancelled());
+    assert!(!writer.is_closed(), "nothing was tried to be committed");
+
+    unreliable.unanswered.store(true, Ordering::SeqCst);
+    let committing = commits.clone();
+    let write = tokio::spawn(async move { committing.submit(vec![upsert("notes", 1, 1)]).await });
+    while unreliable.asked_unanswered.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    commits.stop();
+    let answered = write.await.unwrap();
+    assert!(
+        matches!(answered, Err(StorageError::Shared(_))),
+        "{answered:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_fenced_writer_cannot_checkpoint() {
     let cluster = Cluster::new().await;

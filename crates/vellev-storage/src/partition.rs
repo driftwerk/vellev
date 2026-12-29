@@ -3201,9 +3201,11 @@ impl Writer {
         batches: Vec<Batch>,
         made: Embedded,
     ) -> Result<Vec<Result<Receipt>>> {
-        self.asking.store(false, Ordering::SeqCst);
         self.not_lost()?;
         let turn = self.turn().await?;
+        // Only with the turn held: before it, another caller of this writer
+        // may yet be dropped while asking, and leave it set.
+        self.asking.store(false, Ordering::SeqCst);
         if self.restoring.load(Ordering::SeqCst) {
             return Ok(batches
                 .iter()
