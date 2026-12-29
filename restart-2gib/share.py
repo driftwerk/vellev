@@ -1084,17 +1084,27 @@ def check(ledger, maybe):
 
 def require_no_decay(n):
     """The node's whole log must say both decay times were set to 0, and no later
-    line may set either to anything else. If not, the job ends here, before any
+    line may set either to anything else. A line not there yet is waited for,
+    up to 5 s; another value is not. If not shown, the job ends here, before any
     request: not measured."""
-    got = subprocess.run(["docker", "logs", "node"], capture_output=True, text=True, errors="replace")
-    last, said = {}, []
-    for line in (got.stdout + got.stderr).splitlines():
-        key, _, value = line.partition("Set conf value: ")[2].partition(":")
-        if key in DECAY:
-            last[key] = value.strip()
-            said.append(line)
-    say(f"ALLOCATOR start={n}: " + ("\n".join(["the node's log says:", *said]) if said else "no line on decay"))
-    wrong = [key for key in DECAY if last.get(key) != "0"]
+    since, waited = None, 0.0
+    while True:
+        got = subprocess.run(["docker", "logs", "node"], capture_output=True, text=True, errors="replace")
+        last, said = {}, []
+        for line in (got.stdout + got.stderr).splitlines():
+            key, _, value = line.partition("Set conf value: ")[2].partition(":")
+            if key in DECAY:
+                last[key] = value.strip()
+                said.append(line)
+        wrong = [key for key in DECAY if last.get(key) != "0"]
+        other = any(value != "0" for value in last.values())
+        if other or not (wrong or got.returncode) or waited >= 5:
+            break
+        since = since or time.time()
+        time.sleep(0.1)
+        waited = time.time() - since
+    say(f"ALLOCATOR start={n}: waited {waited:.1f}s; "
+        + ("\n".join(["the node's log says:", *said]) if said else "no line on decay"))
     if got.returncode or wrong:
         why = f"not shown to be at 0 by the node's log: {', '.join(wrong) or 'the log could not be read'}"
         say(f"RESULT cell={CELL} job={JOB} start={n} score=[NOT MEASURED: {why}] data=not checked memory=[not judged]")
