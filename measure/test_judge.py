@@ -12,7 +12,8 @@ def acked_at(at, tenants=64):
 
 
 # Long after any throttle these tests make.
-LOAD = {"cgroup_samples": 700, "peak_anon": 1 << 30, "took": 150, "last_acked": acked_at(2_000_000_000),
+LOAD = {"cgroup_samples": 700, "peak_anon": 1 << 30, "began": 1_800_000_000, "took": 150,
+        "last_acked": acked_at(2_000_000_000),
         "cgroup_first": 0.3, "cgroup_last": 150.4, "cgroup_gap": 0.4,
         "throttle": {"started": 60, "writers_acked_before": 64}}
 PROXY = {"refused_log": 500, "refused_other": 0, "windows": [[100.0, 110.0]], "landed_after_refusals": [9]}
@@ -95,10 +96,33 @@ class Rules(unittest.TestCase):
 
     def test_the_change_must_have_all_64_acked_after_the_throttle(self):
         # PROXY's throttle ends at 110.
+        def said(last_acked):
+            return [why for why in judged("load", last_acked=last_acked)[1] if "after the throttle ended" in why]
+
         stuck = dict(acked_at(120.0), t7=105.0)
         for last_acked in (stuck, acked_at(110.0), acked_at(120.0, 63), {}):
-            self.assertTrue(judged("load", last_acked=last_acked)[1], last_acked)
-        self.assertEqual(judged("load", last_acked=acked_at(110.1)), ([], []))
+            self.assertTrue(said(last_acked), last_acked)
+        self.assertEqual(said(acked_at(110.1)), [])
+
+    def test_sixteen_tenants_must_still_be_acked_in_the_final_30_s(self):
+        # The load runs from 0 to 150: its final 30 s are from 120 on.
+        def judged_with(at_the_end):
+            last_acked = dict(acked_at(115.0), **acked_at(120.0, at_the_end))
+            return judged("load", began=0, last_acked=last_acked)
+
+        self.assertEqual(judged_with(16), ([], []))
+        failed, nothing = judged_with(15)
+        self.assertEqual((failed, len(nothing)), ([], 1))
+        self.assertIn("final 30 s of the load: 15, under 16", nothing[0])
+        for build, run in (("main", {"build": "main"}), ("killed", {"after_load": "oomkilled=true running=false"})):
+            why = judge.judge_run(dict(RUN, **run), dict(LOAD, began=0, last_acked={}), PROXY, LOGS)[1]
+            self.assertFalse([w for w in why if "final 30 s" in w], build)
+
+    def test_a_missing_or_zero_peak_proves_nothing(self):
+        for load in (dict(LOAD, peak_anon=0), {k: v for k, v in LOAD.items() if k != "peak_anon"}):
+            for arm in ("throttle10", "line60"):
+                nothing = judge.judge_run(dict(RUN, arm=arm), load, PROXY, LOGS)[1]
+                self.assertIn("no peak of anon recorded", nothing, arm)
 
     def test_the_acks_of_main_and_of_a_killed_run_decide_nothing(self):
         load = dict(LOAD, last_acked={})
@@ -140,10 +164,12 @@ class Table(unittest.TestCase):
             return verdict, said.getvalue()
 
     def test_how_many_were_acked_after_the_throttle_is_printed_for_every_run(self):
-        verdict, said = self.table(main={"last_acked": acked_at(200.0, 5)})
+        verdict, said = self.table(main={"began": 0, "last_acked": acked_at(200.0, 5)})
         self.assertEqual(verdict, 0, said)
         self.assertEqual(said.count("tenants acked after the throttle 5,"), 3, said)
         self.assertEqual(said.count("tenants acked after the throttle 64,"), 3, said)
+        self.assertEqual(said.count("tenants acked in the final 30 s 5,"), 3, said)
+        self.assertEqual(said.count("tenants acked in the final 30 s 64,"), 3, said)
 
     def test_the_proxys_502s_are_printed(self):
         self.assertIn("proxy 502s 7", self.table()[1])

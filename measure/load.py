@@ -239,7 +239,8 @@ def writer(name):
         counted("write", status)
         if status == 200 or status in FINAL:
             if status == 200:
-                last_acked[name] = time.time()
+                if not stop.is_set():  # an answer awaited past the end is not a write under load
+                    last_acked[name] = time.time()
                 acked[name].append((n, PER_REQUEST))
                 latency.append(time.time() - began)
             else:

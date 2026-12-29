@@ -56,6 +56,11 @@ A line60 PASS is always quoted with whether a run of `change` had a stop and
 let-go while the throttle was on. If none did, the report says that case was
 not tested.
 
+Any PASS is quoted with its acknowledged rows and write statuses. Any peak of
+`main`'s is quoted with its tenants acknowledged after the throttle and its
+acknowledged rows; if that count of tenants is under 64, the report does not say
+that `change` uses more memory than `main`.
+
 line60 is not held to the 1,741 MiB figure. It passes if no run of `change` is
 killed or loses an acknowledged write, every run of `change` has a load peak of
 anon less than 307 MiB over its own line (60%, about 1,229 MiB), and at least
@@ -77,10 +82,15 @@ The same figure is recorded for `main`, where it judges nothing.
   first more than 2 s in, or, unless the node was killed, the last more than 2 s
   before its end), or two follow each other more than 2 s apart. The first, the
   last and the longest gap are recorded. A peak seen over the line still counts;
+- no peak of anon was recorded, or it is zero;
 - (`change`, not killed) not all 64 tenants had a write acknowledged after the
-  throttle ended: a node that stops taking writes holds little memory for want
-  of load. For `main` the number is only printed, as writers closed by the
-  throttle are the fault being fixed. It is printed for every run;
+  throttle ended and before the load did: a node that stops taking writes holds
+  little memory for want of load. For `main` the number is only printed, as
+  writers closed by the throttle are the fault being fixed. It is printed for
+  every run;
+- (`change`, not killed) fewer than 16 of the 64 tenants had their last
+  acknowledgement in the final 30 s of the load. The number is printed for every
+  run;
 - (throttle10, change) no key was refused at least 4 times and then landed, or
   the node never logged `a head file was not put; trying again`. Four is one put
   by the store client (1 try and 3 more): fewer could be the client's own

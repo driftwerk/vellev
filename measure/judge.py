@@ -21,6 +21,8 @@ GAP_AT_MOST = 2
 # room the real line leaves under the limit.
 OVER_AT_MOST = 307 << 20
 TENANTS = 64
+# At least this many must still be acknowledged in the load's last seconds.
+STILL_WRITING, AT_THE_END = 16, 30
 STOPPED = "at the memory line: a merge is stopped"
 LET_GO = "let go of a tenant at the memory line"
 LOG_LINES = {
@@ -97,6 +99,15 @@ def acked_after_throttle(load, proxy):
     return sum(at > ended for at in load.get("last_acked", {}).values())
 
 
+def acked_at_the_end(load):
+    """How many tenants had their last acknowledgement in the load's final
+    AT_THE_END seconds, or None if the load's times were not recorded."""
+    if "began" not in load or "took" not in load:
+        return None
+    since = load["began"] + load["took"] - AT_THE_END
+    return sum(at >= since for at in load.get("last_acked", {}).values())
+
+
 def over_line(run, load):
     """Bytes the load's peak anon went past the run's own line; less than 0 under it."""
     return load["peak_anon"] - node_line(int(run.get("line", 85)))
@@ -136,8 +147,8 @@ def judge_run(run, load, proxy, logs):
     elif gap > GAP_AT_MOST:
         nothing.append(f"the memory samples have a gap of {gap:.1f} s, over {GAP_AT_MOST}")
     # A peak seen is over the line however much else went unseen.
-    if "peak_anon" not in load:
-        pass
+    if not load.get("peak_anon"):
+        nothing.append("no peak of anon recorded")
     elif run.get("arm") == "line60":
         if over_line(run, load) >= OVER_AT_MOST:
             failed.append(f"peak anon went {over_line(run, load) / 2**20:.1f} MiB over its line, 307 or more")
@@ -149,6 +160,10 @@ def judge_run(run, load, proxy, logs):
         after = acked_after_throttle(load, proxy)
         if after != TENANTS:
             nothing.append(f"tenants acknowledged after the throttle ended: {after}, not all {TENANTS}")
+        at_end = acked_at_the_end(load)
+        if at_end is None or at_end < STILL_WRITING:
+            nothing.append(f"tenants acknowledged in the final {AT_THE_END} s of the load: {at_end}, "
+                           f"under {STILL_WRITING}")
     wanted = float(run.get("throttle", 0))
     throttle = load.get("throttle", {})
     if not proxy.get("refused_log"):
@@ -200,6 +215,7 @@ def table(out, arm, wanted_runs):
               f"proxy 502s {proxy.get('upstream_errors')} (502s and 503s to other than log puts {proxy.get('refused_other')}), "
               f"memory samples {load.get('cgroup_first')} to {load.get('cgroup_last')} s, longest gap {load.get('cgroup_gap')} s, {logs}, "
               f"tenants acked after the throttle {acked_after_throttle(load, proxy)}, "
+              f"tenants acked in the final {AT_THE_END} s {acked_at_the_end(load)}, "
               f"line point reached {reached}, under the throttle "
               f"{under_throttle(pairs, proxy.get('windows') or [])}")
         if arm == "line60" and load.get("peak_anon"):
