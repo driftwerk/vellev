@@ -714,6 +714,45 @@ fn backups(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt:
         ConstCounter::new(report.failures(stage))
             .encode(family.encode_family(&[("stage", stage.name())])?)?;
     }
+    summaries(encoder, node)
+}
+
+/// What the node remembers of backup records so as not to read them every
+/// pass (DW-1005), and where that did not help.
+fn summaries(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt::Error> {
+    let counts = node.backup_summaries();
+    let counter = ConstCounter::new(0u64);
+    let mut family = encoder.encode_descriptor(
+        "backup_prune_held_back",
+        "Passes that deleted nothing for want of a sure view of the records, by why: a record listed was gone when read (gone), counted whether or not there was anything to prune; a record always kept read otherwise than before (differed), or the records listed changed while the pass ran (listing), both counted only when there was something to delete",
+        None,
+        counter.metric_type(),
+    )?;
+    for (why, count) in [
+        ("gone", counts.held_back_gone),
+        ("differed", counts.held_back_differed),
+        ("listing", counts.held_back_listing),
+    ] {
+        ConstCounter::new(count).encode(family.encode_family(&[("why", why)])?)?;
+    }
+    ConstCounter::new(counts.unfit).encode(encoder.encode_descriptor(
+        "backup_summaries_unfit",
+        "Times what was remembered of a tenant's backup records was not kept, or was dropped, for want of memory: its records are all read on its next pass",
+        None,
+        counter.metric_type(),
+    )?)?;
+    ConstCounter::new(counts.unproven).encode(encoder.encode_descriptor(
+        "backup_records_unproven",
+        "Backup records read and not remembered because the store's ETag was not their MD5: where this grows with every pass, passes read every record",
+        None,
+        counter.metric_type(),
+    )?)?;
+    gauge_of(counts.bytes).encode(encoder.encode_descriptor(
+        "backup_summary_bytes",
+        "About how many bytes the node remembers of backup records, counted in its memory budget",
+        None,
+        MetricType::Gauge,
+    )?)?;
     Ok(())
 }
 
@@ -1266,6 +1305,13 @@ impl Collector for Counted {
         for (outcome, count) in [("opened", opened), ("failed", failed)] {
             ConstCounter::new(count).encode(family.encode_family(&[("outcome", outcome)])?)?;
         }
+        let counter = ConstCounter::new(node.opens_given_up_for_a_copy());
+        counter.encode(encoder.encode_descriptor(
+            "opens_given_up_for_a_copy",
+            "Writers not opened as the node's copy of the tenant was still in use",
+            None,
+            counter.metric_type(),
+        )?)?;
         let merges = node.merges();
         let counter = ConstCounter::new(node.sweeps());
         counter.encode(encoder.encode_descriptor(
@@ -1596,6 +1642,36 @@ pub(crate) async fn timed<F: Future>(stage: Stage, future: F) -> F::Output {
     let output = future.await;
     record(stage, began.elapsed());
     output
+}
+
+/// A stage a request goes through in more than one part, as one that takes
+/// its reader again once its text is embedded: recorded once, the parts
+/// added up, when this is dropped.
+pub(crate) struct InParts {
+    stage: Stage,
+    took: Option<Duration>,
+}
+
+impl InParts {
+    pub(crate) fn of(stage: Stage) -> Self {
+        Self { stage, took: None }
+    }
+
+    /// `future`, as one part of the stage; not if it is dropped unfinished.
+    pub(crate) async fn timed<F: Future>(&mut self, future: F) -> F::Output {
+        let began = Instant::now();
+        let output = future.await;
+        *self.took.get_or_insert(Duration::ZERO) += began.elapsed();
+        output
+    }
+}
+
+impl Drop for InParts {
+    fn drop(&mut self) {
+        if let Some(took) = self.took {
+            record(self.stage, took);
+        }
+    }
 }
 
 /// Record what a read of the request on this task did, and that the read
