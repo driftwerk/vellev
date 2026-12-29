@@ -348,6 +348,7 @@ def one_run(number, step, arm, acknowledged, reached):
             f"marks={','.join(f'{k}:{v}' for k, v in sorted(marks.items())) or '-'}{void}")
     print(line, flush=True)
     return {"step": step, "arm": arm, "died": died, "survived": not died and invalid is None,
+            "state": state, "rows": judge(acknowledged, found),
             "line": line, "fields": fields, "marks": marks}
 
 
@@ -372,6 +373,22 @@ def missing_of(run):
     return missing
 
 
+def trial_gate(results):
+    """Say whether the trial passed, and give its exit code. A node KILLED is a
+    result, and its row result is not judged."""
+    wrong = []
+    for r in results:
+        if r["state"].startswith("INVALID") or r["state"] == "DIED-WHILE-COUNTING":
+            wrong.append(f"TRIAL WRONG {r['step']}: {r['state']}")
+        elif r["state"] == "survived" and r["rows"] != "rows-match":
+            wrong.append(f"TRIAL WRONG {r['step']}: {r['rows']}")
+    wrong += [f"TRIAL MISSING {r['step']}: {m}" for r in results for m in missing_of(r)]
+    for line in wrong:
+        print(line, flush=True)
+    print(f"TRIAL {'FAILED' if wrong else 'PASSED'}", flush=True)
+    return 1 if wrong else 0
+
+
 def main():
     acknowledged, reached = fill()
     # Within a twentieth either way: otherwise another state, and not made.
@@ -386,11 +403,8 @@ def main():
         if step == S2 and run["died"] and (S1, arm) in by and by[(S1, arm)]["survived"]:
             print(f"RESULT ALARM step 2 killed where step 1 survived: job={JOB} try={TRY} arm={arm}", flush=True)
     if JOB == "trial":
-        missing = [f"{r['step']}: {m}" for r in results for m in missing_of(r)]
-        for m in missing:
-            print(f"TRIAL MISSING {m}", flush=True)
-        print(f"TRIAL {'FAILED' if missing else 'PASSED'}", flush=True)
-        sys.exit(1 if missing else 0)
+        sys.exit(trial_gate(results))
 
 
-main()
+if __name__ == "__main__":
+    main()
