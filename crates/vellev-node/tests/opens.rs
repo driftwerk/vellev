@@ -564,6 +564,120 @@ async fn a_failed_open_frees_the_place() {
     opened(second).await;
 }
 
+/// DW-1214. An open given up for a copy still held by a read frees the place
+/// for a large backlog and its lease: the next in line opens, and another
+/// node can take the tenant.
+#[tokio::test]
+async fn an_open_given_up_for_a_held_copy_frees_the_place_and_the_lease() {
+    let shared = Shared::new();
+    shared.backlog("one", &[40; 5]).await;
+    shared.backlog("two", &[40; 5]).await;
+    let node = shared.node_with(|settings| {
+        settings.unflushed_bytes = Some(BOUND);
+        settings.copy_let_go_within = Duration::from_secs(4);
+    });
+    let tenant = id("one");
+    let read = node.reader(&tenant, Freshness::Eventual);
+    let held = within("the copy", read).await.unwrap();
+    let first = opening(&node, "one");
+    a_while().await;
+    let second = opening(&node, "two");
+    a_while().await;
+    assert!(!first.is_finished(), "it did not wait for the copy");
+    assert!(!second.is_finished(), "it did not wait in line");
+    assert_eq!(shared.store.puts_for("two"), 0, "it replayed beside");
+    let first = within("the first", first).await.unwrap();
+    assert!(matches!(first, Err(NodeError::CopyHeld { .. })));
+    opened(second).await;
+    assert_eq!(node.copies_held_back(), 0);
+    opened(opening(&shared.node(), "one")).await;
+    drop(held);
+}
+
+/// DW-1214. And the room reserved under the bound for its lot.
+#[tokio::test]
+async fn an_open_given_up_for_a_held_copy_frees_its_reserved_room() {
+    let shared = Shared::new();
+    shared.backlog("one", &[40; 5]).await;
+    let node = shared.node_with(|settings| {
+        settings.unflushed_bytes = Some(BOUND);
+        settings.copy_let_go_within = Duration::from_millis(500);
+    });
+    let healthy = create(&node, "healthy").await;
+    healthy.write(vec![notes()]).await.unwrap();
+    let tenant = id("one");
+    let read = node.reader(&tenant, Freshness::Eventual);
+    let held = within("the copy", read).await.unwrap();
+    let first = within("the open", opening(&node, "one")).await.unwrap();
+    assert!(matches!(first, Err(NodeError::CopyHeld { .. })));
+    shared.store.set(|gate| gate.puts.push("healthy"));
+    assert!(offered(&healthy, 0, 220).await);
+    // 222 held is under the bound of 256, and with a lot of 64 still
+    // reserved would be past it.
+    assert!(offered(&healthy, 1_000, 2).await, "the room is still taken");
+    shared.store.set(|gate| gate.puts.clear());
+    drop(held);
+}
+
+/// DW-1214. A copy already open goes on answering while the writer's open of
+/// its tenant waits in line.
+#[tokio::test]
+async fn a_copy_already_open_answers_while_the_writer_waits_in_line() {
+    let shared = Shared::new();
+    shared.backlog("one", &[40; 5]).await;
+    shared.backlog("two", &[40; 5]).await;
+    let node = shared.node();
+    let tenant = id("two");
+    let read = node.reader(&tenant, Freshness::Eventual);
+    drop(within("the copy", read).await.unwrap());
+    let first = replaying(&shared, &node, "one").await;
+    let second = opening(&node, "two");
+    a_while().await;
+    assert!(!second.is_finished(), "it did not wait in line");
+    let read = node.reader(&tenant, Freshness::Eventual);
+    let read = within("a read in line", read).await.unwrap();
+    assert!(read.follows(), "not read from the copy");
+    assert_eq!(node.opens().copies, 1);
+    drop(read);
+    shared.store.set(|gate| gate.puts.clear());
+    opened(first).await;
+    opened(second).await;
+}
+
+/// DW-1214. No new copy is begun of a tenant whose writer's open waits in
+/// line. A caller that stops waiting does not end that open, so the mark
+/// stays as long as the open does, and goes with it.
+#[tokio::test]
+async fn no_new_copy_is_begun_in_line_though_the_caller_is_dropped() {
+    let shared = Shared::new();
+    shared.backlog("one", &[40; 5]).await;
+    shared.backlog("two", &[40; 5]).await;
+    let node = shared.node();
+    let first = replaying(&shared, &node, "one").await;
+    let second = opening(&node, "two");
+    a_while().await;
+    assert_eq!(node.copies_held_back(), 1);
+    second.abort();
+    assert!(second.await.unwrap_err().is_cancelled());
+    let read = tokio::spawn({
+        let node = node.clone();
+        async move {
+            let read = node.reader(&id("two"), Freshness::Eventual).await;
+            read.map(|read| read.follows())
+        }
+    });
+    a_while().await;
+    assert!(!read.is_finished(), "the read did not wait");
+    assert_eq!(node.opens().copies, 0, "a copy was begun");
+    assert_eq!(node.copies_held_back(), 1, "the open goes on");
+    shared.store.set(|gate| gate.puts.clear());
+    opened(first).await;
+    until("the open did not go on", || node.opens().writers == 2).await;
+    until("the mark was left", || node.copies_held_back() == 0).await;
+    let followed = within("the read", read).await.unwrap().unwrap();
+    assert!(!followed, "read from a copy");
+}
+
 #[tokio::test]
 async fn a_queued_open_ends_as_the_node_stops() {
     let shared = Shared::new();
