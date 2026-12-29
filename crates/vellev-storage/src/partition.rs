@@ -8340,8 +8340,8 @@ mod tests {
         (writer.unwrap().merging_with(MERGING), coordinator)
     }
 
-    /// Blobs that, once told to, fail every put of a log file, noting when
-    /// each was asked for.
+    /// Blobs that note when each put of a log file was asked for and, once
+    /// told to, fail it.
     #[derive(Debug)]
     struct FailingLogs {
         inner: ObjectBlobs,
@@ -8362,12 +8362,14 @@ mod tests {
     #[async_trait::async_trait]
     impl Blobs for FailingLogs {
         async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
-            if key.contains("/log/") && self.failing.load(Ordering::SeqCst) {
+            if key.contains("/log/") {
                 self.asked.lock().unwrap().push(Instant::now());
-                return Err(StorageError::Blob {
-                    key: key.to_string(),
-                    source: "throttled".into(),
-                });
+                if self.failing.load(Ordering::SeqCst) {
+                    return Err(StorageError::Blob {
+                        key: key.to_string(),
+                        source: "throttled".into(),
+                    });
+                }
             }
             self.inner.put(key, bytes).await
         }
@@ -8388,7 +8390,7 @@ mod tests {
     #[test]
     fn no_put_of_a_log_begins_later_than_half_the_lease_or_fifteen_seconds() {
         paused().block_on(async {
-            for (lease, within) in [(30, 15), (10, 5)] {
+            for (lease, within) in [(60, 15), (10, 5)] {
                 let (lease, within) = (Duration::from_secs(lease), Duration::from_secs(within));
                 let blobs = FailingLogs::new();
                 let (writer, _) = writer_leased(blobs.clone(), lease).await;

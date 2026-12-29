@@ -55,8 +55,9 @@ later than 15 seconds after the first, or half the lease if that is shorter
 (DW-1170). A try already under way is waited for until its upload ends or
 times out; a large file goes up in parts, so that can take longer than one
 request to the store. A write can therefore take longer where before it
-failed at once: usually up to about 20 seconds, but minutes if the store
-stops answering. A client that times out first does not know whether the
+failed at once: usually up to about 20 seconds. If the store stops
+answering, a write could already take minutes, and can now take up to about
+15 seconds more. A client that times out first does not know whether the
 write was made. A refusal for permission is not tried again.
 
 A node notices that the coordinator's database was restored to an earlier
