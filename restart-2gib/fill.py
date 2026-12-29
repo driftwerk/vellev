@@ -6,7 +6,7 @@ fill.py ARM JOB    (image tagged vellev:build; the settings are test values)
 Each fill starts from empty volumes and a new database, and has one FILL_RESULT
 line, also when it was not run. After a kill the kernel's whole report is printed.
 """
-import os, subprocess, sys, traceback
+import os, subprocess, sys, time, traceback
 
 ARM, JOB = sys.argv[1], int(sys.argv[2])
 assert ARM in ("LOOP", "PLAIN")
@@ -46,6 +46,7 @@ class Sampler(share.Sampler):
                 with open(f"{self.base}/memory.current") as f:
                     current = int(f.read())
                 stat = self.fields("memory.stat")
+                read_at = time.monotonic()
                 now = {key: int(stat[key]) for key in KEYS}
                 self.read += 1
                 for key, value in now.items():
@@ -55,6 +56,10 @@ class Sampler(share.Sampler):
                 if current >= self.top:  # of equal readings, the latest
                     self.top, self.at_top = current, now
                 self.oom_kills = max(self.oom_kills, int(self.fields("memory.events")["oom_kill"]))
+                if self.oom_kills:
+                    self.noticed = self.noticed or time.monotonic()
+                else:  # read before the events that show no kill
+                    self.seen = (read_at, stat)
                 with open(f"{self.base}/memory.peak") as f:
                     self.peak = max(self.peak, int(f.read()))
             except (OSError, KeyError, ValueError):

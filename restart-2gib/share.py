@@ -84,7 +84,7 @@ def node_log(lines=60):
 
 
 def kernel_lines():
-    said = sh("sudo", "dmesg", check=False).splitlines()
+    said = sh("sudo", *DMESG, check=False).splitlines()
     return [line for line in said if any(w in line.lower() for w in ("oom-kill", "out of memory", "killed process"))]
 
 
@@ -95,14 +95,21 @@ def kernel_lines():
 NODE_IDS, CONTROL_IDS, SAMPLERS, PRINTED = [], [], {}, set()
 # What a kill's memory breakdown names, from memory.stat.
 BREAKDOWN = ("anon", "file", "kernel", "sock")
+# The kernel's log, read with a time limit that root's own timeout can enforce.
+DMESG = ("timeout", "-k", "5", "30", "dmesg")
+# The lines printed as they are where a kill is known and no whole report found.
+RAW_LINES = 400
+WHOLE = "whole (its landmarks were found, which does not show that every line is there)"
 
 
 def read_kernel():
     """The kernel's log and None, or None and why it could not be read."""
     try:
-        got = subprocess.run(["sudo", "-n", "dmesg"], capture_output=True, text=True, errors="replace", timeout=30)
+        got = subprocess.run(["sudo", "-n", *DMESG], capture_output=True, text=True, errors="replace")
     except Exception as e:
         return None, f"dmesg could not be run: {e}"
+    if got.returncode == 124:
+        return None, "dmesg did not finish within its time limit"
     if got.returncode:
         return None, f"dmesg exited {got.returncode}: {got.stderr.strip()[:300]}"
     if not got.stdout.strip():
@@ -134,7 +141,8 @@ def oom_reports(text):
     if open_:
         reports.append((open_, "cut short: the log ends before its 'Killed process' line"))
     missing = (("the call trace", ("Call Trace",)), ("the memory figures", ("memory: usage", "Mem-Info")),
-               ("the memory table", ("Memory cgroup stats", "Mem-Info")), ("the task list", ("Tasks state",)))
+               ("the memory table", ("Memory cgroup stats", "Mem-Info")), ("the task list", ("Tasks state",)),
+               ("the 'oom-kill:' line", ("oom-kill:",)))
     checked = []
     for lines, wrong in reports:
         absent = [name for name, marks in missing if not any(mark in line for line in lines for mark in marks)]
@@ -151,9 +159,11 @@ def whose(lines):
     return named or [line for line in lines if "Memory cgroup stats for" in line]
 
 
-def report_kill(stage, sampler=None, killed=False):
+def report_kill(stage, sampler=None, killed=False, last=False):
     """If the node now there was killed for memory, print the kernel's whole
-    report of it and what it held. Never raises, and judges nothing."""
+    report of it and what it held. With no whole report of it, the log's last
+    lines are printed too. At the job's `last` word a log that cannot be read is
+    said, kill or none. Never raises, and judges nothing."""
     try:
         node = NODE_IDS[-1] if NODE_IDS else None
         sampler = sampler or SAMPLERS.get(node)
@@ -173,8 +183,10 @@ def report_kill(stage, sampler=None, killed=False):
                                        or any(control in line for control in CONTROL_IDS) for line in lines):
                 unnamed.append((lines, wrong))
         if not killed and not mine:
+            if last and why:
+                say(f"KERNEL REPORT not read at {now()}, no kill of the node seen: {why}")
             return
-        key = (node, len(mine), len(unnamed), why)
+        key = (node, tuple(wrong for _, wrong in mine), len(unnamed), why)
         if key in PRINTED:
             return
         PRINTED.add(key)
@@ -185,10 +197,13 @@ def report_kill(stage, sampler=None, killed=False):
             say("KERNEL REPORT not found: no report in the kernel's log names this node's cgroup"
                 + ("" if node else ", whose id is not known"))
         for lines, wrong in mine:
-            say(f"KERNEL REPORT of the node, {'INCOMPLETE: ' + wrong if wrong else 'whole'}:\n" + "\n".join(lines))
+            say(f"KERNEL REPORT of the node, {'INCOMPLETE: ' + wrong if wrong else WHOLE}:\n" + "\n".join(lines))
         for lines, wrong in unnamed:
-            say(f"KERNEL REPORT naming no cgroup, so NOT shown to be the node's ({wrong or 'whole'}):\n"
+            say(f"KERNEL REPORT naming no cgroup, so NOT shown to be the node's ({wrong or WHOLE}):\n"
                 + "\n".join(lines))
+        if text and not any(wrong is None for _, wrong in mine):
+            say(f"LAST {RAW_LINES} KERNEL LINES, raw and unsorted, possibly including the control's kill:\n"
+                + "\n".join(text.splitlines()[-RAW_LINES:]))
         say(held_at_kill(sampler))
     except Exception as e:
         say(f"KILL REPORT ({stage}) failed: {e!r}")
@@ -209,7 +224,8 @@ def held_at_kill(sampler):
         value = stat.get(name, "")
         said.append(f"{name}={int(value) // 1024}KiB" if value.isdigit() else
                     f"{name}=MISSING(not in memory.stat)" if name not in stat else f"{name}=UNREADABLE({value!r})")
-    return f"MEMORY AT KILL: {' '.join(said)}, read {noticed - at:.2f} s before the kill was noticed ({by})"
+    clock = now(time.time() - (time.monotonic() - at))
+    return f"MEMORY AT KILL: {' '.join(said)}, read at {clock}, {noticed - at:.2f} s before the kill was noticed ({by})"
 
 
 def watch_node(stage):
@@ -232,9 +248,9 @@ def watched(stage, sampler):
 def end(kind, why):
     say(f"{kind} (cell {CELL}, job {JOB}) at {now()}: {why}")
     say(f"::error title={kind} ({CELL}, job {JOB})::{' '.join(why.split())[:900]}")
-    report_kill("at the end of the job")
+    report_kill("at the end of the job", last=True)
     say(node_log())
-    say("\n".join(kernel_lines()[-20:]))
+    say("KERNEL lines naming a kill, unsorted and possibly the control's:\n" + "\n".join(kernel_lines()[-20:]))
     sys.exit(1)
 
 
@@ -1114,10 +1130,10 @@ def one_start(n, fill_ledger, backlog, outside):
     report_kill(f"start {n}", sampler)
     sh("docker", "rm", "-f", "node")
     data = check(ledger, maybe) if ledger_ok else "check failed"
-    if CHECKING:
-        watched(f"start {n}, the check", CHECKING.pop())
     if data != "ok":
         fail(data)
+    if CHECKING:  # after the failure's time is taken
+        watched(f"start {n}, the check", CHECKING.pop())
     fault = outside.during(start_began, failed_at) if failures else None
     proven = data == "data wrong" or any(
         f == "killed" or f.endswith((": killed", "WRONG CONTENT")) for f in failures)  # never void
