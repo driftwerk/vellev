@@ -1013,7 +1013,11 @@ async fn forwarded(
         match node.tenant(&tenant).await {
             Err(NodeError::Elsewhere { holder, .. }) => holder,
             // Waited for long enough: not waited for again by the handler.
-            Err(error @ NodeError::Opening { .. }) => return Err(error.into()),
+            // A second wait for a held copy would outlast a client's try
+            // (DW-1214).
+            Err(error @ (NodeError::Opening { .. } | NodeError::CopyHeld { .. })) => {
+                return Err(error.into())
+            }
             _ => return Ok(next.run(request).await),
         }
     };
@@ -1057,7 +1061,8 @@ async fn forwarded(
                 let request = Request::from_parts(parts, Body::from(body));
                 return Ok(next.run(request).await);
             }
-            Ok(Err(error)) => return Err(error.after(HANDING_OVER_RETRY)),
+            // A refusal that says how long to wait keeps its own (DW-1214).
+            Ok(Err(error)) => return Err(error.or_after(HANDING_OVER_RETRY)),
             // Too late to be sent on with time to be done.
             Err(_) => return Ok(answer.into_response()),
         };
