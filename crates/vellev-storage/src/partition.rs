@@ -8316,13 +8316,21 @@ mod tests {
 
     /// As [`writer`], over `blobs`, with its coordinator.
     async fn writer_on(blobs: Arc<dyn Blobs>) -> (Writer, Arc<MemoryCoordinator>) {
+        writer_leased(blobs, Duration::from_secs(30)).await
+    }
+
+    /// As [`writer_on`], under a lease of `ttl`.
+    async fn writer_leased(
+        blobs: Arc<dyn Blobs>,
+        ttl: Duration,
+    ) -> (Writer, Arc<MemoryCoordinator>) {
         let key = PartitionKey {
             tenant: TenantId::new("tenant-a").unwrap(),
             partition: vellev_core::Partition::DEFAULT,
         };
         let coordinator = Arc::new(MemoryCoordinator::default());
         coordinator.register(&key).await.unwrap();
-        let (holder, ttl) = (NodeId::generate("node"), Duration::from_secs(30));
+        let holder = NodeId::generate("node");
         let Acquired::Lease { lease, committed } =
             coordinator.acquire(&key, &holder, ttl).await.unwrap()
         else {
@@ -8330,6 +8338,78 @@ mod tests {
         };
         let writer = Writer::open(blobs, coordinator.clone(), lease, &committed).await;
         (writer.unwrap().merging_with(MERGING), coordinator)
+    }
+
+    /// Blobs that, once told to, fail every put of a log file, noting when
+    /// each was asked for.
+    #[derive(Debug)]
+    struct FailingLogs {
+        inner: ObjectBlobs,
+        failing: AtomicBool,
+        asked: std::sync::Mutex<Vec<Instant>>,
+    }
+
+    impl FailingLogs {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: ObjectBlobs::new(Arc::new(InMemory::new())),
+                failing: AtomicBool::new(false),
+                asked: std::sync::Mutex::default(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Blobs for FailingLogs {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+            if key.contains("/log/") && self.failing.load(Ordering::SeqCst) {
+                self.asked.lock().unwrap().push(Instant::now());
+                return Err(StorageError::Blob {
+                    key: key.to_string(),
+                    source: "throttled".into(),
+                });
+            }
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> Result<Bytes> {
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// DW-1170: no try to put a log begins later than 15 seconds after the
+    /// first, or half the lease if that is shorter, and the tries go on
+    /// until near then.
+    #[test]
+    fn no_put_of_a_log_begins_later_than_half_the_lease_or_fifteen_seconds() {
+        paused().block_on(async {
+            for (lease, within) in [(30, 15), (10, 5)] {
+                let (lease, within) = (Duration::from_secs(lease), Duration::from_secs(within));
+                let blobs = FailingLogs::new();
+                let (writer, _) = writer_leased(blobs.clone(), lease).await;
+                blobs.failing.store(true, Ordering::SeqCst);
+                assert!(writer.commit(vec![create()]).await.is_err());
+
+                let asked = blobs.asked.lock().unwrap();
+                assert!(asked.len() > 1, "{} tries under {lease:?}", asked.len());
+                let last = asked[asked.len() - 1] - asked[0];
+                // A timer may fire up to a millisecond late.
+                assert!(
+                    last <= within + Duration::from_millis(1),
+                    "a put began {last:?} after the first, under {lease:?}"
+                );
+                // The longest wait between two tries is 4 seconds.
+                assert!(
+                    last >= within - Duration::from_secs(4),
+                    "given up {last:?} after the first, under {lease:?}"
+                );
+            }
+        });
     }
 
     #[tokio::test]
