@@ -41,7 +41,7 @@ echo "CHECK OK: a removed row and an altered row were both caught"
 docker rm -f node >/dev/null
 
 # A throttled run that is killed: started again, and every row checked.
-KILL_AT=40 SECONDS_OF_LOAD=60 THROTTLE_AT=20 bash "$here/run.sh" "$image" main smoke 10 85 smoke
+KILL_AT=55 SECONDS_OF_LOAD=75 THROTTLE_AT=20 bash "$here/run.sh" "$image" main smoke 10 85 smoke
 python3 -I - "$out" <<'EOF'
 import json, sys
 run = json.load(open(sys.argv[1] + "/smoke.run.json"))

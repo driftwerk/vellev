@@ -186,6 +186,7 @@ pause = threading.Event()  # writes stop before the throttle
 release = threading.Event()  # the proxy refuses: the large batches are sent
 over = threading.Event()  # the throttle has ended
 emb_idle = threading.Event()
+emb_pause = threading.Event()  # the embedding tenant stops first
 waiting = set()  # tenants that have stopped, with no write in flight
 large = {}  # tenant: when its large batch was first sent, and every answer to it
 acked_before = {}  # tenant: its last acknowledgement before the throttle
@@ -281,7 +282,7 @@ def searcher():
 def embedder():
     n = 0
     while not stop.is_set():
-        if pause.is_set() and not over.is_set():
+        if emb_pause.is_set() and not over.is_set():
             emb_idle.set()
             over.wait(0.1)
             continue
@@ -298,7 +299,7 @@ def embedder():
                 emb["acked"] = n
         except (OSError, http.client.HTTPException):
             lost["embed_no_reply"] += 1
-        (stop if over.is_set() else pause).wait(max(0, EVERY - (time.time() - began)))
+        (stop if over.is_set() else emb_pause).wait(max(0, EVERY - (time.time() - began)))
 
 
 samples, cgroup, fine = [], [], []
@@ -382,8 +383,14 @@ def throttler():
     while time.time() - began < THROTTLE_AT or sum(1 for spans in acked.values() if spans) < TENANTS:
         if stop.wait(0.1):
             return
+    # The embedding tenant first: its write can take seconds, and the others'
+    # last acknowledgements must not age while it is awaited.
+    emb_pause.set()
+    while not emb_idle.is_set():
+        if stop.wait(0.05):
+            return
     pause.set()
-    while len(waiting) < TENANTS or not emb_idle.is_set():
+    while len(waiting) < TENANTS:
         if stop.wait(0.05):
             return
     if stop.wait(PAUSE):

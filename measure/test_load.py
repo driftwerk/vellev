@@ -52,6 +52,8 @@ class Node(BaseHTTPRequestHandler):
             answer = {"objects": page, "next": ids[999] if len(ids) > 1000 else None}
             return self.reply(200, json.dumps(answer).encode())
         changes = json.loads(body)["changes"]
+        if tenant == "emb":
+            time.sleep(6)  # a slow embedding
         # A large batch sent under the throttle is held until it ends.
         if len(changes) > 100 and THROTTLE["windows"]:
             off = THROTTLE["windows"][-1][1]
@@ -94,7 +96,7 @@ class Load(unittest.TestCase):
                     [sys.executable, "-I", os.path.join(HERE, "load.py"), mode, base, base, str(seconds), "node",
                      out, *more], env=env, capture_output=True, text=True, timeout=300)
 
-            got = load("throttle", 25, base, "3", "1")
+            got = load("throttle", 35, base, "8", "1")
             self.assertEqual(got.returncode, 0, got.stdout[-2000:] + got.stderr[-2000:])
             with open(out) as f:
                 data = json.load(f)
@@ -111,6 +113,7 @@ class Load(unittest.TestCase):
                 self.assertLess(data["acked_before"][name], on)
             # Nothing is acknowledged in the pause or under the throttle.
             self.assertGreaterEqual(on - max(data["acked_before"].values()), 5)
+            self.assertLess(on - min(data["acked_before"].values()), 9)
             fast = [f for f in data["fine"] if f["fast"]]
             self.assertGreater(len(fast), 50)
             self.assertEqual((fast[0]["allocated"], fast[0]["unflushed_rows"]), (1000, 7))
