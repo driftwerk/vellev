@@ -1,0 +1,35 @@
+name: VEL-84 proof
+
+# Proof only, on a branch that is never merged: each job but the first takes
+# one behaviour out and is meant to fail at the test for it.
+on:
+  push:
+    branches: [scratch/vel-84-proof-3]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  proof:
+    name: ${{ matrix.change }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        change: [nothing, failed-does-not-wait, refused-does-not-wait, follower-keeps-old]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: python3 proof/mutate.py ${{ matrix.change }}
+      - run: git diff --stat
+      - run: |
+          cargo test --locked -p vellev-storage --test restore_shipped -- --exact \
+            a_failed_index_upload_or_build_leaves_the_tenant_whole_and_backs_off \
+            a_repair_refused_for_want_of_room_waits_before_it_is_tried_again \
+            a_read_copy_picks_up_the_index_and_its_curve \
+            a_read_copy_takes_the_index_without_reading_its_segment_again
