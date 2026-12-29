@@ -13,6 +13,11 @@ import json, os, random, subprocess, sys, threading, time, urllib.error, urllib.
 
 BASE, METRICS = "http://127.0.0.1:58152", "http://127.0.0.1:58153"
 ROWS_A_WRITE, PUBLISHED_WRITES = 15250, 15
+# The published rows are flushed three writes at a time, and each flush waited
+# for, so that none is left unflushed to be counted with the backlog.
+PUBLISHED_FLUSH_WRITES = 3
+# No flush is due while the backlog is written: what is unflushed stays counted.
+FILL_FLUSH_ROWS = 100_000
 # High on the filling node, so that it takes the whole backlog: a tenant whose
 # flushes fail may hold a quarter of the bound.
 FILL_BOUND_MIB = 2048
@@ -94,6 +99,25 @@ def gauge(name):
         return 0
     return sum(float(l.rsplit(" ", 1)[1]) for l in said.decode().splitlines()
                if l.split("{")[0].split(" ")[0] == name)
+
+
+def waiting_rows():
+    """The rows waiting to be saved, or None where the node does not say."""
+    status, said = call("GET", "/metrics", timeout=5, base=METRICS)
+    got = [float(l.rsplit(" ", 1)[1]) for l in said.decode().splitlines()
+           if l.split("{")[0].split(" ")[0] == "vellev_unflushed_rows"] if status == 200 else []
+    return int(sum(got)) if got else None
+
+
+def all_saved(seconds=300):
+    """Wait until the node says no row waits to be saved."""
+    began, rows = time.time(), None
+    while time.time() - began < seconds and running():
+        rows = waiting_rows()
+        if rows == 0:
+            return
+        time.sleep(1)
+    sys.exit(f"STATE NOT MADE: {rows} published rows still unflushed")
 
 
 def create(image, gb, database, *env):
@@ -185,7 +209,7 @@ def fill():
     sh("docker", "run", "--rm", "-u", "0", "-v", "data:/data", "-v", "models:/models",
        "--entrypoint", "chown", FILLER, "10001:10001", "/data", "/models")
     sql("create database base")
-    create(FILLER, 4, "base")
+    create(FILLER, 4, "base", f"VELLEV_FLUSH_ROWS={PUBLISHED_FLUSH_WRITES * ROWS_A_WRITE}")
     sampler = start()
     assert ready(), sh("docker", "logs", "--tail", "40", "node")
     assert call("PUT", "/v1/tenants/t0")[0] < 300
@@ -198,28 +222,34 @@ def fill():
         status, said = call("POST", "/v1/tenants/t0/changes", changes(next_at, ROWS_A_WRITE))
         if status == 200:
             taken, next_at = taken + 1, next_at + ROWS_A_WRITE
+            if taken % PUBLISHED_FLUSH_WRITES == 0:
+                all_saved()
         else:
             print(f"FILL publishing: {status} {said[:200]}", flush=True)
         time.sleep(8)
     assert taken == PUBLISHED_WRITES, f"only {taken} writes published"
     time.sleep(30)
+    all_saved()
     sampler.stop()
     sh("docker", "stop", "-t", "60", "node")
     print(f"FILL published on 4 GiB: {taken * ROWS_A_WRITE} rows, {files('segment')} segment files", flush=True)
 
     inside("find /data/store -type d -name segment -exec chmod 555 {} +")
-    create(FILLER, 4, "base", f"VELLEV_UNFLUSHED_MB={FILL_BOUND_MIB}")
+    create(FILLER, 4, "base", f"VELLEV_UNFLUSHED_MB={FILL_BOUND_MIB}", f"VELLEV_FLUSH_ROWS={FILL_FLUSH_ROWS}")
     sampler = start()
     assert ready(), sh("docker", "logs", "--tail", "40", "node")
-    logs_before, refused, waiting, unflushed = files("log"), 0, 0, 0
+    logs_before, refused, waiting, unflushed, held = files("log"), 0, 0, 0, None
     while waiting < len(WRITES) and refused < 10 and running():
         rows_now = WRITES[waiting]
         status, said = call("POST", "/v1/tenants/t0/changes", changes(next_at, rows_now))
         if status == 200:
             refused, waiting, next_at = 0, waiting + 1, next_at + rows_now
-            # A flush that fails closes the writer, and the gauge then says
-            # nothing of the logs still waiting: keep the most it has said.
+            # No flush is due (FILL_FLUSH_ROWS); the most it has said is kept
+            # all the same.
             unflushed = max(unflushed, int(gauge("vellev_unflushed_bytes")) >> 20)
+            held = waiting_rows()
+            if waiting <= 4 or waiting == len(WRITES):
+                print(f"FILL after write {waiting}: {held} rows unflushed, most said {unflushed} MiB", flush=True)
         else:
             refused += 1
             print(f"FILL refused: {status} {said[:200]}", flush=True)
@@ -228,6 +258,7 @@ def fill():
           f"unflushed {unflushed} MiB, peak anon {sampler.stop()} MiB, killed while filling {not running()}", flush=True)
     assert running() and not killed_for_memory(), "STATE NOT MADE: the filling node was killed"
     assert waiting == len(WRITES), f"STATE NOT MADE: {waiting} of {len(WRITES)} writes left"
+    assert held == sum(WRITES), f"STATE NOT MADE: {held} rows unflushed where {sum(WRITES)} were written"
     sh("docker", "kill", "node")
     inside("find /data/store -type d -name segment -exec chmod 755 {} +")
     inside("cp -a /data/. /snap/")
