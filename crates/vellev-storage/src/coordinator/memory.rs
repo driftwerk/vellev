@@ -814,6 +814,22 @@ impl Coordinator for MemoryCoordinator {
             .map(Row::committed))
     }
 
+    async fn committed_held(
+        &self,
+        key: &PartitionKey,
+    ) -> Result<Option<(Committed, Option<NodeId>)>> {
+        let now = self.clock.now();
+        let rows = self.rows.lock().expect("coordinator lock");
+        Ok(rows.get(key).map(|row| {
+            let holder = row
+                .lease
+                .as_ref()
+                .filter(|(_, expires_at)| *expires_at > now)
+                .map(|(holder, _)| holder.clone());
+            (row.committed(), holder)
+        }))
+    }
+
     async fn partitions(
         &self,
         after: Option<&PartitionKey>,

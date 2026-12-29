@@ -454,6 +454,22 @@ impl Coordinator for Unreliable {
             ..committed
         }))
     }
+    async fn committed_held(
+        &self,
+        key: &PartitionKey,
+    ) -> Result<Option<(Committed, Option<NodeId>)>, CoordinatorError> {
+        let held = self.inner.committed_held(key).await?;
+        let once = self.committed_once.lock().unwrap().take();
+        Ok(held.map(|(committed, holder)| {
+            (
+                Committed {
+                    log_position: once.unwrap_or(committed.log_position),
+                    ..committed
+                },
+                holder,
+            )
+        }))
+    }
     async fn cleaned(
         &self,
         key: &PartitionKey,

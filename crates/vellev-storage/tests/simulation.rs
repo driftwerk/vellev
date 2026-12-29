@@ -847,6 +847,12 @@ impl Coordinator for StaleView {
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {
         self.inner.committed(key).await
     }
+    async fn committed_held(
+        &self,
+        key: &PartitionKey,
+    ) -> Result<Option<(Committed, Option<NodeId>)>, CoordinatorError> {
+        self.inner.committed_held(key).await
+    }
     async fn cleaned(
         &self,
         key: &PartitionKey,
@@ -1338,6 +1344,12 @@ impl Coordinator for SimCoordinator {
     }
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {
         self.clean.committed(key).await
+    }
+    async fn committed_held(
+        &self,
+        key: &PartitionKey,
+    ) -> Result<Option<(Committed, Option<NodeId>)>, CoordinatorError> {
+        self.clean.committed_held(key).await
     }
     async fn cleaned(
         &self,
