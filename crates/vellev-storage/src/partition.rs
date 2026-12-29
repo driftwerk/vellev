@@ -8440,6 +8440,32 @@ mod tests {
         assert!(worth_another_put(&failed("no answer".into())));
     }
 
+    /// DW-1170: a commit dropped while it waits to try its put again makes no
+    /// further try and commits nothing, and its writer is closed.
+    #[test]
+    fn a_commit_dropped_between_two_tries_commits_nothing_and_closes_the_writer() {
+        paused().block_on(async {
+            let blobs = FailingLogs::new();
+            let (writer, coordinator) = writer_on(blobs.clone()).await;
+            let before = coordinator.committed(&writer.lease.key).await.unwrap();
+            blobs.failing.store(true, Ordering::SeqCst);
+            // The first wait is at least a quarter of a second.
+            let early = Duration::from_millis(100);
+            let dropped = tokio::time::timeout(early, writer.commit(vec![create()])).await;
+            assert!(dropped.is_err(), "ended before it was dropped: {dropped:?}");
+            assert_eq!(blobs.asked.lock().unwrap().len(), 1);
+
+            blobs.failing.store(false, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(blobs.asked.lock().unwrap().len(), 1, "tried once dropped");
+            let after = coordinator.committed(&writer.lease.key).await.unwrap();
+            assert_eq!(after, before);
+            assert!(writer.is_closed());
+            let next = writer.commit(vec![create()]).await.unwrap_err();
+            assert!(matches!(next.root(), StorageError::Closed), "{next}");
+        });
+    }
+
     #[tokio::test]
     async fn a_writer_names_its_checkpoint_files_as_the_layout_does_its_nonce_in_sixteen_digits() {
         let writer = writer().await;
