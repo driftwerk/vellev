@@ -52,7 +52,7 @@ CELL, JOB = sys.argv[1], int(sys.argv[2])
 assert CELL in ("R", "W")
 # A rehearsal of the harness: never on the branch of the real run.
 REHEARSAL = (os.environ.get("REHEARSAL") == "1"
-             and os.environ.get("GITHUB_REF_NAME") == "scratch/restart-2gib-rehearsal")
+             and os.environ.get("GITHUB_REF_NAME") == "scratch/restart-2gib-rehearsal-2")
 RESTARTED_GB = CHECK_GB if REHEARSAL else NODE_GB
 STARTS_HERE = 1 if REHEARSAL else STARTS
 TEMP = os.environ.get("RUNNER_TEMP", "/tmp")
