@@ -1343,12 +1343,77 @@ fn not_covered_naming<T: std::fmt::Debug>(refused: Result<T, NodeError>, named: 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn shipping_is_started_again_after_a_restored_database_leaves_the_store_ahead() {
-    started_again_and_restored_twice(false).await;
+    started_again_and_restored_twice(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn shipping_is_started_again_after_writes_to_a_restored_database_fork_the_run() {
-    started_again_and_restored_twice(true).await;
+    started_again_and_restored_twice(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn shipping_is_started_again_after_a_step_cut_before_the_re_base_is_asked_again() {
+    started_again_and_restored_twice(false, true).await;
+}
+
+/// DW-1214. The step opens the tenant to be written, so while a copy of it on
+/// the node is held it is refused, with nothing committed or shipped, and the
+/// same request then goes through once the copy is let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn shipping_is_not_started_again_while_a_copy_is_held() {
+    let Some(parted) = parted(false).await else {
+        return;
+    };
+    let Parted {
+        database: _database,
+        store,
+        backups,
+        coordinator,
+        pool: _pool,
+        node,
+        tenant,
+        restored_to,
+        newest,
+    } = parted;
+    drop(tenant);
+    node.shutdown().await;
+
+    // A node that does not write the tenant, so that it is read from a copy.
+    let shipping = shipping_to(&backups);
+    let node = node_over(coordinator.clone(), store, move |settings| {
+        shipping(&mut *settings);
+        settings.copy_waited_for_from = Some(0);
+        settings.copy_let_go_within = Duration::from_millis(500);
+    });
+    sound(&[&node]).await;
+    let copy = node.reader(&id("acme"), Freshness::Eventual).await.unwrap();
+
+    let at = committed(coordinator.as_ref()).await;
+    let run = coordinator.shipping(&key("acme")).await.unwrap();
+    let before = held(&backups).await;
+    let request = RequestId::generate();
+    let refused = node.restart_shipping(&id("acme"), request).await;
+    assert!(
+        matches!(refused, Err(NodeError::CopyHeld { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(committed(coordinator.as_ref()).await, at);
+    assert_eq!(coordinator.shipping(&key("acme")).await.unwrap(), run);
+    assert_eq!(held(&backups).await, before);
+
+    drop(copy);
+    // The copy's follower may be looking at it still, and the database slow.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let made = loop {
+        match node.restart_shipping(&id("acme"), request).await {
+            Err(NodeError::CopyHeld { .. }) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            made => break made.unwrap(),
+        }
+    };
+    assert_eq!(made.shared, restored_to);
+    assert!(made.base > newest, "{made:?}");
 }
 
 fn shipping_to(backups: &Arc<dyn Blobs>) -> impl FnOnce(&mut Settings) {
@@ -1527,7 +1592,9 @@ impl Parted {
 /// DW-1139: the operator's step starts shipping again: nothing shipped is
 /// deleted or changed, and no restore answers for the positions between the
 /// histories. Then the database is restored a second time, to before both.
-async fn started_again_and_restored_twice(forked: bool) {
+/// With `cut`, the step is first cut before the run is based again, and then
+/// asked again under the same id.
+async fn started_again_and_restored_twice(forked: bool, cut: bool) {
     let Some(parted) = parted(forked).await else {
         return;
     };
@@ -1539,9 +1606,16 @@ async fn started_again_and_restored_twice(forked: bool) {
     let current = parted.written().await;
     let before = held(&parted.backups).await;
     let request = RequestId::generate();
+    let cut_at = match cut {
+        true => Some(parted.cut(request).await),
+        false => None,
+    };
     let made = parted.step(request).await.unwrap();
     assert_eq!(made.shared, restored_to);
     assert!(made.base > parted.newest, "{made:?}");
+    if let Some(cut_at) = cut_at {
+        assert_eq!(made.base, cut_at, "the cut step is finished");
+    }
     // Asked again, its answer lost: the same, and nothing more committed.
     let at = committed(parted.coordinator.as_ref()).await;
     assert_eq!(parted.step(request).await.unwrap(), made);

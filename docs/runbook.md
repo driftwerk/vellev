@@ -572,7 +572,7 @@ a time, and, only when it has something to delete, reads again the records
 it always keeps (the newest, and the newest holding data: 1 to 3 gets) and
 lists the records a second time, then deletes. A listing is a call for each
 1,000 keys. Which records it remembers (DW-1005, "Reading every record"
-below) sets what a pass costs:
+above) sets what a pass costs:
 
 - **A node's first turn at a tenant reads every record kept** (`R` + 1
   gets). So does every turn where the backup store's ETags are not the MD5
@@ -754,8 +754,7 @@ shipped, and is then started again only if what it shipped settles it (see
    - a refusal that passes: ask again. A `503` usually passes by itself. If it
      says to stop or upgrade a node, or to run `renew-era`, do that first, then
      ask again. For `renew-era`, follow "What to do" under "A database restored
-     to an earlier time (DW-997)". If it says `no room on local disk for`, tell
-     the maintainers at once. Two `409`s pass too, `is being backed up or
+     to an earlier time (DW-997)". Two `409`s pass too, `is being backed up or
      restored from a backup already` and `is being restored already, as another
      request asked`. If the same refusal keeps coming for an hour, tell the
      maintainers, with the refusal;
@@ -823,7 +822,19 @@ These refusals pass:
   tenant's next writes. Otherwise there is nothing to do.
 
 So does a `503` for the coordinator or a store not answering, another node
-holding the tenant, a lost lease, or a node stopping or restarting: ask again.
+holding the tenant, a lost lease, a node stopping or restarting, a copy of
+the tenant still in use on the node, the tenant still being opened, or an
+opening given up because it got no further: ask again.
+A `503` saying `openings given up hold the memory this one needs` means that
+work left over from openings the node gave up on leaves no room to open this
+tenant there. It can clear as that work ends, or as other tenants' failing
+flushes go through; nothing guarantees either. `vellev_opens_abandoned_bytes`
+shows what the work holds. If it does not clear, ask another node that serves
+the tenant, if there is one. Otherwise check that the store takes uploads, then
+restart the node once. If it logs `vellev stopped` and does not exit, kill it.
+Do not restart it again and again: once three starts within 24 hours have been
+killed, or stopped, part way through replaying the same backlog, the next
+replays it with no bound on memory.
 A `500` gives no reason in its answer: it is in the node's log. A damaged
 link, break or log is answered so.
 
@@ -1030,6 +1041,9 @@ when the restore is to a point when only nodes of an older release ran.
 After any of those, follow the steps above by hand (skipping the restore if
 the database is already restored).
 
+On a local directory shared by many nodes one look can also miss it (see
+"The store" below).
+
 **What you see.** `/health/live` is 200, `/health/ready` and every API call
 503 `unavailable`, saying the coordinator's database is behind the store. A
 node that was running exits first, with no drain and no handover, and its
@@ -1058,12 +1072,18 @@ replacement says this. Alert on `vellev_database_behind` above 0 and on
 4. With continuous backup on, take an ordinary backup of every tenant now,
    whatever its status says. A tenant whose shipped links reach past its
    restored position will stall, but it may show `ok` until its first new
-   write. Look at its status again after that write, and watch
-   `vellev_shipping_partitions_stalled`. `renew-era` does not change a stall:
-   see "Starting shipping again after the database was restored", and keep
-   taking ordinary backups until shipping has been started again and the
-   status still shows `ok` after a new write. Do not edit the shipping rows by
-   hand.
+   write, and for a while after it: the stall is noticed at a later sweep.
+   Read its status just after that write, note `committed`, and look a minute
+   after the write: backup is sound only if the status is `ok` and `shipped`
+   has reached that `committed`. A `shipped` higher than the `committed`
+   beside it is not sound either, but the two are read one after the other, so
+   a busy tenant can show that for a moment: read the status again, and take
+   it as unsound only if `shipped` stays above `committed`. Watch
+   `vellev_shipping_partitions_stalled` too. `renew-era` does not change a
+   stall: see "Starting shipping again after the database was restored". For a
+   tenant that stalls, keep taking ordinary backups until shipping has been
+   started again and, after a new write, its status passes the same check. Do
+   not edit the shipping rows by hand.
 
 **Do not roll back to get rid of the alarm.** The release before serves a
 restored database without a word. If an orchestrator would roll back a
@@ -1100,6 +1120,18 @@ set **both** lifecycle rules under `_database-mark/`: expire noncurrent
 versions, and remove expired delete markers. Without them the listing, which
 every opening of a tenant waits on, slows over weeks until openings are
 refused.
+
+**A local directory as the store is not for more than about 8 nodes; with
+more, use an `s3://` store.** A listing of a local directory reads names
+before it reads each file, and passes over a file deleted in between. Nodes
+put and delete marks all the time, so a slow enough listing can miss recent
+marks, or all of them, and one look at a database put back to an earlier time
+could then find it sound (DW-1264). A look is what lets a node take a tenant
+up, delete a removed tenant's files and prune backups, and a delete is not
+undone. Stopping every node before a restore, as the steps above say, leaves
+nothing deleting marks while it is restored: what is exposed is a failover that
+loses commits, or a restore with nodes left running. The 8 is a margin chosen
+from reading the code, not a measured limit. S3 is not affected.
 
 **A restore drill** whose store is a copy of the live one may find the
 copy's marks past the dump's: it is behind until the `renew-era` the drill

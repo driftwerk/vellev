@@ -613,10 +613,11 @@ restarted. It was measured with one tenant, of one layout of segments, on a
 same percentage holds on a larger node is assumed. A tenant already over its
 share is not helped by it: its node may need more memory to open it.
 
-Nor is it restart protection yet. A tenant can be loaded twice: a read, or the
-warm-up, opens a copy of it, a write then opens it for writing beside that copy,
-and the copy is dropped only once that open is done. Until the change that lets
-the copy go first (#366, DW-1214), do not count on the share to keep a node up.
+Nor does the share count a read copy of the tenant. A node opening a tenant to
+write to it lets go of that copy first, so that the two are not in memory
+together, unless the copy is small and up to date (`docs/releases.md` has the
+limits). An open given up as stalled can still hold memory for a while, beside
+a copy loaded after it.
 
 A tenant more than a twelfth past its share, as one can be on upgrade, is
 refused every write that adds anything, one that makes a row smaller among
@@ -1529,12 +1530,13 @@ What holds on a local model:
 - A text is cut to its first 51,200 characters before it goes to a local
   model. No model here reads more than 512 tokens of a text, so for
   most texts nothing a model would have read is lost. A text's vector
-  can differ from what the uncut text gave before where much of its
-  first 51,200 characters is what a tokenizer makes one token of or
-  none: unbroken runs of more than a hundred letters and digits, such
-  as long hex, which are one token each whatever their length; and
-  white space, control characters and
-  characters of no width, which are dropped.
+  can differ from what the uncut text gave before only where its first
+  51,200 characters, short of any word the cut splits, come to fewer than
+  512 tokens, as where much of them is what a tokenizer makes one token
+  of or none: unbroken runs of more than a hundred letters and digits,
+  such as long hex, which are one token each whatever their length; and
+  white space, control characters and characters of no width, which are
+  dropped.
 
 What holds on Bedrock and HTTP endpoints:
 
