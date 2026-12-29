@@ -8412,6 +8412,34 @@ mod tests {
         });
     }
 
+    /// DW-1170: a put refused for who asks is not tried again, and one that
+    /// failed in a way that cannot be told is.
+    #[test]
+    fn a_put_refused_for_who_asks_is_not_worth_another_and_an_unknown_failure_is() {
+        let failed = |source| StorageError::Blob {
+            key: "a.log".into(),
+            source,
+        };
+        let path = || "a.log".to_string();
+        let denied = object_store::Error::PermissionDenied {
+            path: path(),
+            source: "denied".into(),
+        };
+        let unsigned = object_store::Error::Unauthenticated {
+            path: path(),
+            source: "unsigned".into(),
+        };
+        assert!(!worth_another_put(&failed(Box::new(denied))));
+        assert!(!worth_another_put(&failed(Box::new(unsigned))));
+
+        let unclassified = object_store::Error::Generic {
+            store: "S3",
+            source: "slow down".into(),
+        };
+        assert!(worth_another_put(&failed(Box::new(unclassified))));
+        assert!(worth_another_put(&failed("no answer".into())));
+    }
+
     #[tokio::test]
     async fn a_writer_names_its_checkpoint_files_as_the_layout_does_its_nonce_in_sixteen_digits() {
         let writer = writer().await;
