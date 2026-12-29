@@ -7,15 +7,17 @@ CELL R: read both tenants, a text-only write that loads a local model, read both
 CELL W: the text-only write first, then read both.
 
 One fill a job; each of its starts is from a fresh copy of what the fill left.
-The restarted node builds no merge: the run asks whether the starts then stay
-under the line. Every limit and the rule that scores a start are fixed here (see
-`verdict`). The job passes only if every start is measured and loses no row.
-Nothing is uploaded: what is needed is printed.
+TEST says which test the job is, its rule fixed in rules.py:
+  drain     cell W with merges on: how long a stopped merge takes to end.
+  together  no merge; after the restart a write to a and a read of b at once.
+Unset, the restarted node builds no merge and the cells run as above. Every start
+is scored (see `verdict`). Nothing is uploaded: what is needed is printed.
 """
-import base64, concurrent.futures, hashlib, http.client, json, os, random, shutil, struct, subprocess, sys
+import base64, concurrent.futures, datetime, hashlib, http.client, json, os, random, shutil, struct, subprocess, sys
 import threading, time, traceback, urllib.error, urllib.request, uuid
 
 import embed
+import rules
 
 BUILD = "a41dda1f3895f7f1a1daf3f645e7d20845d223a3"
 BASE, METRICS = "http://127.0.0.1:58152", "http://127.0.0.1:58153"
@@ -33,6 +35,9 @@ NO_MERGES = "VELLEV_MERGE_BUILD_BYTES=1"
 # Read after each step, and again just before the node is removed: the first two
 # must read 0 for a start to be measured, the last says whether a was let go.
 MERGE_FIGURES = ("vellev_merge_build_largest_bytes", "vellev_merges_ended_total", "vellev_tenants_let_go_total")
+TEST = os.environ.get("TEST", "")
+assert TEST in ("", "drain", "together")
+DRAINING, DRAIN_EVERY = "vellev_merge_draining_bytes", 0.1
 # Printed after each step, for information: no score reads them.
 TOLD = ("vellev_allocator_allocated_bytes", "vellev_allocator_resident_bytes", "vellev_local_models_loaded")
 
@@ -910,7 +915,7 @@ def until_200(ask, limit):
     return False, tries
 
 
-def read_both(ids, ledger):
+def read_both(ids, ledger, names=("a", "b")):
     def one(name):
         path = f"/v1/tenants/{name}/collections/docs/objects/{ids[name]}?vector_format=base64"
         answered = []
@@ -934,7 +939,7 @@ def read_both(ids, ledger):
         return ok, f"{name}: {', '.join(tries)}"
 
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        got = list(pool.map(one, ("a", "b")))
+        got = list(pool.map(one, names))
     return all(ok for ok, _ in got), "; ".join(said for _, said in got)
 
 
@@ -949,6 +954,59 @@ def text_write(n, ledger, maybe):
     else:
         maybe["a", "notes"] = dict([row])
     return ok, ", ".join(tries)
+
+
+def together(ids, ledger, write):
+    """The write to a and the read of b, sent at the same moment."""
+    barrier, sent = threading.Barrier(2), {}
+
+    def one(name, step):
+        barrier.wait()
+        sent[name] = time.time()
+        return step()
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        written = pool.submit(one, "write", write)
+        read = pool.submit(one, "read", lambda: read_both(ids, ledger, ("b",)))
+        (write_ok, write_said), (read_ok, read_said) = written.result(), read.result()
+    say(f"TOGETHER sent {abs(sent['write'] - sent['read']) * 1000:.1f} ms apart")
+    return write_ok and read_ok, f"write: {write_said}; read {read_said}"
+
+
+class Draining:
+    """What stopped merges still hold, read often."""
+
+    def __init__(self):
+        self.samples, self.done = [], threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self):
+        while not self.done.is_set():
+            began = time.time()
+            try:
+                held = gauge(DRAINING)
+            except ValueError:
+                held = None
+            if held is not None:
+                self.samples.append((time.time(), held))
+            self.done.wait(max(0, DRAIN_EVERY - (time.time() - began)))
+
+    def stop(self):
+        self.done.set()
+        self.thread.join()
+
+
+def first_stop(log):
+    """When the node first logged "a merge is stopped", or None."""
+    for line in (log or "").splitlines():
+        if "a merge is stopped" in line:
+            try:
+                stamp = json.loads(line[line.index("{"):])["timestamp"]
+                return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+            except (ValueError, KeyError):
+                return None
+    return None
 
 
 def memory_failure(sampler):
@@ -1185,7 +1243,7 @@ def one_start(n, fill_ledger, backlog, outside):
         ledger, maybe = Ledger(f"{TEMP}/ledger-{n}.jsonl", copy_of=fill_ledger), {}
         ids = {"a": row_id("a", ROWS_A + backlog - 1), "b": row_id("b", 0)}
         before = len(kernel_lines())
-        create("base", gb=RESTARTED_GB, extra=[ALLOCATOR, NO_MERGES])
+        create("base", gb=RESTARTED_GB, extra=[ALLOCATOR] if TEST == "drain" else [ALLOCATOR, NO_MERGES])
         began = time.time()
         sampler = start()
     except (RuntimeError, subprocess.CalledProcessError, OSError):
@@ -1223,12 +1281,16 @@ def one_start(n, fill_ledger, backlog, outside):
     reads = ("read", lambda: read_both(ids, ledger))
     write = ("text write", lambda: text_write(n, ledger, maybe))
     steps = [reads, write, ("read again", reads[1])] if CELL == "R" else [write, reads]
-    readings, answered, wrong_content = [], 0, False
+    if TEST == "together":
+        steps = [("write and read together", lambda: together(ids, ledger, write[1]))]
+    readings, answered, wrong_content, draining = [], 0, False, None
     for name, step in steps:
         if failures:
             say(f"STEP start={n} {name}: not run")
             continue
         sampler.window = 0
+        if TEST == "drain" and name == "read":  # b's load
+            draining = Draining()
         sent = time.time()
         ok, said = step()
         time.sleep(0.5)
@@ -1246,6 +1308,9 @@ def one_start(n, fill_ledger, backlog, outside):
     until = time.time() + WATCH
     while time.time() < until and running():
         time.sleep(1)
+    watch_ended, died = time.time(), not running()
+    if draining:
+        draining.stop()
     # The memory result is recorded and sampling stopped before anything else.
     sampler.stop()  # first, so that the last reading is judged too
     memory = memory_failure(sampler)
@@ -1279,6 +1344,16 @@ def one_start(n, fill_ledger, backlog, outside):
         expected=len(steps) + 1, log=log, answered=answered == len(steps), gap=sampler.gap, data=data,
         wrong_content=wrong_content, void=None if proven else fault)
     let_go = a_let_go(log, readings)
+    if TEST == "together" and (killed or sampler.anon >> 20 > ANON_LINE_MIB):
+        score = "over"  # whatever else the start shows
+    if TEST == "together":
+        say("JUDGE " + json.dumps({"test": TEST, "job": JOB, "start": n, "score": score, "lost": lost}))
+    if TEST == "drain":
+        samples = draining.samples if draining else []
+        kind, value = rules.drain_start(first_stop(log), samples, watch_ended, died)
+        say(f"DRAIN start={n}: {kind} {value}; {len(samples)} readings, "
+            f"largest {max((held for _, held in samples), default=None)}")
+        say("JUDGE " + json.dumps({"test": TEST, "job": JOB, "start": n, "kind": kind, "value": value}))
     margin = "" if REHEARSAL else f" margin={(NODE_BYTES - sampler.anon) >> 20}MiB"
     say(f"{'REHEARSAL' if REHEARSAL else 'RESULT'} cell={CELL} job={JOB} start={n} "
         f"score=[{score}{': ' + why if why else ''}{'; LOST OR WRONG ROW' if lost else ''}] data={data} "
@@ -1310,6 +1385,9 @@ def main():
     apart = [f"{n}:{let_go}:{score}" for n, (score, _, let_go) in enumerate(scores, 1) if let_go != "no"]
     say(f"{'REHEARSAL' if REHEARSAL else 'TALLY'} cell={CELL} job={JOB} starts={len(scores)} measured={measured} "
         f"over={over} not_measured={unmeasured} lost_or_wrong_row={lost} a_let_go_apart=[{' '.join(apart)}]")
+    if TEST == "drain" and not lost:  # the memory scores are not this test's
+        say(f"DONE cell {CELL} job {JOB} (drain): {len(scores)} starts read; rules.py gives the verdict over all 12")
+        return
     if measured != STARTS_HERE or lost:
         say(f"{'REHEARSAL ' if REHEARSAL else ''}{'FAIL' if over or lost else 'TALLY no result,'} "
             f"cell {CELL} job {JOB}")

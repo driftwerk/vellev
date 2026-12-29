@@ -7,6 +7,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 ARGS, sys.argv = sys.argv, ["share.py", "W", "1"]  # share.py reads its cell and job as it is imported
 
+import rules  # noqa: E402
 import share  # noqa: E402
 
 NONE_BUILT = (0, 0, 0)
@@ -20,6 +21,12 @@ def scored(**changes):
     given.update(changes)
     score, why, lost = share.verdict(**given)
     return score, lost
+
+
+sys.argv = ["speed.py", "1"]
+import speed  # noqa: E402
+
+sys.argv = ARGS
 
 
 class Judge(unittest.TestCase):
@@ -148,6 +155,142 @@ class OneStart(unittest.TestCase):
         got, said, _ = self.start(data="data wrong")
         self.assertEqual(got[:2], ("measured", True))
         self.assertTrue(any("LOST OR WRONG ROW" in line for line in said))
+
+
+EVERY = rules.RESTART_STARTS
+
+
+def drained(*values, start=100.0, step=0.1):
+    return [(start + i * step, value) for i, value in enumerate(values)]
+
+
+class Drain(unittest.TestCase):
+    def test_a_time(self):
+        samples = drained(0, 0, 9, 9, 0, 0)  # the stop is at 100.15
+        kind, value = rules.drain_start(100.15, samples, 100.5, False)
+        self.assertEqual(kind, "time")
+        self.assertAlmostEqual(value, 0.25)
+
+    def test_the_first_zero_that_stays(self):
+        kind, value = rules.drain_start(100.05, drained(0, 9, 0, 9, 0, 0), 100.5, False)
+        self.assertEqual(kind, "time")
+        self.assertAlmostEqual(value, 0.35)
+
+    def test_nothing_seen_held(self):
+        kind, value = rules.drain_start(100.05, drained(0, 0, 0), 100.2, False)
+        self.assertEqual((kind, round(value, 2)), ("time", 0.05))
+
+    def test_no_result(self):
+        for given in ((None, drained(0, 0), 100.1, False), (100.05, [], 100.1, False),
+                      (99.0, drained(0, 0), 100.1, False), (100.05, drained(0, 0), 130.0, False),
+                      (100.05, drained(0, 0, 0, step=0.6), 101.2, False), (100.05, drained(0, 9, 0), 100.2, True)):
+            self.assertEqual(rules.drain_start(*given)[0], "no result", given)
+
+    def test_over_whatever_else_is_missing(self):
+        samples = [(100.0, 9), (103.0, 9), (106.0, 9)]
+        self.assertEqual(rules.drain_start(100.5, samples, 130.0, True)[0], "over")
+
+    def test_never(self):
+        self.assertEqual(rules.drain_start(100.05, drained(0, 9, 9), 100.2, False)[0], "never")
+
+    def test_the_verdict(self):
+        def all_at(value):
+            return {key: ("time", value) for key in EVERY}
+
+        self.assertIn("5.0 s", rules.drain_verdict(all_at(2.0)))
+        self.assertIn("6.0 s", rules.drain_verdict(all_at(3.0)))
+        self.assertIn("10.0 s", rules.drain_verdict(all_at(5.0)))
+        for bad in (("time", 5.1), ("over", 7.0), ("never", None)):
+            self.assertIn("does not work", rules.drain_verdict({**all_at(1.0), (1, 1): bad}))
+        missing = all_at(1.0)
+        del missing[4, 3]
+        self.assertEqual(rules.drain_verdict(missing), "no result")
+        self.assertEqual(rules.drain_verdict({**all_at(1.0), (1, 1): ("no result", "x")}), "no result")
+        self.assertIn("does not work",
+                      rules.drain_verdict({**all_at(1.0), (1, 1): ("no result", "x"), (1, 2): ("over", 9.0)}))
+
+
+class Together(unittest.TestCase):
+    def test_the_verdict(self):
+        good = {key: ("measured", False) for key in EVERY}
+        self.assertEqual(rules.together_verdict(good), "pass")
+        self.assertIn("option 4", rules.together_verdict({**good, (1, 1): ("over", False)}))
+        self.assertEqual(rules.together_verdict({**good, (1, 1): ("not measured", False)}), "no result")
+        self.assertEqual(rules.together_verdict({(1, 1): ("measured", False)}), "no result")
+        self.assertIn("lost or wrong", rules.together_verdict({**good, (1, 1): ("measured", True)}))
+
+
+class Speed(unittest.TestCase):
+    def test_one_runner(self):
+        self.assertEqual(rules.speed_runner([1.0] * 10 + [3.0] * 2), "passes")
+        self.assertEqual(rules.speed_runner([1.0] * 9 + [3.0] * 3), "no result")
+        self.assertEqual(rules.speed_runner([1.0] * 2 + [1.2] * 10), "too slow")
+        self.assertEqual(rules.speed_runner([1.0] * 11), "no result")
+
+    def test_both_runners_must_pass(self):
+        self.assertTrue(rules.speed_verdict({1: [1.0] * 12, 2: [1.1] * 12}).startswith("choice II"))
+        for second in ([1.3] * 12, []):
+            self.assertTrue(rules.speed_verdict({1: [1.0] * 12, 2: second}).startswith("choice I stays"))
+
+    def test_the_order_is_swapped_and_the_ratio_is_decay_over_normal(self):
+        ran = []
+
+        def run(kind, name, bodies):
+            ran.append(kind)
+            return {"normal": 10.0, "decay0": 11.0}[kind], 0
+
+        with mock.patch.object(speed, "say"):
+            ratios = speed.pairs([], run)
+        self.assertEqual(ran[:4], ["normal", "decay0", "decay0", "normal"])
+        self.assertEqual([round(r, 2) for r in ratios], [1.1] * 12)
+
+    def test_the_allocator_must_be_shown(self):
+        line = "<jemalloc>: -- Set conf value: {}\n"
+        read = line.format("confirm_conf:true")
+        zero = read + line.format("dirty_decay_ms:0") + line.format("muzzy_decay_ms:0")
+        self.assertIsNone(speed.wrong_allocator("normal", read))
+        self.assertIsNone(speed.wrong_allocator("decay0", zero))
+        for kind, log in (("normal", zero), ("decay0", read), ("normal", ""), ("decay0", None)):
+            self.assertIsNotNone(speed.wrong_allocator(kind, log), (kind, log))
+
+
+class Logs(unittest.TestCase):
+    def test_the_lines_are_read(self):
+        lines = ['2026-01-01T00:00:00.0Z JUDGE {"test": "drain", "job": %d, "start": %d, "kind": "time", "value": 1}'
+                 % key for key in EVERY]
+        got = rules.judged(lines)
+        self.assertIn("5.0 s", got["A drain"])
+        self.assertEqual(got["B together"], "no result")
+        self.assertTrue(got["C write speed"].startswith("choice I stays"))
+
+
+class Tests(unittest.TestCase):
+    """`one_start` as each restart test runs it."""
+
+    def test_together_sends_both_and_reads_only_b(self):
+        read = mock.Mock(return_value=(True, "read"))
+        with mock.patch.object(share, "read_both", read), mock.patch.object(share, "say"):
+            ok, said = share.together({"b": 1}, "ledger", lambda: (True, "written"))
+        self.assertTrue(ok)
+        self.assertEqual(read.call_args.args[2], ("b",))
+
+    def test_together_over_counts_even_with_a_merge_shown(self):
+        with mock.patch.object(share, "TEST", "together"):
+            got, said, create = OneStart.start(self, anon_mib=1800, figures=(1, 1, 0))
+        self.assertEqual(got[0], "over")
+        self.assertEqual(create.call_args.kwargs["extra"], [share.ALLOCATOR, share.NO_MERGES])
+        self.assertTrue(any(line.startswith("JUDGE") and '"over"' in line for line in said))
+
+    def test_drain_runs_with_merges_and_prints_its_line(self):
+        with mock.patch.object(share, "TEST", "drain"):
+            got, said, create = OneStart.start(self)
+        self.assertEqual(create.call_args.kwargs["extra"], [share.ALLOCATOR])
+        self.assertTrue(any(line.startswith("JUDGE") and "no stop logged" in line for line in said))
+
+    def test_the_first_stop_is_timed(self):
+        log = 'x\n{"timestamp":"1970-01-01T00:01:40.500000Z","fields":{"message":"at the memory line: a merge is stopped"}}'
+        self.assertEqual(share.first_stop(log), 100.5)
+        self.assertIsNone(share.first_stop(""))
 
 
 if __name__ == "__main__":

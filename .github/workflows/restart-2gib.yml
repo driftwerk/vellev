@@ -1,13 +1,13 @@
 # A scratch run. DO NOT MERGE.
-# A node with a 2 GiB test limit, killed with a large backlog waiting to be saved
-# and started again: two cells, four jobs a cell, three starts a job. Made-up
-# data and test settings. Standard runners only; nothing is uploaded or cached.
-# Only the push that creates the branch starts it. The restarted node builds no
-# merge.
+# Three tests on a node with a 2 GiB test limit; their rules are in
+# restart-2gib/rules.py. drain and together: cell W of the restart test, four jobs
+# of three starts each. speed: the same writes with normal decay and decay 0, two
+# jobs. Made-up data and test settings. Standard runners only; nothing is
+# uploaded or cached. Only the push that creates the branch starts it.
 name: restart-2gib
 on:
   push:
-    branches: ['scratch/restart-2gib-nomerge']
+    branches: ['scratch/restart-2gib-atests']
 permissions:
   contents: read
 concurrency:
@@ -25,9 +25,18 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        cell: [R, W]
-        job: ${{ fromJSON(github.ref_name == 'scratch/restart-2gib-rehearsal-2' && '[0]' || '[1, 2, 3, 4]') }}
-    name: Cell ${{ matrix.cell }}, job ${{ matrix.job }}
+        include:
+          - {test: drain, job: 1}
+          - {test: drain, job: 2}
+          - {test: drain, job: 3}
+          - {test: drain, job: 4}
+          - {test: together, job: 1}
+          - {test: together, job: 2}
+          - {test: together, job: 3}
+          - {test: together, job: 4}
+          - {test: speed, job: 1}
+          - {test: speed, job: 2}
+    name: ${{ matrix.test }}, job ${{ matrix.job }}
     steps:
       - name: Room for the image and the node
         run: |
@@ -70,15 +79,21 @@ jobs:
           for i in 1 2 3 4 5; do neighbours && exit 0; echo "setup try $i: the neighbours did not start"; sleep 20; done
           echo "::error title=VOID::Postgres or the stub did not start"
           exit 1
-      - name: Restart
+      - name: Test
         env:
-          REHEARSAL: ${{ github.ref_name == 'scratch/restart-2gib-rehearsal-2' && '1' || '' }}
+          TEST: ${{ matrix.test }}
+          JOB: ${{ matrix.job }}
         run: |
           set -o pipefail
           status=0
-          python3 -u "$RUNNER_TEMP/restart-2gib/share.py" ${{ matrix.cell }} ${{ matrix.job }} | tee share.out || status=$?
-          # No job is green without a state made and a pass said, however it ended.
-          if [ "$GITHUB_REF_NAME" = scratch/restart-2gib-rehearsal-2 ]; then want='^REHEARSAL OK, not a result'; else want='^PASS cell'; fi
-          if ! grep -q '^STATE OK' share.out || ! grep -q "$want" share.out; then status=1; fi
-          { echo '```'; grep -E '^(PROOF|MODEL|STATE|LETGO|RESULT|TALLY|PASS|FAIL|VOID|FINDING|MEMORY|CHECK|REHEARSAL|SAMPLES|WRONG)' share.out || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          case "$TEST" in
+            speed) script=(speed.py "$JOB"); want='^DONE speed' ;;
+            drain) script=(share.py W "$JOB"); want='^DONE cell' ;;
+            together) script=(share.py W "$JOB"); want='^PASS cell' ;;
+          esac
+          python3 -u "$RUNNER_TEMP/restart-2gib/${script[0]}" "${script[@]:1}" | tee share.out || status=$?
+          # No job is green without its own last word, however it ended.
+          if [ "$TEST" != speed ] && ! grep -q '^STATE OK' share.out; then status=1; fi
+          if ! grep -q "$want" share.out; then status=1; fi
+          { echo '```'; grep -E '^(PROOF|MODEL|STATE|JUDGE|DRAIN|TOGETHER|SPEED|DONE|LETGO|RESULT|TALLY|PASS|FAIL|VOID|FINDING|MEMORY|CHECK|SAMPLES|WRONG)' share.out || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status
