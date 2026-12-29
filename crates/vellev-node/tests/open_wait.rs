@@ -1285,12 +1285,13 @@ async fn made_again(shared: &Shared, node: &Node) {
     node.create_tenant(&acme).await.unwrap();
 }
 
-/// Two callers of one opening of `acme` on `node`, its lease taken and its
-/// load held at a read of the store.
+/// Two callers of one opening of `acme` on `node`, its lease taken, its
+/// backlog sized and its load held at a read of the store.
 async fn two_at_a_held_load(
     shared: &Shared,
     node: &Node,
 ) -> [tokio::task::JoinHandle<NodeError>; 2] {
+    shared.store.only_once_marked(node);
     shared.store.held.send_replace(Some("acme"));
     let callers = [failing(node, "acme"), failing(node, "acme")];
     within("the load", async {
@@ -1299,6 +1300,7 @@ async fn two_at_a_held_load(
         }
     })
     .await;
+    assert_eq!(node.replay_marks(), 1, "held before its replay");
     a_while().await;
     callers
 }
@@ -1378,6 +1380,41 @@ async fn an_open_whose_tenant_is_made_again_as_it_loads_gives_its_writer_up() {
     let leases = node.leases();
     assert_eq!((leases.acquired, leases.released, leases.lost), (1, 1, 0));
     opens_listed(&shared, &node).await;
+}
+
+/// DW-1058. A tenant dropped while its open waits for the node's copy of it
+/// to go: the writer then opened is given up, and no later read is held off.
+#[tokio::test]
+async fn an_open_whose_tenant_is_dropped_as_it_waits_for_the_copy_gives_its_writer_up() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| told.copy_waited_for_from = Some(0));
+    let acme = tenant("acme");
+    let held = node.reader(&acme, Freshness::Eventual).await.unwrap();
+    let callers = [failing(&node, "acme"), failing(&node, "acme")];
+    within("the copy wait", async {
+        while node.replay_marks() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(node.replay_marks(), 1);
+    a_while().await;
+    assert!(node.drop_tenant(&acme).await.unwrap());
+    let waiting = callers.iter().all(|caller| !caller.is_finished());
+    assert!(waiting, "the open did not wait for the copy");
+    drop(held);
+
+    told_to_ask_again(callers).await;
+    assert!(!node.writes_for(&acme), "listed");
+    let leases = node.leases();
+    assert_eq!((leases.acquired, leases.released, leases.lost), (1, 1, 0));
+    let read = node.reader(&acme, Freshness::Eventual);
+    let refused = within("a later read", read).await.err();
+    assert!(
+        matches!(refused, Some(NodeError::UnknownTenant(_))),
+        "{refused:?}"
+    );
 }
 
 /// Callers still waiting are told how the one attempt failed.

@@ -14153,14 +14153,14 @@ async fn shutdown_waits_for_the_release_of_a_writer_given_up_as_it_opened() {
         let node = node.clone();
         async move { node.tenant(&tenant("acme")).await }
     });
-    let acquired = async {
-        while node.leases().acquired == 0 {
+    let marked = async {
+        while node.replay_marks() == 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(30), acquired)
+    tokio::time::timeout(Duration::from_secs(30), marked)
         .await
-        .expect("no lease was taken");
+        .expect("no replay was marked");
     assert!(node.drop_tenant(&tenant("acme")).await.unwrap());
     *cluster.store.slow.lock().unwrap() = None;
     let releasing = async {
@@ -14187,4 +14187,134 @@ async fn shutdown_waits_for_the_release_of_a_writer_given_up_as_it_opened() {
     assert_eq!(node.leases().released, 1);
     let told = caller.await.unwrap();
     assert!(matches!(told, Err(NodeError::Lost(_))), "{:?}", told.err());
+}
+
+/// Drop `acme` on `node` as its marked open loads, and make it again: the
+/// writer then opened is given up, and its release asked of `coordinator`.
+/// Returns what the open's caller is told.
+async fn remade_as_it_loads(
+    cluster: &Cluster,
+    coordinator: &Unrenewing,
+    node: &Node,
+) -> tokio::task::JoinHandle<Option<NodeError>> {
+    let acme = tenant("acme");
+    *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(1));
+    let caller = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        async move { node.tenant(&acme).await.err() }
+    });
+    let marked = async {
+        while node.replay_marks() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), marked)
+        .await
+        .expect("no replay was marked");
+    assert!(node.drop_tenant(&acme).await.unwrap());
+    *cluster.store.slow.lock().unwrap() = None;
+    let purge = cluster
+        .coordinator
+        .claim_purge(&acme, Duration::ZERO, LEASE);
+    let purge = purge.await.unwrap().expect("the tenant is to be purged");
+    let purged = cluster.coordinator.purged(&acme, purge.id, LEASE);
+    purged.await.unwrap();
+    node.create_tenant(&acme).await.unwrap();
+    let releasing = async {
+        while coordinator.lease_releases_in_flight.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), releasing)
+        .await
+        .expect("the lease was not released");
+    caller
+}
+
+/// A cluster with `acme` written and held by no node.
+async fn acme_written() -> Cluster {
+    let cluster = Cluster::new();
+    let before = cluster.node();
+    before.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = before.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    before.shutdown().await;
+    cluster
+}
+
+/// DW-1058. While the release of a given-up writer's lease is pending, a read
+/// of its tenant, made again meanwhile, waits and opens no copy.
+#[tokio::test(start_paused = true)]
+async fn a_read_waits_for_the_release_of_a_writer_given_up_as_it_opened() {
+    let cluster = acme_written().await;
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    coordinator.lease_releases_held.send_replace(true);
+    let node = node_leasing(&cluster, coordinator.clone(), LEASE);
+    let caller = remade_as_it_loads(&cluster, &coordinator, &node).await;
+
+    let read = tokio::spawn({
+        let node = node.clone();
+        async move {
+            let acme = tenant("acme");
+            let read = node.reader(&acme, Freshness::Eventual);
+            read.await.map(drop)
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!read.is_finished(), "the read did not wait");
+    assert_eq!(node.copies(), 0, "a copy beside the writer");
+    coordinator.lease_releases_held.send_replace(false);
+    let read = tokio::time::timeout(Duration::from_secs(30), read).await;
+    read.expect("the read was not answered")
+        .unwrap()
+        .expect("the read was refused");
+    assert_eq!(node.copies(), 1);
+    let told = caller.await.unwrap();
+    assert!(matches!(told, Some(NodeError::Lost(_))), "{told:?}");
+}
+
+/// DW-1058. A release that is never answered holds that read off only until
+/// it is given up, after `release_within`.
+#[tokio::test(start_paused = true)]
+async fn a_read_is_answered_once_an_unanswered_release_of_a_given_up_writer_is_left() {
+    let cluster = acme_written().await;
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    coordinator
+        .lease_releases_hang
+        .store(true, Ordering::SeqCst);
+    let node = Node::new(
+        coordinator.clone(),
+        cluster.store.clone(),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        Settings {
+            lease: LEASE,
+            release_within: Duration::from_secs(2),
+            ..Settings::new(NodeId::generate("node"))
+        },
+    );
+    let caller = remade_as_it_loads(&cluster, &coordinator, &node).await;
+
+    let began = tokio::time::Instant::now();
+    let read = tokio::spawn({
+        let node = node.clone();
+        async move {
+            let acme = tenant("acme");
+            let read = node.reader(&acme, Freshness::Eventual);
+            read.await.map(drop)
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!read.is_finished(), "the read did not wait");
+    assert_eq!(node.copies(), 0, "a copy beside the writer");
+    let read = tokio::time::timeout(Duration::from_secs(30), read).await;
+    read.expect("the read was not answered")
+        .unwrap()
+        .expect("the read was refused");
+    let waited = began.elapsed();
+    assert!(waited < Duration::from_millis(2_100), "waited {waited:?}");
+    assert_eq!(node.leases().released, 0);
+    let told = caller.await.unwrap();
+    assert!(matches!(told, Some(NodeError::Lost(_))), "{told:?}");
 }
