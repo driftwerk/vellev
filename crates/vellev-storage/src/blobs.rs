@@ -146,6 +146,12 @@ pub trait Blobs: fmt::Debug + Send + Sync {
     fn lands_within(&self) -> Duration {
         Duration::ZERO
     }
+    /// Whether what is put here has a copy on local disk, so that a flushed
+    /// segment's vectors are read in place there and no longer held in
+    /// memory. By default not. A store over another forwards this.
+    fn keeps_local(&self) -> bool {
+        false
+    }
     /// The copy of the file on local disk, if the store has one there now.
     /// Nothing is fetched for it: a store that keeps copies makes one of
     /// each file as it is read or written. The copy is never written again
@@ -327,6 +333,20 @@ pub fn unanswered(key: &str, within: Duration) -> StorageError {
 pub struct Listed {
     pub key: String,
     pub modified: chrono::DateTime<chrono::Utc>,
+    /// The store's ETag of the file, if it gives one.
+    pub etag: Option<String>,
+    /// How long the file is, in bytes.
+    pub size: u64,
+}
+
+/// What the store's listing says of a file, as [`Listed`].
+fn as_listed(meta: object_store::ObjectMeta) -> Listed {
+    Listed {
+        key: meta.location.to_string(),
+        modified: meta.last_modified,
+        etag: meta.e_tag,
+        size: meta.size,
+    }
 }
 
 /// Who wrote a file: the lease's generation and the writer instance. Two
@@ -1331,7 +1351,14 @@ impl ObjectBlobs {
                 within,
                 reading.more(self.store.as_ref(), path, upto),
             );
-            match asked.await.and_then(|()| reading.reached(key, upto)) {
+            // An answer of the wrong length is a try the store failed too,
+            // which `bounded` cannot see (VEL-89).
+            let read = asked.await.and_then(|()| {
+                reading.reached(key, upto).inspect_err(|_| {
+                    Failures::process().store_failed(StoreOp::Get, StoreFault::Other)
+                })
+            });
+            match read {
                 Err(StorageError::Missing { key }) => return Err(StorageError::Missing { key }),
                 Err(error) if tries < RANGE_TRIES => {
                     tracing::warn!(key, %error, at = reading.at(), "a range of a file is asked for again");
@@ -1890,10 +1917,7 @@ impl Blobs for ObjectBlobs {
         let mut listing = self.store.list(Some(&under));
         let mut listed = Vec::new();
         while let Some(meta) = bounded(StoreOp::List, prefix, within, listing.try_next()).await? {
-            listed.push(Listed {
-                key: meta.location.to_string(),
-                modified: meta.last_modified,
-            });
+            listed.push(as_listed(meta));
         }
         Ok(listed)
     }
@@ -1912,10 +1936,7 @@ impl Blobs for ObjectBlobs {
             else {
                 break;
             };
-            listed.push(Listed {
-                key: meta.location.to_string(),
-                modified: meta.last_modified,
-            });
+            listed.push(as_listed(meta));
         }
         Ok(listed)
     }
@@ -1930,10 +1951,7 @@ impl Blobs for ObjectBlobs {
         loop {
             let next = bounded(StoreOp::List, prefix, each, listing.try_next()).await?;
             match next {
-                Some(meta) => listed.push(Listed {
-                    key: meta.location.to_string(),
-                    modified: meta.last_modified,
-                }),
+                Some(meta) => listed.push(as_listed(meta)),
                 None => return Ok(listed),
             }
         }
@@ -1952,6 +1970,10 @@ impl Blobs for ObjectBlobs {
             Ok(()) | Err(StorageError::Missing { .. }) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    fn keeps_local(&self) -> bool {
+        cfg!(unix) && self.root.is_some()
     }
 
     async fn local(&self, key: &str) -> Result<Option<Local>> {
@@ -2930,6 +2952,10 @@ impl Blobs for CachedBlobs {
 
     fn lands_within(&self) -> Duration {
         self.inner.lands_within()
+    }
+
+    fn keeps_local(&self) -> bool {
+        cfg!(unix)
     }
 
     async fn local(&self, key: &str) -> Result<Option<Local>> {

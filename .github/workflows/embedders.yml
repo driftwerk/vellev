@@ -14,6 +14,9 @@ on:
       - 'crates/vellev-embed/**'
       - 'crates/vellev-core/src/schema.rs'
       - '.github/workflows/embedders.yml'
+      # A fastembed, tokenizers or ONNX Runtime update changes the local
+      # vectors and may change nothing else.
+      - 'Cargo.lock'
   workflow_dispatch:
     inputs:
       documents:
@@ -67,7 +70,6 @@ jobs:
             test "$(docker inspect -f '{{.State.Running}}' tei)" = true || break
             sleep 3
           done
-          docker logs tei
           echo "TEI did not become ready" >&2
           exit 1
       - run: cargo build --release --locked -p vellev-embed --example compare_embedders

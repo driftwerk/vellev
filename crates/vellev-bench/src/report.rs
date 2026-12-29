@@ -264,12 +264,15 @@ mod tests {
     use crate::measure::Recall;
     use crate::run::Repeated;
 
-    fn at(case: Case, knob: Knob, found: u64, top: u64, p99: f64) -> Measured {
-        let r = |v| Repeated {
+    fn steady(v: f64) -> Repeated {
+        Repeated {
             median: v,
             min: v,
             max: v,
-        };
+        }
+    }
+
+    fn at(case: Case, knob: Knob, found: u64, top: u64, p99: f64) -> Measured {
         Measured {
             limit: 10,
             case,
@@ -281,8 +284,8 @@ mod tests {
                 found: top,
                 of: 1_000,
             },
-            p50_ms: r(p99 / 2.0),
-            p99_ms: r(p99),
+            p50_ms: steady(p99 / 2.0),
+            p99_ms: steady(p99),
             bursts: vec![],
             refused: 0,
         }
@@ -336,18 +339,13 @@ mod tests {
     }
 
     fn hybrid_at(knob: Knob, found: u64, p99: f64) -> crate::run::HybridPoint {
-        let r = |v| Repeated {
-            median: v,
-            min: v,
-            max: v,
-        };
         crate::run::HybridPoint {
             knob,
             label: knob.label(),
             recall: Recall { found, of: 10_000 },
             recall_share: found as f64 / 10_000.0,
-            p50_ms: r(p99 / 2.0),
-            p99_ms: r(p99),
+            p50_ms: steady(p99 / 2.0),
+            p99_ms: steady(p99),
             refused: 0,
         }
     }
@@ -367,42 +365,43 @@ mod tests {
     }
 
     #[test]
-    fn keyword_latency_has_a_row_for_each_engine_and_case() {
-        let r = |v| Repeated {
-            median: v,
-            min: v,
-            max: v,
+    fn each_summary_is_headed_with_the_size_searched() {
+        let size = Size {
+            rows: 10,
+            dimensions: 1024,
         };
+        let out = summary(&[], &[], &[], &[], &gate(&[], &[], vec![]), size, "");
+        let heading = "# vellev against Weaviate, 10 rows at 1024 dimensions\n";
+        assert!(out.starts_with(heading), "{out}");
+        let one = alone("vellev", size);
+        assert!(
+            one.starts_with("# vellev alone, 10 rows at 1024 dimensions\n"),
+            "{one}"
+        );
+    }
+
+    #[test]
+    fn keyword_latency_has_a_row_for_each_engine_and_case() {
         let points = [crate::run::KeywordPoint {
             case: Case::Mid,
             results_per_query: 7.5,
-            p50_ms: r(1.0),
-            p99_ms: r(2.0),
+            p50_ms: steady(1.0),
+            p99_ms: steady(2.0),
             refused: 0,
         }];
         let gate = gate(&[], &[], vec![]);
+        let size = Size {
+            rows: 10,
+            dimensions: 1024,
+        };
         let out = summary(
             &[],
             &[],
             &[("vellev", &points[..]), ("weaviate", &points[..])],
             &[],
             &gate,
-            Size {
-                rows: 10,
-                dimensions: 1024,
-            },
+            size,
             "",
-        );
-        let heading = "# vellev against Weaviate, 10 rows at 1024 dimensions\n";
-        assert!(out.starts_with(heading), "{out}");
-        let size = Size {
-            rows: 10,
-            dimensions: 1024,
-        };
-        let one = alone("vellev", size);
-        assert!(
-            one.starts_with("# vellev alone, 10 rows at 1024 dimensions\n"),
-            "{one}"
         );
         for engine in ["vellev", "weaviate"] {
             let row = format!("| {engine} | mid | 7.5 | 1.00 | 2.00 (2.00–2.00) |");

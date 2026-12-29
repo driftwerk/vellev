@@ -116,6 +116,14 @@ impl Coordinator for Bounded {
             .await
     }
 
+    async fn committed_held(
+        &self,
+        key: &PartitionKey,
+    ) -> Result<Option<(Committed, Option<NodeId>)>> {
+        self.bounded(CoordinatorOp::Read, self.inner.committed_held(key))
+            .await
+    }
+
     async fn cleaned(&self, key: &PartitionKey) -> Result<Option<Cleaned>> {
         self.bounded(CoordinatorOp::Read, self.inner.cleaned(key))
             .await

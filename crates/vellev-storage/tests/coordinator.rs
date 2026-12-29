@@ -363,6 +363,54 @@ async fn a_held_lease_is_reported_until_it_expires(h: &dyn Harness) {
     assert!(second.generation > first.generation);
 }
 
+/// The state and who holds the lease come in one call, so that they are of
+/// one moment (DW-1190): the state as `committed` says it, the holder as
+/// `holder` does, with a lease that has run out by the coordinator's own
+/// clock counted as held by nobody.
+async fn the_committed_state_and_its_holder_are_read_in_one_call(h: &dyn Harness) {
+    let c = h.coordinator();
+    assert_eq!(
+        c.committed_held(&key()).await.unwrap(),
+        None,
+        "a partition not registered"
+    );
+
+    let key = registered(h).await;
+    let (state, holder) = c.committed_held(&key).await.unwrap().unwrap();
+    assert_eq!(Some(state), c.committed(&key).await.unwrap());
+    assert_eq!(holder, None, "nobody has taken it");
+
+    let (held, _) = lease(h, &key, &node("a")).await;
+    let (state, holder) = c.committed_held(&key).await.unwrap().unwrap();
+    assert_eq!(Some(state), c.committed(&key).await.unwrap());
+    assert_eq!(holder, Some(held.holder.clone()));
+
+    c.commit(&held, commit(1, "m1")).await.unwrap();
+    let (state, holder) = c.committed_held(&key).await.unwrap().unwrap();
+    assert_eq!(state.log_position, LogPosition(1));
+    assert_eq!(state.manifest, Some(ManifestRef("m1".into())));
+    assert_eq!(holder, Some(held.holder.clone()));
+
+    h.pass(&key, TTL).await;
+    let (after, holder) = c.committed_held(&key).await.unwrap().unwrap();
+    assert_eq!(after, state, "its running out changes nothing it says");
+    assert_eq!(holder, None, "run out, by the coordinator's clock");
+    assert_eq!(holder, c.holder(&key).await.unwrap());
+
+    c.renew(&held, TTL).await.unwrap();
+    let (_, holder) = c.committed_held(&key).await.unwrap().unwrap();
+    assert_eq!(
+        holder,
+        Some(held.holder.clone()),
+        "renewed after it ran out"
+    );
+
+    c.release(&held).await.unwrap();
+    let (released, holder) = c.committed_held(&key).await.unwrap().unwrap();
+    assert_eq!(released.log_position, LogPosition(1));
+    assert_eq!(holder, None, "given up");
+}
+
 async fn the_holder_can_take_its_own_lease_again_and_the_old_one_is_fenced(h: &dyn Harness) {
     let c = h.coordinator();
     let key = registered(h).await;
@@ -3827,7 +3875,7 @@ macro_rules! conformance {
         }
         mod postgres {
             $(
-                #[tokio::test]
+                #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
                 async fn $scenario() {
                     if let Some(pg) = super::Pg::connect().await {
                         super::$scenario(&pg).await;
@@ -3843,6 +3891,7 @@ conformance! {
     the_first_lease_starts_a_fresh_generation_at_position_zero,
     the_holder_is_named_without_the_lease_being_touched,
     a_held_lease_is_reported_until_it_expires,
+    the_committed_state_and_its_holder_are_read_in_one_call,
     the_holder_can_take_its_own_lease_again_and_the_old_one_is_fenced,
     a_zero_ttl_lease_is_expired_at_once,
     a_ttl_beyond_the_maximum_is_refused,
@@ -4005,7 +4054,7 @@ async fn seen_waiting_on_a_lock<T>(
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_backup_claims_made_together_are_won_by_exactly_one() {
     const CLAIMS: usize = 8;
     let Some(pg) = Pg::connect_beside(CLAIMS as u32 + 2).await else {
@@ -4067,7 +4116,7 @@ async fn postgres_backup_claims_made_together_are_won_by_exactly_one() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_late_renewal_and_a_takeover_never_both_hold_a_claim() {
     let Some(pg) = Pg::connect_beside(4).await else {
         return;
@@ -4137,7 +4186,7 @@ async fn postgres_a_late_renewal_and_a_takeover_never_both_hold_a_claim() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_writes_across_a_tenants_partitions_made_together_all_succeed() {
     const WRITES: usize = 64;
     const AT_ONCE: u32 = 8;
@@ -4254,6 +4303,11 @@ fn left_behind(name: &str, now: i64) -> bool {
 
 impl ScratchDatabase {
     async fn create(admin: PgConnectOptions) -> Self {
+        assert_eq!(
+            tokio::runtime::Handle::current().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread,
+            "dropping a database blocks the test's thread, so its tasks need another"
+        );
         let made = Utc::now().timestamp();
         let name = format!("{SCRATCH_NAMED}{made}_{}", uuid::Uuid::new_v4().simple());
         let creating = pool(admin.clone(), 1).await;
@@ -4276,6 +4330,7 @@ impl Drop for ScratchDatabase {
         let (admin, name) = (self.admin.clone(), self.name.clone());
         // The test's own runtime cannot be blocked on from within it, so the
         // database is dropped from a runtime of its own on another thread.
+        // The test's tasks must go on meanwhile (see `create`).
         let dropped = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -4298,7 +4353,40 @@ impl Drop for ScratchDatabase {
     }
 }
 
-#[tokio::test]
+/// A login under way when a test's database is dropped, as a task it left
+/// behind can have: Postgres drops no database while it waits for the answer
+/// to a login, for up to its `authentication_timeout`, a minute unless set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn postgres_a_login_under_way_does_not_hold_up_the_drop_of_a_database() {
+    let Some(options) = database_options() else {
+        return;
+    };
+    let _granted = granted(SCRATCH).await;
+    let scratch = ScratchDatabase::create(options.clone()).await;
+    let mut login = TcpStream::connect((options.get_host(), options.get_port()))
+        .await
+        .unwrap();
+    let asked = format!("user\0{}\0\0", options.get_username());
+    login.write_i32(8 + asked.len() as i32).await.unwrap();
+    login.write_i32(3 << 16).await.unwrap();
+    login.write_all(asked.as_bytes()).await.unwrap();
+    // The kind of the answer, its length, and what it asks for: 0 is nothing.
+    assert_eq!(login.read_u8().await.unwrap(), b'R');
+    login.read_i32().await.unwrap();
+    assert_ne!(login.read_i32().await.unwrap(), 0, "no password asked for");
+    tokio::spawn(async move {
+        // Long enough for the drop to have begun, on a slow runner too.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(login);
+    });
+
+    let began = std::time::Instant::now();
+    drop(scratch);
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(30), "{took:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_raises_no_format_past_a_node_announcing_meanwhile() {
     let Some(options) = database_options() else {
         return;
@@ -4349,7 +4437,7 @@ async fn postgres_raises_no_format_past_a_node_announcing_meanwhile() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_raise_waits_on_announces_only_briefly_and_not_at_all_for_one_it_cannot_make() {
     let Some(options) = database_options() else {
         return;
@@ -4406,7 +4494,7 @@ async fn postgres_a_raise_waits_on_announces_only_briefly_and_not_at_all_for_one
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_raise_held_up_by_another_raise_gives_up_as_briefly() {
     let Some(options) = database_options() else {
         return;
@@ -4431,7 +4519,7 @@ async fn postgres_a_raise_held_up_by_another_raise_gives_up_as_briefly() {
     assert_eq!(coordinator.raise_format(2).await.unwrap(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_migrations_are_idempotent_under_concurrent_starts() {
     const STARTS: u32 = 6;
     let Some(options) = database_options() else {
@@ -4452,7 +4540,7 @@ async fn postgres_migrations_are_idempotent_under_concurrent_starts() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_node_starts_on_a_database_a_newer_release_has_migrated() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -4502,7 +4590,7 @@ async fn answers_to_cleans(h: &dyn Harness) -> Vec<String> {
 
 /// DW-681: the memory coordinator, which the simulation cleans against,
 /// answers what cleans record just as Postgres does, call for call.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_and_memory_answer_what_cleans_record_alike() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -4548,7 +4636,7 @@ async fn a_bounded_coordinator_answers_what_cleans_record_as_the_one_it_wraps() 
 /// left: its partitions gain no record, a record can then be made, half a
 /// record is refused, and a node of the release before still registers
 /// partitions there, which then have none.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_the_cleaned_record_rolls_forward_over_the_release_before() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -4637,7 +4725,7 @@ async fn ship_locked(
 /// for a forget_history under way, and then, the rows it would base on
 /// gone, is refused. Raised without the lock, it saw the rows the delete
 /// had yet to commit, was recorded, and was left with none of them.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_base_raised_while_history_is_forgotten_waits_and_is_refused_its_rows_gone() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -4702,7 +4790,7 @@ async fn postgres_a_base_raised_while_history_is_forgotten_waits_and_is_refused_
 /// stall is one statement whose condition is what the run has shipped, so
 /// it waits for the note's row and is then refused as shipped since: a
 /// stall read first and written after would stop the run under way.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_stale_stall_waiting_on_a_note_is_refused_once_it_lands() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -4802,7 +4890,7 @@ async fn at_once<T>(asked: impl std::future::Future<Output = T>) -> T {
 /// DW-668 PR 6, the interleavings 3a deferred: the cap against a clean's
 /// record, on two connections, in each order. The second waits for the
 /// partition's row, and is then refused on what the first wrote.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_cap_and_a_clean_record_meet_on_the_partitions_row_in_either_order() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -4924,7 +5012,7 @@ async fn postgres_a_cap_and_a_clean_record_meet_on_the_partitions_row_in_either_
 /// connections. The re-base holds the partition's row; the raise waits for
 /// it, and is then refused on the base it names, which is no longer the
 /// run's: it never sets the new run's cap from the old run's watermark.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_raise_by_a_run_re_based_meanwhile_waits_and_is_refused() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -4990,7 +5078,7 @@ async fn postgres_a_raise_by_a_run_re_based_meanwhile_waits_and_is_refused() {
 /// DW-668 PR 6: a raise of the cap and a clean's record on two
 /// connections. A raise only loosens: a clean above the cap it reads is
 /// refused on it at once, and taken once the raise has committed.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_clean_above_a_cap_being_raised_is_taken_once_the_raise_commits() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -5034,7 +5122,7 @@ async fn postgres_a_clean_above_a_cap_being_raised_is_taken_once_the_raise_commi
 /// DW-668, #81 review: the floor is the current incarnation's alone. The
 /// rows of one removed go as they always have, a hold on the one made
 /// again keeping none of them.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_hold_keeps_none_of_a_removed_incarnations_rows() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -5074,7 +5162,7 @@ async fn postgres_a_hold_keeps_none_of_a_removed_incarnations_rows() {
 /// DW-668, PR 5: forget_history waits for a hold being taken under the
 /// shipping lock, and then keeps every row from it: its delete is a
 /// statement after its own taking of the lock, which sees the hold.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_forget_history_waits_for_a_hold_being_taken_and_keeps_what_it_holds() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -5117,7 +5205,7 @@ async fn postgres_forget_history_waits_for_a_hold_being_taken_and_keeps_what_it_
 
 /// DW-668, PR 5: a hold and forget_history made at once, each from its own
 /// connection, in either order: every row from the hold is still there.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_hold_and_forget_history_at_once_leave_every_row_from_the_hold() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -5147,7 +5235,7 @@ async fn postgres_a_hold_and_forget_history_at_once_leave_every_row_from_the_hol
 
 /// DW-668, PR 5: forget_removed takes no shipping lock: it deletes only rows
 /// of incarnations no longer registered, which no hold covers.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_forget_removed_takes_no_shipping_lock() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -5166,7 +5254,7 @@ async fn postgres_forget_removed_takes_no_shipping_lock() {
 /// DW-668, amendment I: a hold waits for whoever holds the shipping lock,
 /// as `forget_history` will while it deletes, and reads the lowest row
 /// only after: rows deleted under the lock are not held from.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_hold_waits_for_the_shipping_lock_and_reads_rows_after_it() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -5195,7 +5283,7 @@ async fn postgres_a_hold_waits_for_the_shipping_lock_and_reads_rows_after_it() {
 }
 
 /// DW-668, amendment I: a commit never waits on the shipping lock.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_commit_is_never_held_up_by_the_shipping_lock() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -5213,7 +5301,7 @@ async fn postgres_a_commit_is_never_held_up_by_the_shipping_lock() {
 
 /// DW-668, amendment J: two holds at once, each from its own connection:
 /// one is taken, and both are told the one that stands.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_of_two_holds_at_once_one_stands_and_both_are_told_it() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -5274,7 +5362,7 @@ async fn row_held(
 /// the base's checkpoint, the clean's statement holding the partition's
 /// row first, is refused: the condition is on the row, read again once
 /// the clean is done.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_base_waiting_on_a_clean_that_records_above_its_checkpoint_is_refused() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -5351,7 +5439,7 @@ async fn committing(
 /// is refused at once, without waiting for the commit: none of its rows
 /// is there to be seen, and the partition's row is not asked for. Asked
 /// again once the commit has landed, it is recorded.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_base_on_a_checkpoint_still_being_committed_is_refused_and_recorded_once_it_lands(
 ) {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
@@ -5385,7 +5473,7 @@ async fn postgres_a_base_on_a_checkpoint_still_being_committed_is_refused_and_re
 /// recorded: what it reads of the commit rows at the base and checkpoint,
 /// read before the wait, still holds after it, as rows there go only by
 /// forget_history, under the shipping lock.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_base_waiting_on_a_later_commit_is_recorded_once_it_lands() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -5415,7 +5503,7 @@ async fn postgres_a_base_waiting_on_a_later_commit_is_recorded_once_it_lands() {
     assert_eq!(recording.await.unwrap().unwrap(), based(now, 1, &base));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_removal_beside_a_base_being_recorded_leaves_no_run_behind() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -5581,7 +5669,7 @@ async fn answers_to_shipping(h: &dyn Harness) -> Vec<String> {
 
 /// DW-668: the memory coordinator, which the simulation ships against,
 /// answers shipping just as Postgres does, call for call.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_and_memory_answer_shipping_alike() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -5628,7 +5716,7 @@ async fn a_bounded_coordinator_answers_shipping_as_the_one_it_wraps() {
 /// based, the constraints refuse a base without its checkpoint or below
 /// its hold, a node of the release before still registers partitions
 /// there, and removing one takes its run with it.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_shipping_rolls_forward_over_the_release_before() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -5800,7 +5888,7 @@ async fn answers_to_reading(h: &dyn Harness) -> Vec<String> {
 
 /// DW-668: the memory coordinator, which the simulation ships against,
 /// answers what a shipper reads just as Postgres does, call for call.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_and_memory_answer_what_a_shipper_reads_alike() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -5842,7 +5930,7 @@ async fn a_bounded_coordinator_answers_what_a_shipper_reads_as_the_one_it_wraps(
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_tenants_there_before_lineages_are_each_given_one() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
@@ -5923,7 +6011,7 @@ async fn postgres_tenants_there_before_lineages_are_each_given_one() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_tenant_another_node_is_taking_to_look_over_is_passed_over_not_waited_for() {
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
     let Some(pg) = Pg::connect().await else {
@@ -6004,7 +6092,7 @@ async fn postgres_a_scratch_database_left_behind_is_dropped_and_one_in_use_is_no
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_purge_is_not_renewed_once_done_or_its_tenant_there_whatever_its_claim() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -6044,7 +6132,7 @@ async fn postgres_a_purge_is_not_renewed_once_done_or_its_tenant_there_whatever_
     assert!(!renewed(key.tenant.clone(), claim).await, "it is done");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_purge_is_claimed_in_turn_with_the_other_writes_to_its_tenant() {
     let Some(pg) = Pg::connect_beside(2).await else {
         return;
@@ -6074,7 +6162,7 @@ async fn postgres_a_purge_is_claimed_in_turn_with_the_other_writes_to_its_tenant
     assert!(claim.await.unwrap().unwrap().is_some());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_first_commit_that_waited_while_an_adoption_was_noted_does_not_slip_past() {
     let Some(pg) = Pg::connect_beside(2).await else {
         return;
@@ -6116,7 +6204,7 @@ async fn postgres_a_first_commit_that_waited_while_an_adoption_was_noted_does_no
 /// leaves one there past the commit that makes or outlives it; should one
 /// be found there all the same, it is of a lease that is no more, and no
 /// commit makes it. The memory coordinator's guard has the same test.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_an_adoption_noted_on_a_partition_that_has_committed_is_never_made() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -6146,7 +6234,7 @@ async fn postgres_an_adoption_noted_on_a_partition_that_has_committed_is_never_m
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_registering_removing_and_adopting_together_leave_a_tenant_one_lineage() {
     const TASKS: u32 = 12;
     let Some(pg) = Pg::connect_beside(TASKS).await else {
@@ -6204,7 +6292,7 @@ async fn postgres_registering_removing_and_adopting_together_leave_a_tenant_one_
 
 /// What the release before does to remove a tenant's only partition: it
 /// knows nothing of lineages, and notes the purge itself.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_tenant_removed_by_the_release_before_is_purged_as_the_tenant_it_was() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -6248,7 +6336,7 @@ fn rand_suffix() -> u16 {
     uuid::Uuid::new_v4().as_u128() as u16
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_row_inserted_as_before_incarnations_gets_its_generation_as_one() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -6270,7 +6358,7 @@ async fn a_row_inserted_as_before_incarnations_gets_its_generation_as_one() {
     assert_eq!(committed.incarnation.0, committed.generation.0);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_restore_left_behind_by_a_release_that_does_not_know_them_is_not_the_tenants_now() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -6333,7 +6421,7 @@ async fn kept_of(pg: &Pg, key: &PartitionKey) -> (i64, i64) {
     .unwrap()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_busy_partition_is_removed_and_its_history_forgotten_within_the_bound_on_a_call() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -6496,7 +6584,7 @@ async fn holding_begin(
 /// A call given up while its transaction was beginning must not leave its
 /// connection inside it: what the connection did next would be answered as
 /// done, and be undone when the connection was lost.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_commit_answered_after_a_call_given_up_as_it_began_is_committed() {
     let Some(pg) = Pg::connect_beside(1).await else {
         return;
@@ -6528,7 +6616,7 @@ async fn a_commit_answered_after_a_call_given_up_as_it_began_is_committed() {
 /// sqlx itself must leave no transaction open behind a `BEGIN` it was
 /// dropped waiting on (0.9.1 on, launchbadge/sqlx#4394): so here on a pool
 /// with no check on release, which would hide it by closing the connection.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_begin_given_up_while_unanswered_is_rolled_back() {
     let Some(pg) = Pg::connect_beside(1).await else {
         return;
@@ -6559,7 +6647,7 @@ async fn a_begin_given_up_while_unanswered_is_rolled_back() {
 /// Whatever leaves a connection inside a transaction, the pool must not
 /// hand it out again. Here by a `BEGIN` sent as SQL, which sqlx does not
 /// count.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_connection_let_go_inside_a_transaction_is_not_handed_out_again() {
     let Some(pg) = Pg::connect_beside(1).await else {
         return;
@@ -6680,7 +6768,7 @@ async fn a_password_sqlx_cannot_prepare_is_refused_without_repeating_it() {
     assert!(!said.contains('\u{1F511}'), "{said}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_call_waiting_for_a_connection_gives_up_within_its_bound() {
     let Some(pg) = Pg::connect_beside(1).await else {
         return;
@@ -6734,7 +6822,7 @@ async fn a_call_waiting_for_a_connection_gives_up_within_its_bound() {
     assert!(removing.await.unwrap().unwrap());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_restore_of_a_tenant_never_seen_again_is_forgotten_after_a_day() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -6810,7 +6898,7 @@ async fn renewing_the_era_changes_every_epoch_and_nothing_else() {
     assert_eq!(after.incarnation, before.incarnation);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn renewing_the_era_of_postgres_changes_every_epoch_and_nothing_else() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -6911,7 +6999,7 @@ async fn a_lease_of_another_holder_at_the_same_generation_is_fenced(h: &dyn Harn
 }
 
 /// The same on rows that really gave their generation out twice.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_generation_given_out_again_fences_the_lease_that_had_it_first() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -6946,7 +7034,7 @@ async fn postgres_a_generation_given_out_again_fences_the_lease_that_had_it_firs
 
 /// A note left of a lease moved on is left by that lease giving it up, as
 /// in memory, where the unit test of the same name says so.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_lease_moved_on_gives_up_nothing() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -6999,7 +7087,7 @@ async fn renewing_the_era_puts_the_mark_past_every_earlier_one() {
     assert_eq!(the_mark_of(c).await, (clock + 2, era));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn renewing_the_era_of_postgres_puts_the_mark_past_every_earlier_one() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -7034,7 +7122,7 @@ async fn renewing_the_era_of_postgres_puts_the_mark_past_every_earlier_one() {
 
 /// DW-997: the renewal of the release before changes the era and not the
 /// mark, so a database that is behind stays behind until this one's.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_the_renewal_of_the_release_before_leaves_a_database_behind() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -7052,7 +7140,7 @@ async fn postgres_the_renewal_of_the_release_before_leaves_a_database_behind() {
 
 /// DW-997: a database from before the mark, left under a running node, is
 /// behind rather than failing.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_a_database_without_the_mark_is_behind() {
     let Some(pg) = Pg::connect().await else {
         return;
@@ -7075,7 +7163,7 @@ async fn postgres_a_database_without_the_mark_is_behind() {
 
 /// DW-997's migration, rolled forward over a database with data: the mark
 /// begins at nothing, and what was committed stays.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn postgres_the_mark_rolls_forward_over_the_release_before() {
     let Some(pg) = Pg::connect_beside(HARNESS).await else {
         return;
