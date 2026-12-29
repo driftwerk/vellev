@@ -902,13 +902,11 @@ async fn alone(
         }
         other => eyre::bail!("no engine {other:?}"),
     };
-    let size = Size {
-        rows: args.rows,
-        dimensions: fixture.dimensions(),
-    };
+    let size = size_of(args, fixture);
     let results = results_of(
         size,
         environment,
+        !many.is_empty(),
         json!({
             "kind": format!("{engine} alone: no comparison, no gate"),
             "vellev_diagnosis_env": args.vellev_env,
@@ -917,9 +915,8 @@ async fn alone(
                 "query_floor": run.floor, "memory": run.memory, "opened": run.opened, "hybrid": run.hybrid, "keyword": run.keyword,
             },
             "many_tenants": many,
-            "many_tenants_dimensions": DIMENSIONS,
         }),
-    );
+    )?;
     std::fs::write(
         args.out.join("results.json"),
         serde_json::to_string_pretty(&results)?,
@@ -928,9 +925,18 @@ async fn alone(
     Ok(())
 }
 
-/// A run's results.json: what every one says of its run, and `said`, its
-/// kind's own.
-fn results_of(size: Size, environment: Value, said: Value) -> Value {
+/// What a run on `fixture` searches.
+fn size_of(args: &Args, fixture: &Fixture) -> Size {
+    Size {
+        rows: args.rows,
+        dimensions: fixture.dimensions(),
+    }
+}
+
+/// A run's results.json: what every one says of its run, `said`, its kind's
+/// own, and, where many tenants were measured, their dimensions.
+fn results_of(size: Size, environment: Value, many_ran: bool, said: Value) -> Result<Value> {
+    let many = many_ran.then(|| ("many_tenants_dimensions".to_string(), json!(DIMENSIONS)));
     let head = json!({
         "schema": 1,
         "rows": size.rows,
@@ -938,10 +944,10 @@ fn results_of(size: Size, environment: Value, said: Value) -> Value {
         "environment": environment,
     });
     match (head, said) {
-        (Value::Object(head), Value::Object(said)) => {
-            Value::Object(head.into_iter().chain(said).collect())
-        }
-        (head, _) => head,
+        (Value::Object(head), Value::Object(said)) => Ok(Value::Object(
+            head.into_iter().chain(said).chain(many).collect(),
+        )),
+        (_, said) => eyre::bail!("a run's own results are an object, not {said}"),
     }
 }
 
@@ -968,13 +974,11 @@ async fn gate_only(
         cases,
         report::hybrid_check(&run.hybrid).into_iter().collect(),
     );
-    let size = Size {
-        rows: args.rows,
-        dimensions: fixture.dimensions(),
-    };
+    let size = size_of(args, fixture);
     let results = results_of(
         size,
         environment,
+        false,
         json!({
             "kind": "pull-request gate",
             "queries": queries.len(),
@@ -982,7 +986,7 @@ async fn gate_only(
             "vellev": { "image": run.image, "settings": run.settings, "phases": run.phases, "points": run.measured, "hybrid": run.hybrid },
             "gate": gate,
         }),
-    );
+    )?;
     std::fs::write(
         args.out.join("results.json"),
         serde_json::to_string_pretty(&results)?,
@@ -1146,13 +1150,12 @@ async fn main() -> Result<()> {
             "points": run.measured,
         })
     };
-    let size = Size {
-        rows: args.rows,
-        dimensions: fixture.dimensions(),
-    };
+    let size = size_of(&args, &fixture);
+    let many_ran = !vellev_many.is_empty() || !weaviate_many.is_empty();
     let results = results_of(
         size,
         environment,
+        many_ran,
         json!({
             "queries": queries.len(),
             "order": if first_vellev { "vellev,weaviate" } else { "weaviate,vellev" },
@@ -1169,10 +1172,9 @@ async fn main() -> Result<()> {
                 "settings": "vellev lets a tenant go after 10 minutes idle (VELLEV_TENANT_IDLE_SECS=600); Weaviate runs with ASYNC_INDEXING=true, which its dynamic index needs",
                 "idle_tenant_open": "not published: Weaviate has no equivalent of letting a tenant go once idle (its tenants go cold only when told), so the same event cannot be measured on both sides (§3e)",
             },
-            "many_tenants_dimensions": DIMENSIONS,
             "gate": gate,
         }),
-    );
+    )?;
     std::fs::write(
         args.out.join("results.json"),
         serde_json::to_string_pretty(&results)?,
@@ -1198,7 +1200,7 @@ async fn main() -> Result<()> {
         ("weaviate", weaviate_run.keyword.as_slice()),
     ];
     let mut summary = report::summary(&matches, &hybrids, &keywords, &floors, &gate, size, &header);
-    if !vellev_many.is_empty() || !weaviate_many.is_empty() {
+    if many_ran {
         summary.push_str(&format!("\n## Many tenants\n\n200 tenants of 593 rows and one of 50,000, at {DIMENSIONS} dimensions, each query asking a tenant drawn with a fixed seed, limit 10. The cost of opening an idle tenant is not published: Weaviate has no equivalent of letting a tenant go once idle.\n\n| Engine | Headline | p50 ms | p99 ms | anon MiB | load s |\n|---|---|---|---|---|---|\n"));
         for m in vellev_many.iter().chain(&weaviate_many) {
             summary.push_str(&format!(
@@ -1256,17 +1258,18 @@ mod tests {
             rows: 5000,
             dimensions: 1024,
         };
-        let results = results_of(size, json!({"kernel": "k"}), json!({"kind": "a kind"}));
-        assert_eq!(
-            results,
-            json!({
-                "schema": 1,
-                "rows": 5000,
-                "dimensions": 1024,
-                "environment": {"kernel": "k"},
-                "kind": "a kind",
-            })
-        );
+        let of = |many_ran, said| results_of(size, json!({"kernel": "k"}), many_ran, said);
+        let mut expected = json!({
+            "schema": 1,
+            "rows": 5000,
+            "dimensions": 1024,
+            "environment": {"kernel": "k"},
+            "kind": "a kind",
+        });
+        assert_eq!(of(false, json!({"kind": "a kind"})).unwrap(), expected);
+        expected["many_tenants_dimensions"] = json!(DIMENSIONS);
+        assert_eq!(of(true, json!({"kind": "a kind"})).unwrap(), expected);
+        assert!(of(false, json!(["a kind"])).is_err());
     }
 
     #[test]
