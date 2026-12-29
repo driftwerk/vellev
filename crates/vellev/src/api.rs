@@ -1163,11 +1163,13 @@ pub struct Deleting {
 }
 
 /// Deleting an object that is not stored changes nothing, unless the
-/// delete is conditional on a version. A write that changes nothing and
-/// names no request makes no commit: the node first asks the coordinator
-/// whether its writer is still the tenant's, and answers `unavailable`
-/// (503), with nothing done, where it is not or the coordinator does not
-/// answer, as during an outage of it.
+/// delete is conditional on a version. A write that commits nothing and
+/// names no request, one refused for what the tenant holds among them, makes
+/// no commit: the node
+/// first asks the coordinator whether its writer is still the tenant's, and
+/// answers `unavailable` (503), with nothing done, where it is not or the
+/// coordinator does not answer, as during an outage of it. A removed
+/// tenant is answered 404.
 #[utoipa::path(
     delete,
     path = "/v1/tenants/{tenant}/collections/{collection}/objects/{id}",
