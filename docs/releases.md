@@ -49,6 +49,15 @@ vellev's own client, to have the write made after a wait.
 `vellev_hand_over_waits_total` counts these waits, and
 `vellev_hand_over_waiting_bytes` is what waits now.
 
+While the store fails to take a tenant's log or checkpoint file, the node
+tries again before it gives the tenant's writer up. It starts no new try
+later than 15 seconds after the first, or half the lease if that is shorter
+(DW-1170). A try already under way is waited for as long as any request to
+the store may be. A write can therefore take longer where before it failed
+at once: usually up to about 20 seconds, but minutes if the store stops
+answering. A client that times out first does not know whether the write was
+made. A refusal for permission is not tried again.
+
 A node notices that the coordinator's database was restored to an earlier
 time, or lost commits, and serves nothing from it until `vellev coordinator
 renew-era` is run (DW-997). A restore to about the last 10 seconds before it
