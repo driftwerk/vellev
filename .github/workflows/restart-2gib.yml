@@ -2,12 +2,12 @@
 # A node with a 2 GiB test limit, killed with a large backlog waiting to be saved
 # and started again: two cells, four jobs a cell, three starts a job. Made-up
 # data and test settings. Standard runners only; nothing is uploaded or cached.
-# Only the push that creates the branch starts it. On the -rehearsal-2 branch it
-# is one job a cell, to try the harness: not a result.
+# Only the push that creates the branch starts it. The restarted node builds no
+# merge.
 name: restart-2gib
 on:
   push:
-    branches: ['scratch/restart-2gib', 'scratch/restart-2gib-rehearsal-2', 'scratch/restart-2gib-step2', 'scratch/restart-2gib-decay0']
+    branches: ['scratch/restart-2gib-nomerge']
 permissions:
   contents: read
 concurrency:
@@ -80,5 +80,5 @@ jobs:
           # No job is green without a state made and a pass said, however it ended.
           if [ "$GITHUB_REF_NAME" = scratch/restart-2gib-rehearsal-2 ]; then want='^REHEARSAL OK, not a result'; else want='^PASS cell'; fi
           if ! grep -q '^STATE OK' share.out || ! grep -q "$want" share.out; then status=1; fi
-          { echo '```'; grep -E '^(PROOF|MODEL|STATE|RESULT|TALLY|PASS|FAIL|VOID|FINDING|MEMORY|CHECK|REHEARSAL|SAMPLES|WRONG)' share.out || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '```'; grep -E '^(PROOF|MODEL|STATE|LETGO|RESULT|TALLY|PASS|FAIL|VOID|FINDING|MEMORY|CHECK|REHEARSAL|SAMPLES|WRONG)' share.out || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status

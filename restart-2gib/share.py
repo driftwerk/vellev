@@ -7,8 +7,10 @@ CELL R: read both tenants, a text-only write that loads a local model, read both
 CELL W: the text-only write first, then read both.
 
 One fill a job; each of its starts is from a fresh copy of what the fill left.
-Every pass limit and void rule is a fixed value here. The job fails on any failed
-or void start. Nothing is uploaded: what is needed is printed.
+The restarted node builds no merge: the run asks whether the starts then stay
+under the line. Every limit and the rule that scores a start are fixed here (see
+`verdict`). The job passes only if every start is measured and loses no row.
+Nothing is uploaded: what is needed is printed.
 """
 import base64, concurrent.futures, hashlib, http.client, json, os, random, shutil, struct, subprocess, sys
 import threading, time, traceback, urllib.error, urllib.request, uuid
@@ -26,6 +28,11 @@ MEMORY_MB, LOCAL_MODELS = 512, 1
 # at its start what it was set to.
 ALLOCATOR = "_RJEM_MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0,confirm_conf:true"
 DECAY = ("dirty_decay_ms", "muzzy_decay_ms")
+# For the restarted node only: a merge may hold half of one byte, so none is built.
+NO_MERGES = "VELLEV_MERGE_BUILD_BYTES=1"
+# Read after each step, and again just before the node is removed: the first two
+# must read 0 for a start to be measured, the last says whether a was let go.
+MERGE_FIGURES = ("vellev_merge_build_largest_bytes", "vellev_merges_ended_total", "vellev_tenants_let_go_total")
 # Printed after each step, for information: no score reads them.
 TOLD = ("vellev_allocator_allocated_bytes", "vellev_allocator_resident_bytes", "vellev_local_models_loaded")
 
@@ -1111,6 +1118,66 @@ def require_no_decay(n):
         end("NOT MEASURED", why)
 
 
+def merge_figures(n, when):
+    """The three figures now, each summed over its labels, None if not read."""
+    got = tuple(gauge(name) for name in MERGE_FIGURES)
+    let_go = " ".join(f"{reason}={gauge(MERGE_FIGURES[2], f'reason={chr(34)}{reason}{chr(34)}')}"
+                      for reason in ("idle", "budget", "hard_line"))
+    say(f"MERGES start={n} {when}: " + " ".join(f"{name}={value}" for name, value in zip(MERGE_FIGURES, got))
+        + f" (let go by reason: {let_go})")
+    return got
+
+
+def whole_log():
+    """All the node has logged, or None if it could not be read."""
+    got = subprocess.run(["docker", "logs", "node"], capture_output=True, text=True, errors="replace")
+    return None if got.returncode else got.stdout + got.stderr
+
+
+def a_let_go(log, readings):
+    """"yes": a line says the hard line let a go. "unnamed": a tenant was let go,
+    and no line says which. "no". "unknown": not every reading was had."""
+    if log and any("let go of a tenant at the memory line" in line and '"tenant":"a"' in line
+                   for line in log.splitlines()):
+        return "yes"
+    counts = [reading[2] for reading in readings]
+    if any(counts):
+        return "unnamed"
+    return "no" if counts and None not in counts else "unknown"
+
+
+def verdict(*, killed, over_line, readings, expected, log, answered, gap, data, wrong_content, void):
+    """One start's score, "over", "measured" or "not measured", why, and whether
+    a row was lost or wrong, which is a failure whatever the memory.
+
+    `readings` holds what `merge_figures` gave, `expected` how many it should:
+    one a step and one before the node was removed. `log` is the node's whole
+    log, or None."""
+    lost = data == "data wrong" or wrong_content
+    stopped = log is not None and "a merge is stopped" in log
+    built = stopped or any(largest or ended for largest, ended, _ in readings)
+    # Killed, or over at any time, counts as over unless a merge is shown to have
+    # been built: a reading that is missing does not excuse it.
+    if (killed or over_line) and not built:
+        return "over", "killed" if killed else "over the line", lost
+    why = []
+    if built:
+        why.append("a merge was built or stopped")
+    if len(readings) < expected or any(None in reading for reading in readings):
+        why.append("a reading is missing")
+    if log is None:
+        why.append("the node's log was not read")
+    if not answered:
+        why.append("not every step ran and was answered rightly")
+    if gap > GAP_LIMIT:
+        why.append(f"{gap:.3f} s without a memory reading")
+    if data not in ("ok", "data wrong"):
+        why.append("the rows were not checked")
+    if void:
+        why.append(f"a fault outside the node: {void}")
+    return ("not measured" if why else "measured"), "; ".join(why), lost
+
+
 def one_start(n, fill_ledger, backlog, outside):
     start_began = time.time()
     try:
@@ -1118,7 +1185,7 @@ def one_start(n, fill_ledger, backlog, outside):
         ledger, maybe = Ledger(f"{TEMP}/ledger-{n}.jsonl", copy_of=fill_ledger), {}
         ids = {"a": row_id("a", ROWS_A + backlog - 1), "b": row_id("b", 0)}
         before = len(kernel_lines())
-        create("base", gb=RESTARTED_GB, extra=[ALLOCATOR])
+        create("base", gb=RESTARTED_GB, extra=[ALLOCATOR, NO_MERGES])
         began = time.time()
         sampler = start()
     except (RuntimeError, subprocess.CalledProcessError, OSError):
@@ -1132,9 +1199,9 @@ def one_start(n, fill_ledger, backlog, outside):
         if not fault or ran:
             raise
         say(f"{'REHEARSAL' if REHEARSAL else 'RESULT'} cell={CELL} job={JOB} start={n} "
-            f"score=[VOID: {fault}] data=not checked memory=[not run]")
+            f"score=[not measured: a fault outside the node: {fault}] data=not checked memory=[not run]")
         say_unread(f"failed start {n}")
-        return f"VOID: {fault}"
+        return "not measured", False, "unknown"
     failures, failed_at = [], None
 
     def fail(why):
@@ -1155,7 +1222,9 @@ def one_start(n, fill_ledger, backlog, outside):
             f"{gauge('vellev_tenant_opens_total', 'kind=' + chr(34) + 'copy' + chr(34))}")
     reads = ("read", lambda: read_both(ids, ledger))
     write = ("text write", lambda: text_write(n, ledger, maybe))
-    for name, step in ([reads, write, ("read again", reads[1])] if CELL == "R" else [write, reads]):
+    steps = [reads, write, ("read again", reads[1])] if CELL == "R" else [write, reads]
+    readings, answered, wrong_content = [], 0, False
+    for name, step in steps:
         if failures:
             say(f"STEP start={n} {name}: not run")
             continue
@@ -1165,12 +1234,15 @@ def one_start(n, fill_ledger, backlog, outside):
         time.sleep(0.5)
         say(f"STEP start={n} {name}: ok={ok} seconds={time.time() - sent:.1f} tries=[{said}] {sampler.figures()} "
             f"running={running()} OOMKilled={oom_killed()} exit={inspect('{{.State.ExitCode}}')}")
+        answered += bool(ok)
+        wrong_content = wrong_content or "WRONG CONTENT" in said
         if not ok:
             fail(f"{name}: WRONG CONTENT" if "WRONG CONTENT" in said
                  else f"{name}: not answered rightly within its limit")
         if memory_failure(sampler):
             fail(f"{name}: {memory_failure(sampler)}")
         say(f"METRICS start={n} {name}: " + " ".join(f"{metric}={gauge(metric)}" for metric in TOLD))
+        readings.append(merge_figures(n, name))
     until = time.time() + WATCH
     while time.time() < until and running():
         time.sleep(1)
@@ -1188,6 +1260,9 @@ def one_start(n, fill_ledger, backlog, outside):
     if failures or not ledger_ok:
         say("KERNEL start={}:\n{}".format(n, "\n".join(kernel_lines()[before:])))
     report_kill(f"start {n}", sampler)
+    readings.append(merge_figures(n, "before the node is removed"))
+    log = whole_log()
+    killed = bool(sampler.oom_kills) or oom_killed()
     sh("docker", "rm", "-f", "node")
     data = check(ledger, maybe) if ledger_ok else "check failed"
     if data != "ok":
@@ -1199,18 +1274,19 @@ def one_start(n, fill_ledger, backlog, outside):
         say_unread(f"failed start {n}")
     proven = data == "data wrong" or any(
         f == "killed" or f.endswith((": killed", "WRONG CONTENT")) for f in failures)  # never void
-    if failures and not proven and fault:
-        score = f"VOID: {fault}"
-    elif failures:
-        score = f"FAIL: {'; '.join(failures)}"
-    elif sampler.gap > GAP_LIMIT:
-        score = f"NOT MEASURED: {sampler.gap:.3f} s without a memory reading"
-    else:
-        score = "pass"
+    score, why, lost = verdict(
+        killed=killed, over_line=not REHEARSAL and sampler.anon >> 20 > ANON_LINE_MIB, readings=readings,
+        expected=len(steps) + 1, log=log, answered=answered == len(steps), gap=sampler.gap, data=data,
+        wrong_content=wrong_content, void=None if proven else fault)
+    let_go = a_let_go(log, readings)
     margin = "" if REHEARSAL else f" margin={(NODE_BYTES - sampler.anon) >> 20}MiB"
-    say(f"{'REHEARSAL' if REHEARSAL else 'RESULT'} cell={CELL} job={JOB} start={n} score=[{score}] data={data} "
-        f"memory=[{memory or ('not judged' if REHEARSAL else 'within')}] anon_peak={sampler.anon >> 20}MiB{margin}")
-    return score
+    say(f"{'REHEARSAL' if REHEARSAL else 'RESULT'} cell={CELL} job={JOB} start={n} "
+        f"score=[{score}{': ' + why if why else ''}{'; LOST OR WRONG ROW' if lost else ''}] data={data} "
+        f"memory=[{memory or ('not judged' if REHEARSAL else 'within')}] anon_peak={sampler.anon >> 20}MiB{margin} "
+        f"a_let_go={let_go} failures=[{'; '.join(failures)}]")
+    if let_go != "no":
+        say(f"LETGO cell={CELL} job={JOB} start={n} reported apart: a_let_go={let_go} score={score}")
+    return score, lost, let_go
 
 
 def main():
@@ -1228,19 +1304,20 @@ def main():
         void(f"a fault outside the node before the restart: {outside.faults[0][2]}")
     RESTARTED = True
     scores = [one_start(n, ledger, backlog, outside) for n in range(1, STARTS_HERE + 1)]
-    passed = scores.count("pass")
-    voided = sum(s.startswith("VOID") for s in scores)
-    unmeasured = sum(s.startswith("NOT MEASURED") for s in scores)
-    say(f"{'REHEARSAL' if REHEARSAL else 'TALLY'} cell={CELL} job={JOB} starts={len(scores)} passed={passed} "
-        f"failed={len(scores) - passed - voided - unmeasured} void={voided} not_measured={unmeasured}")
-    if passed != STARTS_HERE:
-        failed = len(scores) - passed - voided - unmeasured
-        say(f"{'REHEARSAL ' if REHEARSAL else ''}{'FAIL' if failed else 'TALLY no result,'} cell {CELL} job {JOB}")
+    over, measured, unmeasured = (sum(score == kind for score, _, _ in scores)
+                                  for kind in ("over", "measured", "not measured"))
+    lost = sum(row_lost for _, row_lost, _ in scores)
+    apart = [f"{n}:{let_go}:{score}" for n, (score, _, let_go) in enumerate(scores, 1) if let_go != "no"]
+    say(f"{'REHEARSAL' if REHEARSAL else 'TALLY'} cell={CELL} job={JOB} starts={len(scores)} measured={measured} "
+        f"over={over} not_measured={unmeasured} lost_or_wrong_row={lost} a_let_go_apart=[{' '.join(apart)}]")
+    if measured != STARTS_HERE or lost:
+        say(f"{'REHEARSAL ' if REHEARSAL else ''}{'FAIL' if over or lost else 'TALLY no result,'} "
+            f"cell {CELL} job {JOB}")
         sys.exit(1)
     if REHEARSAL:
         say("REHEARSAL OK, not a result")
     else:
-        say(f"PASS cell {CELL} job {JOB}: not seen in these {STARTS} starts of one fill")
+        say(f"PASS cell {CELL} job {JOB}: {STARTS} starts of one fill measured, none over, no row lost")
 
 
 if __name__ == "__main__":  # fill.py imports the functions above
