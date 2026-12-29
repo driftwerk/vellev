@@ -3053,7 +3053,8 @@ async fn a_run_based_again_inside_a_break_stalls_and_the_step_starts_it_past() {
         .unwrap();
 }
 
-/// The same database restored under an open writer as above, with the
+/// The same database restored under an open writer as in
+/// `a_strong_read_is_not_answered_from_a_history_that_parted`, with the
 /// writer's own position past what is committed: the case that needs the
 /// holder besides the committed state. It is asked for in the one call that
 /// reads the committed state, and not by a second one (DW-1190).

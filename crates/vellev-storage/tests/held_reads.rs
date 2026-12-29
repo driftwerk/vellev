@@ -1,7 +1,7 @@
 //! DW-1190: the committed state and the holder of a partition's lease are
 //! read in one call, and a coordinator that bounds its calls passes that one
-//! call on, not two: else production takes the default of the trait, which
-//! reads them at two moments.
+//! call on to the one it wraps: one call, not `committed` and then `holder`,
+//! which would read them at two moments.
 
 #[path = "counting/mod.rs"]
 mod counting;
@@ -52,7 +52,7 @@ async fn a_bounded_coordinator_passes_committed_held_on_as_one_call() {
             counting.holder_calls()
         ),
         (1, 0, 0),
-        "one call of the inner coordinator, and not the two the default makes"
+        "one call of the inner coordinator: one call, not `committed` and then `holder`"
     );
     assert_eq!(held, Some(holder));
     assert_eq!(Some(state), bounded.committed(&key()).await.unwrap());

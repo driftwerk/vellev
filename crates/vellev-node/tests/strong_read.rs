@@ -168,3 +168,54 @@ async fn a_strong_read_held_while_the_lease_moves_returns_what_was_committed_bef
         "everything committed before the read arrived"
     );
 }
+
+/// The writer's own position is past the committed state the read was given:
+/// the read is held after the coordinator has answered, and this node commits
+/// once more. The committed state read is then behind the writer's, and only
+/// the holder, read in the same call, says whether that is this node's own
+/// commit (it holds the lease) or a history another node wrote on from. It
+/// does hold it, so the writer answers, with the note written meanwhile. In
+/// the held-lease test above the two positions are equal and the holder is
+/// not used.
+#[tokio::test]
+async fn a_strong_read_with_the_writer_past_the_committed_state_is_answered_by_the_holder() {
+    let counting = Arc::new(Counting::over(Arc::new(MemoryCoordinator::default())));
+    let node = Node::new(
+        counting.clone(),
+        Arc::new(ObjectBlobs::new(Arc::new(InMemory::new()))),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        Settings {
+            warm: None,
+            ..Settings::new(NodeId::generate("node"))
+        },
+    );
+    node.create_tenant(&id("acme")).await.unwrap();
+    let writer = node.tenant(&id("acme")).await.unwrap();
+    writer.write(vec![schema(), note(1)]).await.unwrap();
+    writer.write(vec![note(2)]).await.unwrap();
+    let answered_at = writer.read(State::position);
+
+    let (reached, release) = counting.hold_next_held();
+    let acme = id("acme");
+    let reading = node.reader(&acme, Freshness::Strong);
+    tokio::pin!(reading);
+    tokio::select! {
+        _ = &mut reading => panic!("the read was not held after the coordinator answered"),
+        _ = reached.notified() => {}
+    }
+
+    // This node commits again while the read waits, with the lease its own.
+    writer.write(vec![note(3)]).await.unwrap();
+    assert!(
+        writer.read(State::position) > answered_at,
+        "the writer is past the committed state the read was given"
+    );
+
+    release.notify_one();
+    let read = reading.await.unwrap();
+    assert!(
+        !read.follows(),
+        "the writer answered, as this node holds the lease"
+    );
+    assert_eq!(read.read(count), 3, "with the note written meanwhile");
+}
