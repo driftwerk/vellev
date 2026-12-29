@@ -3,8 +3,8 @@ no restart backlog. The rule is in rules.py.
 
 speed.py JOB    (image tagged vellev:build; the settings are test values)
 
-Each round is a fresh node at 2 GiB and an empty database, and 40 writes of 1,000
-rows, one after another, timed until nothing waits and no tenant is unsettled. A
+Each round is a fresh node at 2 GiB and an empty database, and 40,000 rows as 35
+writes of 1,000 and then one of 5,000, one after another, timed until nothing waits and no tenant is unsettled. A
 first round is not counted: if it takes over 120 s, set-up and all, the job stops.
 """
 import json
@@ -21,7 +21,10 @@ from share import say, sh, sql  # noqa: E402
 
 sys.argv = ARGS
 
-WRITES, WRITE_ROWS, FLUSH_ROWS = 40, 1_000, 5_000
+FLUSH_ROWS = 5_000
+# The rows of each write. A tenant is saved only at FLUSH_ROWS unsaved rows, so the
+# last write is that large: the last save then takes everything.
+SIZES = (1_000,) * 35 + (FLUSH_ROWS,)
 ROUND_WITHIN, AGAIN_AFTER = 600, 0.2
 WARMUP_WITHIN = 120
 TENANT = "a"  # one of share.TENANTS
@@ -53,7 +56,7 @@ def wrong_allocator(kind, log):
 
 def body(i):
     """The i-th write of a round."""
-    return share.docs_write(TENANT, i * WRITE_ROWS, WRITE_ROWS)[0]
+    return share.docs_write(TENANT, sum(SIZES[:i]), SIZES[i])[0]
 
 
 def one_round(kind, name, bodies):
@@ -120,7 +123,7 @@ def main():
         share.void(f"the built commit is {built}, not {share.BUILD}")
     share.stub_answers()
     share.volumes("models")
-    bodies = [body(i) for i in range(WRITES)]
+    bodies = [body(i) for i in range(len(SIZES))]
     warm_up(bodies)
     ratios = pairs(bodies)
     say(f"DONE speed job {JOB}: this runner {rules.speed_runner(ratios)}; "

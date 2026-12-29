@@ -266,8 +266,16 @@ class Speed(unittest.TestCase):
 
     def test_a_real_body(self):
         changes = json.loads(speed.body(1))["changes"]
-        self.assertEqual(len(changes), speed.WRITE_ROWS)
-        self.assertEqual(changes[0]["id"], share.row_id(speed.TENANT, speed.WRITE_ROWS))
+        self.assertEqual(len(changes), speed.SIZES[1])
+        self.assertEqual(changes[0]["id"], share.row_id(speed.TENANT, speed.SIZES[0]))
+
+    def test_a_round_is_40000_rows_and_leaves_no_tail(self):
+        ids = []
+        for i in range(len(speed.SIZES)):
+            changes = json.loads(speed.body(i))["changes"]
+            ids += [change["id"] for change in changes]
+        self.assertGreaterEqual(len(changes), speed.FLUSH_ROWS)  # the last write
+        self.assertEqual((len(ids), len(set(ids))), (40_000, 40_000))
 
     def test_a_slow_warm_up_stops_the_job(self):
         for seconds, stops in ((120, False), (121, True)):
