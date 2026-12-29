@@ -349,6 +349,8 @@ pub struct Unreliable {
     pub reads: AtomicUsize,
     /// What is committed is never answered.
     pub unread: AtomicBool,
+    /// This many askings of what is committed fail at once.
+    pub failing_reads: AtomicUsize,
     /// Holds the next answer of what is committed, once, after it is read.
     pub read_gate: Mutex<Option<Arc<Gate>>>,
     /// A hold for shipping taken, once, capped here, as the next clean
@@ -382,6 +384,7 @@ impl Unreliable {
             committed_once: Mutex::new(None),
             reads: AtomicUsize::new(0),
             unread: AtomicBool::new(false),
+            failing_reads: AtomicUsize::new(0),
             read_gate: Mutex::new(None),
             hold_on_clean: Mutex::new(None),
             fail_shipping: AtomicBool::new(false),
@@ -466,6 +469,14 @@ impl Coordinator for Unreliable {
         self.reads.fetch_add(1, Ordering::SeqCst);
         if self.unread.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
+        }
+        let failing = self
+            .failing_reads
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            });
+        if failing.is_ok() {
+            return Err(CoordinatorError::Backend("connection reset".into()));
         }
         let committed = self.inner.committed(key).await?;
         let gate = self.read_gate.lock().unwrap().take();

@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use vellev_storage::{Batch, Outcome};
+use vellev_storage::{Batch, GroupCommitter, Outcome};
 
 #[tokio::test]
 async fn data_survives_a_restart_with_nothing_held_locally() {
@@ -620,6 +620,189 @@ async fn a_writers_own_checkpoint_does_not_fence_it_as_it_asks_who_is_current() 
         // And with the checkpoint landed, the writer is current still.
         writer.commit(vec![delete("notes", 200)]).await.unwrap();
     }
+}
+
+/// DW-1261. A refusal drawn from an overtaken writer's state is no surer
+/// than an OK: the collection it does not know has been made since.
+#[tokio::test]
+async fn an_overtaken_writer_does_not_refuse_from_what_it_holds() {
+    let cluster = Cluster::new().await;
+    let stalled = cluster.writer().await;
+    let successor = cluster.writer().await;
+    successor.commit(vec![create("notes")]).await.unwrap();
+
+    let answered = stalled.commit(vec![delete("notes", 1)]).await;
+    assert!(
+        matches!(
+            answered,
+            Err(StorageError::Coordinator(CoordinatorError::Fenced { .. }))
+        ),
+        "{answered:?}"
+    );
+}
+
+/// DW-1261. A group that commits nothing is asked about once, and each batch
+/// has its own answer; a writer overtaken since still tells a replay what was
+/// recorded, and nothing else.
+#[tokio::test]
+async fn a_group_that_commits_nothing_is_asked_about_once_and_answered_batch_by_batch() {
+    let cluster = Cluster::new().await;
+    let unreliable = Arc::new(Unreliable::over(cluster.coordinator.clone()));
+    let writer = cluster.writer_on(unreliable.clone()).await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+    let request = RequestId::generate();
+    let named = || Batch {
+        request: Some(request),
+        mutations: vec![upsert("notes", 1, 1)],
+    };
+    let commit = |batches| writer.commit_batches(batches, Default::default());
+    let made = commit(vec![named()]).await.unwrap().pop().unwrap().unwrap();
+    let group = || {
+        vec![
+            named(),
+            Batch::from(vec![delete("notes", 2)]),
+            Batch::from(vec![delete("nothing", 2)]),
+        ]
+    };
+
+    let before = unreliable.reads.load(Ordering::SeqCst);
+    let mut current = commit(group()).await.unwrap().into_iter();
+    assert_eq!(unreliable.reads.load(Ordering::SeqCst), before + 1);
+    assert_eq!(current.next().unwrap().unwrap(), made);
+    let unchanged = current.next().unwrap().unwrap();
+    assert_eq!(unchanged.outcomes, [Outcome::Unchanged]);
+    let refused = current.next().unwrap();
+    assert!(
+        matches!(refused, Err(StorageError::UnknownCollection(_))),
+        "{refused:?}"
+    );
+
+    let _successor = cluster.writer().await;
+    let mut overtaken = commit(group()).await.unwrap().into_iter();
+    assert_eq!(overtaken.next().unwrap().unwrap(), made);
+    for answered in overtaken {
+        assert!(
+            matches!(
+                answered,
+                Err(StorageError::Coordinator(CoordinatorError::Fenced { .. }))
+            ),
+            "{answered:?}"
+        );
+    }
+}
+
+/// DW-1261. A commit the writer does not know of, under its own generation.
+#[tokio::test]
+async fn a_writer_told_of_another_position_does_not_answer_from_what_it_holds() {
+    let cluster = Cluster::new().await;
+    let unreliable = Arc::new(Unreliable::over(cluster.coordinator.clone()));
+    let writer = cluster.writer_on(unreliable.clone()).await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+
+    *unreliable.committed_once.lock().unwrap() = Some(LogPosition(99));
+    let answered = writer.commit(vec![delete("notes", 1)]).await;
+    assert!(
+        matches!(answered, Err(StorageError::Diverged { .. })),
+        "{answered:?}"
+    );
+    assert!(writer.is_closed());
+}
+
+#[tokio::test]
+async fn a_writer_of_a_removed_partition_does_not_answer_from_what_it_holds() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+    cluster.coordinator.remove(&cluster.key).await.unwrap();
+
+    let answered = writer.commit(vec![delete("notes", 1)]).await;
+    assert!(
+        matches!(
+            answered,
+            Err(StorageError::Coordinator(
+                CoordinatorError::UnknownPartition(_)
+            ))
+        ),
+        "{answered:?}"
+    );
+    assert!(writer.is_closed());
+}
+
+/// DW-1261. An error that may pass is asked again, as often as a commit is
+/// tried; one that does not pass fails the write and leaves the writer open.
+#[tokio::test]
+async fn asking_who_is_current_is_tried_again_after_an_error() {
+    let cluster = Cluster::new().await;
+    let unreliable = Arc::new(Unreliable::over(cluster.coordinator.clone()));
+    let writer = cluster.writer_on(unreliable.clone()).await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+
+    let before = unreliable.reads.load(Ordering::SeqCst);
+    unreliable.failing_reads.store(1, Ordering::SeqCst);
+    let answered = writer.commit(vec![delete("notes", 1)]).await.unwrap();
+    assert_eq!(answered.outcomes, [Outcome::Unchanged]);
+    assert_eq!(unreliable.reads.load(Ordering::SeqCst), before + 2);
+
+    unreliable.failing_reads.store(3, Ordering::SeqCst);
+    let failed = writer.commit(vec![delete("notes", 1)]).await;
+    assert!(
+        matches!(
+            failed,
+            Err(StorageError::Coordinator(CoordinatorError::Backend(_)))
+        ),
+        "{failed:?}"
+    );
+    assert_eq!(unreliable.reads.load(Ordering::SeqCst), before + 5);
+    assert!(!writer.is_closed(), "nothing was tried to be committed");
+    writer.commit(vec![delete("notes", 1)]).await.unwrap();
+}
+
+/// DW-1261. A stop while the writer only asks who is current: a batch that
+/// names no request was not made, and is not answered as though it might have
+/// been. One that names a request may have been, by an earlier group.
+#[tokio::test]
+async fn a_stop_while_asking_who_is_current_leaves_an_unnamed_write_certainly_not_made() {
+    let cluster = Cluster::new().await;
+    let unreliable = Arc::new(Unreliable::over(cluster.coordinator.clone()));
+    let writer = Arc::new(cluster.writer_on(unreliable.clone()).await);
+    writer.commit(vec![create("notes")]).await.unwrap();
+    let commits = GroupCommitter::spawn(writer.clone(), 8, 8);
+    let request = RequestId::generate();
+    let named = || Batch {
+        request: Some(request),
+        mutations: vec![upsert("notes", 1, 1)],
+    };
+    commits
+        .submit_batch(named(), Default::default())
+        .await
+        .unwrap();
+    let submit = |batch: Batch| {
+        let commits = commits.clone();
+        tokio::spawn(async move { commits.submit_batch(batch, Default::default()).await })
+    };
+
+    let first = Arc::new(Gate::default());
+    *unreliable.read_gate.lock().unwrap() = Some(first.clone());
+    let held = submit(vec![delete("notes", 2)].into());
+    first.reached.notified().await;
+    // Both queue while the writer is asking, and make the next group.
+    let replayed = submit(named());
+    let unnamed = submit(vec![delete("notes", 2)].into());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let second = Arc::new(Gate::default());
+    *unreliable.read_gate.lock().unwrap() = Some(second.clone());
+    first.release.notify_one();
+    held.await.unwrap().unwrap();
+    second.reached.notified().await;
+    commits.stop();
+
+    let unnamed = unnamed.await.unwrap();
+    assert!(matches!(unnamed, Err(StorageError::Closed)), "{unnamed:?}");
+    let replayed = replayed.await.unwrap();
+    assert!(
+        matches!(replayed, Err(StorageError::Shared(_))),
+        "{replayed:?}"
+    );
 }
 
 #[tokio::test]

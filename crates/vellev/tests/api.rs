@@ -673,6 +673,27 @@ async fn a_tenant_written_by_a_node_that_cannot_be_reached_is_read_here_but_not_
     assert_eq!(second.put(&object(1), fox).await.0, StatusCode::OK);
 }
 
+/// DW-1261. A node whose tenant another has taken does not answer a delete
+/// of an object written since as though nothing were there.
+#[tokio::test]
+async fn a_node_overtaken_answers_unavailable_to_a_delete_that_changes_nothing_it_holds() {
+    let cluster = Cluster::new();
+    let first = cluster.serve_advertising("").await;
+    let second = cluster.serve_advertising("").await;
+    first.with_notes(supplied()).await;
+    // Past the first node's lease, as the coordinator counts it.
+    cluster.pass(Duration::from_secs(3_600));
+    let fox = json!({ "properties": { "title": "a red fox", "n": 1 }, "vector": [1.0, 0.0] });
+    assert_eq!(second.put(&object(1), fox).await.0, StatusCode::OK);
+
+    let (status, body) = first.delete(&object(1)).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    );
+    assert_eq!(second.get(&object(1)).await.0, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn the_description_covers_every_route_that_needs_a_key() {
     let served = Served::new().await;
