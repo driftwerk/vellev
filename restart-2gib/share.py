@@ -63,8 +63,8 @@ WORDS = [f"w{i}" for i in range(20000)]
 RESTARTED = False
 
 
-def now():
-    return time.strftime("%H:%M:%S", time.gmtime())
+def now(at=None):
+    return time.strftime("%H:%M:%S", time.gmtime(at))
 
 
 def say(line):
@@ -112,8 +112,11 @@ def void(why):
         finding(f"the node was killed for memory: {why}")
     if exited and not STOPPED_BY_US:
         time.sleep(5)  # long enough for three looks
-        also = (f"; an outside fault was also recorded: {OUTSIDE.faults[0][2]}"
-                if OUTSIDE and OUTSIDE.faults else "")
+        also = ""
+        if OUTSIDE and OUTSIDE.faults:
+            first, gone, what = OUTSIDE.faults[0]
+            also = f"; an outside fault was also recorded: {what}, begun at {now(first)}"
+            also += f", over at {now(gone)}" if gone else ""
         finding(f"the node exited by itself with code {code}, not for memory: {why}{also}")
     end("VOID", why)
 
@@ -860,7 +863,8 @@ def check(ledger, maybe):
             if ids:
                 say(f"CHECK {name}/{coll} {kind}, the first {RESULT_NAMES} of {len(ids)}: {ids[:RESULT_NAMES]}")
         wrong = wrong or bool(missing or extra or different) or (
-            count is not None and count != right and not unread)
+            count is not None and count != right
+            and not any(what == "unread" for what in unsure_found.values()))
         unfinished = unfinished or bool(unread) or count is None
         # The check has to be able to fail: a row held to a wrong hash is found so.
         if expected and not unread and not missing:
@@ -880,20 +884,25 @@ def one_start(n, fill_ledger, backlog, outside):
     start_began = time.time()
     try:
         restore()
+        ledger, maybe = Ledger(f"{TEMP}/ledger-{n}.jsonl", copy_of=fill_ledger), {}
+        ids = {"a": row_id("a", ROWS_A + backlog - 1), "b": row_id("b", 0)}
+        before = len(kernel_lines())
+        create("base", gb=RESTARTED_GB)
+        began = time.time()
+        sampler = start()
     except (RuntimeError, subprocess.CalledProcessError, OSError):
-        time.sleep(5)  # long enough for three looks
+        until = time.time() + 15
         fault = outside.during(start_began, time.time())
-        if not fault:
+        while not fault and time.time() < until:
+            time.sleep(1)
+            fault = outside.during(start_began, time.time())
+        # A node that has run may have been killed or have crashed: never void.
+        ran = node_exists() and (oom_killed() or inspect("{{.State.Status}}") != "created")
+        if not fault or ran:
             raise
         say(f"{'REHEARSAL' if REHEARSAL else 'RESULT'} cell={CELL} job={JOB} start={n} "
             f"score=[VOID: {fault}] data=not checked memory=[not run]")
         return f"VOID: {fault}"
-    ledger, maybe = Ledger(f"{TEMP}/ledger-{n}.jsonl", copy_of=fill_ledger), {}
-    ids = {"a": row_id("a", ROWS_A + backlog - 1), "b": row_id("b", 0)}
-    before = len(kernel_lines())
-    create("base", gb=RESTARTED_GB)
-    began = time.time()
-    sampler = start()
     failures, failed_at = [], None
 
     def fail(why):
