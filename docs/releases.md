@@ -49,6 +49,17 @@ vellev's own client, to have the write made after a wait.
 `vellev_hand_over_waits_total` counts these waits, and
 `vellev_hand_over_waiting_bytes` is what waits now.
 
+While the store fails to take a tenant's log or checkpoint file, the node
+tries again before it gives the tenant's writer up. It starts no new try
+later than 15 seconds after the first, or half the lease if that is shorter
+(DW-1170). A try already under way is waited for until its upload ends or
+times out; a large file goes up in parts, so that can take longer than one
+request to the store. A write can therefore take longer where before it
+failed at once: usually up to about 20 seconds. If the store stops
+answering, a write could already take minutes, and can now take up to about
+15 seconds more. A client that times out first does not know whether the
+write was made. A refusal for permission is not tried again.
+
 A node notices that the coordinator's database was restored to an earlier
 time, or lost commits, and serves nothing from it until `vellev coordinator
 renew-era` is run (DW-997). A restore to about the last 10 seconds before it
@@ -235,8 +246,8 @@ request of more than four and a half. The grace is how much longer than
 a tenant's restore window a file nothing reaches any more is kept, and it
 is all that keeps cleaning up from deleting a file a restore within the
 window names: it has to cover a file being written a few minutes before
-its commit (its upload, its copy to local disk and three tries to commit:
-3 minutes 51 seconds at most by default), a restore waiting up to a minute
+its commit (the tries to upload it, its copy to local disk and three tries
+to commit: 4 minutes 6 seconds at most by default), a restore waiting up to a minute
 for a clean-up to settle what it deletes, and what the clocks of the node,
 the store and Postgres differ by. A node left at the default, an hour,
 starts as before.

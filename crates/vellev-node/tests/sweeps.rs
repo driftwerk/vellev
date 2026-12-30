@@ -700,8 +700,9 @@ async fn a_tenant_hung_in_memory_once_its_commit_is_made_is_given_up_soon() {
 /// before whether a merge has planned. That is under what the writer allows
 /// the commit's turn until it is made, before the node gives the tenant up
 /// as stuck ([`Writer::stalled`]):
-/// about 235 s on a 30 s lease, its 5 s in memory, one upload request's
-/// 187 s, 20 s on local disk and three tries to commit of 7.5 s.
+/// about 250 s on a 30 s lease, its 5 s in memory, 15 s in which a failed
+/// put is tried again, one upload request's 187 s, 20 s on local disk and
+/// three tries to commit of 7.5 s.
 #[tokio::test(start_paused = true)]
 async fn a_tenant_its_merge_commit_holds_under_the_lock_is_timed_as_one_building_spell() {
     let store = HeldPuts::new();
