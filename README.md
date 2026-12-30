@@ -1142,6 +1142,20 @@ dead connection passes to another node rather than waiting with it:
 - A commit names the position and head it follows, and Postgres records
   it only on those, so of two writers of one tenant only the one that has
   seen everything committed can commit, whatever their leases say.
+- A write that commits nothing and names no request makes no commit to be
+  refused: a delete of an object that is not stored, an upsert of one as it
+  is stored, or a write refused for what the tenant holds as it is
+  committed (404, 409 or 400). Before
+  answering it the node asks Postgres whether its writer is still the
+  tenant's. Where it is not, or Postgres does not answer, the write is
+  answered `unavailable` (503) with nothing done: send it again. So while
+  Postgres cannot be reached such writes fail too, those that would be
+  refused among them. A tenant that has been removed is answered 404.
+  Such a write can also be taken into one commit with writes that change
+  something or name a request: if that commit fails, it is answered
+  `uncertain` as they are.
+  So may a write the node has taken in as it gives the tenant up, and has
+  not yet come to ask about.
 - A writer whose commit failed, or was given up, stops renewing its lease,
   as does one that holds writes up for longer than every bound on what it
   waits for; whatever was working on the tenant is stopped, and a write

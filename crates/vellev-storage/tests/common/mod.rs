@@ -351,6 +351,15 @@ pub struct Unreliable {
     /// The position the next reading of what is committed answers, once,
     /// in place of the one committed: as read just before a commit.
     pub committed_once: Mutex<Option<LogPosition>>,
+    /// How many times what is committed has been asked, the holder with it
+    /// or not.
+    pub reads: AtomicUsize,
+    /// What is committed is never answered.
+    pub unread: AtomicBool,
+    /// This many askings of what is committed fail at once.
+    pub failing_reads: AtomicUsize,
+    /// Holds the next answer of what is committed, once, after it is read.
+    pub read_gate: Mutex<Option<Arc<Gate>>>,
     /// A hold for shipping taken, once, capped here, as the next clean
     /// asks to record: taken between the clean's reading of the cap and
     /// its record.
@@ -380,12 +389,50 @@ impl Unreliable {
             shipped_on: Mutex::new(None),
             shipping_once: Mutex::new(None),
             committed_once: Mutex::new(None),
+            reads: AtomicUsize::new(0),
+            unread: AtomicBool::new(false),
+            failing_reads: AtomicUsize::new(0),
+            read_gate: Mutex::new(None),
             hold_on_clean: Mutex::new(None),
             fail_shipping: AtomicBool::new(false),
             keeps: AtomicUsize::new(0),
             kept: Mutex::new(Vec::new()),
         }
     }
+
+    /// A read of what is committed, `asked` of the coordinator within, as
+    /// the test has it: counted, left unanswered, failed or held.
+    async fn read<T: Send>(
+        &self,
+        asked: impl std::future::Future<Output = Result<T, CoordinatorError>> + Send,
+    ) -> Result<T, CoordinatorError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.unread.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        let failing = self
+            .failing_reads
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            });
+        if failing.is_ok() {
+            return Err(CoordinatorError::Backend("connection reset".into()));
+        }
+        let answer = asked.await?;
+        let gate = self.read_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
+        Ok(answer)
+    }
+}
+
+/// A request held: told when it is reached, and let go when released.
+#[derive(Debug, Default)]
+pub struct Gate {
+    pub reached: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
 }
 
 fn lost() -> CoordinatorError {
@@ -453,7 +500,7 @@ impl Coordinator for Unreliable {
         self.inner.holder(key).await
     }
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {
-        let committed = self.inner.committed(key).await?;
+        let committed = self.read(self.inner.committed(key)).await?;
         let once = self.committed_once.lock().unwrap().take();
         Ok(committed.map(|committed| Committed {
             log_position: once.unwrap_or(committed.log_position),
@@ -464,7 +511,7 @@ impl Coordinator for Unreliable {
         &self,
         key: &PartitionKey,
     ) -> Result<Option<(Committed, Option<NodeId>)>, CoordinatorError> {
-        let held = self.inner.committed_held(key).await?;
+        let held = self.read(self.inner.committed_held(key)).await?;
         let once = self.committed_once.lock().unwrap().take();
         Ok(held.map(|(committed, holder)| {
             (

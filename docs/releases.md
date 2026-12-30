@@ -57,6 +57,15 @@ Migration `0014_database_mark.sql` adds a column. A node now needs the store
 to answer a listing before it starts. See `docs/runbook.md` and
 `docs/compatibility.md`.
 
+A write that changes nothing and names no request, one refused as it is
+committed for what the tenant holds among them, is now checked with the
+coordinator before it is answered (DW-1261). So it fails with 503 while
+Postgres cannot be reached, where a node still holding the tenant answered
+it before, and a tenant that has been removed is answered 404. Each group
+of such writes that commits nothing costs one read of the partition's row,
+asked again if it fails; the cost is not measured. A refusal the node makes
+before the commit, as for a backlog or a limit, is not checked.
+
 Bring clients up to this release before the nodes: see
 `model_unavailable` below.
 

@@ -1980,6 +1980,9 @@ pub struct Writer {
     writing: Mutex<()>,
     /// Set for good once an attempt fails or is given up part way.
     closed: AtomicBool,
+    /// Set while the group under way only asks who is current, and left set
+    /// if it is dropped there: see [`Self::only_asking`].
+    asking: AtomicBool,
     /// Held while a flush builds its segment without `writing`, and while
     /// a merge plans and while it commits, so that what replaces segments
     /// goes one at a time, and a flush never builds on a state a merge is
@@ -2874,6 +2877,7 @@ impl Writer {
             in_lots: AtomicBool::new(false),
             writing: Mutex::new(()),
             closed: AtomicBool::new(false),
+            asking: AtomicBool::new(false),
             building: Arc::new(Mutex::new(())),
             restoring: Arc::default(),
             held: Arc::default(),
@@ -3087,7 +3091,9 @@ impl Writer {
 
     /// Whether the writer can write no more: an attempt to commit failed,
     /// or was given up part way, so its outcome is unknown or the lease is
-    /// lost. Anything else that fails leaves the writer as it was.
+    /// lost; or, asked who is current before it answered with no commit, the
+    /// coordinator said the partition is no longer its own (DW-1261).
+    /// Anything else that fails leaves the writer as it was.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
@@ -3233,7 +3239,12 @@ impl Writer {
     ///
     /// Whatever fails a batch without the writer trying to commit, a
     /// refusal, a vector not made or a restore under way, is that batch's
-    /// own result. An error for the whole group means the writer is closed:
+    /// own result. A group that changes nothing and records no request
+    /// makes no commit, so the coordinator is asked whether this writer is
+    /// still the partition's before any of it is answered (DW-1261): where
+    /// it is not, or the coordinator does not say, each such batch fails.
+    ///
+    /// An error for the whole group means the writer is closed:
     /// it was already, or the commit failed or was given up part way; or,
     /// with nothing tried, that the runtime is shutting down.
     ///
@@ -3251,6 +3262,9 @@ impl Writer {
     ) -> Result<Vec<Result<Receipt>>> {
         self.not_lost()?;
         let turn = self.turn().await?;
+        // Only with the turn held: before it, another caller of this writer
+        // may yet be dropped while asking, and leave it set.
+        self.asking.store(false, Ordering::SeqCst);
         if self.restoring.load(Ordering::SeqCst) {
             return Ok(batches
                 .iter()
@@ -3395,7 +3409,23 @@ impl Writer {
         // Nothing after this reads them: not held while the log is encoded
         // and applied, which each take a copy of their own.
         drop(batches);
+        // The batches answered from the state as it is here, not from a
+        // commit before this one nor failed for want of a vector.
+        let drafted: Vec<bool> = unembedded
+            .iter()
+            .zip(&earlier)
+            .map(|(unembedded, earlier)| unembedded.is_none() && matches!(earlier, Earlier::None))
+            .collect();
+        // Why they cannot be answered, where no commit is made to say.
+        let mut unsure = None;
         let position = if ops.is_empty() && answered.is_empty() {
+            // Answers already recorded are of commits made: a group of those
+            // alone asks nothing.
+            if drafted.contains(&true) {
+                self.asking.store(true, Ordering::SeqCst);
+                unsure = self.still_current(&turn).await.err();
+                self.asking.store(false, Ordering::SeqCst);
+            }
             position
         } else {
             self.attempt(async {
@@ -3476,6 +3506,16 @@ impl Writer {
                 None => outcomes.map(|outcomes| receipt(position, outcomes)),
             })
             .collect();
+        if let Some(unsure) = unsure {
+            // Nothing was tried to be committed, so each batch has it for its
+            // own: a refusal drawn from that state is no surer than an OK.
+            let unsure = Arc::new(unsure);
+            for (result, drafted) in results.iter_mut().zip(drafted) {
+                if drafted {
+                    *result = Err(told_unsure(&unsure));
+                }
+            }
+        }
         for (at, earlier) in earlier.into_iter().enumerate() {
             results[at] = match earlier {
                 Earlier::None => continue,
@@ -4454,12 +4494,7 @@ impl Writer {
     /// which commits nothing, goes by (see [`Self::current`]).
     async fn abreast(&self) -> Result<()> {
         let (position, head) = self.partition.read(State::at);
-        let within = self.commit_within();
-        let asked = self.coordinator.committed(&self.lease.key);
-        let committed = tokio::time::timeout(within, asked).await.map_err(|_| {
-            let reason = format!("the coordinator did not say what is committed within {within:?}");
-            CoordinatorError::backend(std::io::Error::new(std::io::ErrorKind::TimedOut, reason))
-        })??;
+        let committed = self.asked_committed().await?;
         let here = committed.is_some_and(|committed| {
             let at = committed.manifest.as_ref().map(|head| head.0.as_str());
             committed.generation == self.lease.generation
@@ -4470,6 +4505,75 @@ impl Writer {
             true => Ok(()),
             false => Err(StorageError::Diverged { head }),
         }
+    }
+
+    /// What the coordinator says is committed, asked once and waited for as
+    /// long as one try to commit is.
+    async fn asked_committed(&self) -> Result<Option<Committed>> {
+        let within = self.commit_within();
+        let asked = self.coordinator.committed(&self.lease.key);
+        let committed = tokio::time::timeout(within, asked).await.map_err(|_| {
+            let reason = format!("the coordinator did not say what is committed within {within:?}");
+            CoordinatorError::backend(std::io::Error::new(std::io::ErrorKind::TimedOut, reason))
+        })??;
+        Ok(committed)
+    }
+
+    /// Whether the group under way, or the one last given up, was asking
+    /// who is current: such a group makes no commit (DW-1261).
+    pub(crate) fn only_asking(&self) -> bool {
+        self.asking.load(Ordering::SeqCst)
+    }
+
+    /// See that this writer is still the partition's before it answers from
+    /// its own state with no commit to be refused (DW-1261): nothing else
+    /// would tell it that it was overtaken. Asked as often, and waited for
+    /// as long, as a commit is.
+    ///
+    /// The turn is held, so that no commit of this writer's own lands
+    /// between what it holds and what the coordinator is asked.
+    ///
+    /// Told the writer is no longer the partition's, it is closed. Told
+    /// nothing, it stays open: nothing was tried.
+    async fn still_current(&self, turn: &Turn<'_>) -> Result<()> {
+        let waits = (1..COMMIT_ATTEMPTS)
+            .map(|tries| COMMIT_RETRY_DELAY * tries)
+            .sum::<Duration>();
+        turn.allow(self.commit_within() * COMMIT_ATTEMPTS + waits);
+        let mut tries = 1;
+        let committed = loop {
+            match self.asked_committed().await {
+                Err(StorageError::Coordinator(error))
+                    if error.is_retryable() && tries < COMMIT_ATTEMPTS =>
+                {
+                    tokio::time::sleep(COMMIT_RETRY_DELAY * tries).await;
+                    tries += 1;
+                }
+                asked => break asked?,
+            }
+        };
+        let (position, head) = self.partition.read(State::at);
+        let left_behind = match committed {
+            None => CoordinatorError::UnknownPartition(self.lease.key.clone()).into(),
+            Some(committed) if committed.generation != self.lease.generation => {
+                CoordinatorError::Fenced {
+                    key: self.lease.key.clone(),
+                    held: self.lease.generation,
+                    current: committed.generation,
+                }
+                .into()
+            }
+            Some(committed)
+                if committed.log_position != position
+                    || committed.manifest.as_ref().map(|head| head.0.as_str())
+                        != head.as_deref() =>
+            {
+                StorageError::Diverged { head }
+            }
+            Some(_) => return Ok(()),
+        };
+        self.closed.store(true, Ordering::SeqCst);
+        Err(left_behind)
     }
 
     /// Build and upload a segment of the rows taken out of `snapshot` and
@@ -7228,6 +7332,26 @@ fn told_again(first: &mut Result<Receipt>) -> Result<Receipt> {
             StorageError::Shared(shared)
         }
     })
+}
+
+/// The failure of [`Writer::still_current`], for one of the batches it fails.
+/// Not [`StorageError::Shared`], which callers are told may have been made.
+fn told_unsure(unsure: &StorageError) -> StorageError {
+    match unsure {
+        StorageError::Coordinator(CoordinatorError::Fenced { key, held, current }) => {
+            CoordinatorError::Fenced {
+                key: key.clone(),
+                held: *held,
+                current: *current,
+            }
+            .into()
+        }
+        StorageError::Coordinator(CoordinatorError::UnknownPartition(key)) => {
+            CoordinatorError::UnknownPartition(key.clone()).into()
+        }
+        StorageError::Diverged { head } => StorageError::Diverged { head: head.clone() },
+        other => CoordinatorError::backend(std::io::Error::other(other.to_string())).into(),
+    }
 }
 
 /// Writes refused for as long as this lives.
