@@ -1142,6 +1142,11 @@ impl Partition {
         while parts.apply_next().await? {}
         self.with_epoch(committed.epoch);
         self.replayed_together(parts.together);
+        // Only now does the load hold no more than the copy does.
+        drop(parts);
+        if let Some(holds) = account::net() {
+            self.changing(|state| state.charge_memtable(holds));
+        }
         Ok(())
     }
 

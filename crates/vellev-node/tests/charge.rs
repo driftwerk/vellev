@@ -493,6 +493,44 @@ fn what_a_replay_took_is_counted_where_no_lot_is_built() {
     });
 }
 
+/// With a bound on unflushed rows a copy's first load goes in parts (DW-1214):
+/// what its replay took is counted there too.
+#[test]
+fn what_a_replay_took_is_counted_of_a_copy_loaded_in_parts() {
+    alone(async {
+        let coordinator: Arc<dyn Coordinator> =
+            Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+        let blobs = Watched::new();
+        let first = node(&coordinator, &blobs, None);
+        let writer = logged(&first, TENANTS[0], 5_000).await;
+        drop(writer);
+        first.shutdown().await;
+        drop(first);
+
+        let reading = Node::new(
+            coordinator.clone(),
+            blobs.clone(),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            Settings {
+                lease: Duration::from_secs(30),
+                tenant_idle: Duration::from_secs(3600),
+                // A part is a quarter of this, so the rows take several.
+                unflushed_bytes: Some(1 << 20),
+                ..Settings::new(NodeId::generate("node"))
+            },
+        );
+        let tenant = TenantId::new(TENANTS[0]).unwrap();
+        let before = settled(Some(LEFT_OF_7_000_ROWS)).await;
+        drop(reading.reader(&tenant, Freshness::Eventual).await.unwrap());
+        let took = usize::try_from(settled_after_an_open().await - before).unwrap();
+        let counted = reading.resident();
+        assert!(
+            counted.abs_diff(took) < 500_000,
+            "the node counts {counted} bytes of a copy whose load in parts took {took}"
+        );
+    });
+}
+
 /// M6-R7: an open under way lets the tenant used last stay, past the window
 /// too, and says how far over the budget that leaves the node.
 #[test]
