@@ -53,11 +53,15 @@
 //! One real merge of a whole customer for each way is measured against its
 //! estimate. Reported only: it picks no way.
 //!
-//! One segment of a whole customer, today's merge reloaded twice each way:
-//! Convert is not taken if the higher of its two peaks is over the lower of
-//! today's two, whatever it says above. Judged only if the run counts.
+//! One segment of a whole customer, today's merge reloaded six times each way,
+//! in all six orders: Convert is not taken if the median of its peaks is more
+//! than 1.0 over the median of today's, whatever it says above. Both ways
+//! share the code that makes today's peak, so with the parts working the two
+//! should be equal but for noise, about 0.5 in run 52701793255. A real rise of
+//! up to 1.0 would pass. Judged only if the run counts.
 //!
-//! Only Convert's figures replace any of run 52701793255's.
+//! Only Convert's figures replace any of run 52701793255's. If Direct fails a
+//! rule here, that is reported, and Direct is not chosen without a new review.
 
 mod common;
 
@@ -136,6 +140,8 @@ const DIMENSIONS: usize = 768;
 const CUSTOMER: usize = 93_500;
 const ROUNDS: usize = 6;
 const RELOAD_ROUNDS: usize = 18;
+/// How far over today's median peak at one segment Convert's may be.
+const ONE_SEGMENT_NOISE: f64 = 1.0;
 /// All six orders of the three forms, taken in turn: each three times.
 const ORDERS: [[usize; 3]; 6] = [
     [0, 1, 2],
@@ -823,27 +829,24 @@ async fn test_one() {
     // And that one segment reloaded.
     let store = merged_today.expect("today's merge");
     reload(&store, Way::Today, 1, TOKENIZED_AT_ONCE).await;
-    let (mut today_low, mut convert_high) = (f64::MAX, f64::MIN);
-    for way in WAYS {
-        for _ in 0..2 {
-            let of = reload(&store, way, 1, TOKENIZED_AT_ONCE).await;
-            println!("one segment {way:?} reload_peak_mib={:.1}", of.peak);
-            match way {
-                Way::Today => today_low = today_low.min(of.peak),
-                Way::Convert => convert_high = convert_high.max(of.peak),
-                Way::Direct | Way::Off => {}
-            }
+    let mut peaks: [Vec<f64>; 3] = Default::default();
+    for order in ORDERS {
+        for arm in order {
+            let of = reload(&store, WAYS[arm], 1, TOKENIZED_AT_ONCE).await;
+            println!("one segment {:?} reload_peak_mib={:.3}", WAYS[arm], of.peak);
+            peaks[arm].push(of.peak);
         }
     }
+    let [today, convert, _] = peaks.map(median);
     let verdict = if !counts {
         "not judged: the run does not count"
-    } else if convert_high <= today_low {
+    } else if convert <= today + ONE_SEGMENT_NOISE {
         "holds"
     } else {
         "fails: Convert is not taken"
     };
     println!(
-        "verdict one_segment Convert: {verdict} (convert_high={convert_high:.3} \
-         today_low={today_low:.3})"
+        "verdict one_segment Convert: {verdict} (convert_median={convert:.3} \
+         today_median={today:.3} allowed_over={ONE_SEGMENT_NOISE})"
     );
 }
