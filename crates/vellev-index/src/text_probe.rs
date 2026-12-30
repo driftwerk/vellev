@@ -587,7 +587,7 @@ impl Builder {
                 while at < block.len() {
                     let held = block[at] as usize;
                     at += 1;
-                    for pair in block[at..at + 2 * held].chunks_exact(2) {
+                    for pair in block[at..at + 2 * held].as_chunks::<2>().0 {
                         let (part, place) = next[pair[0] as usize];
                         next[pair[0] as usize].1 += 1;
                         let part = &mut parts[part as usize];
