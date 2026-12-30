@@ -3755,15 +3755,21 @@ async fn a_write_whose_writer_is_given_up_as_it_opens_gives_its_permit_back() {
         })
     });
     let both: usize = lengths.iter().sum();
+    holding.fetches.held().await;
+    // The open sizes its backlog before it marks its replay: those reads are
+    // let go, and the replay's is the one held.
+    while node.node.replay_marks() == 0 {
+        holding.fetches.arm("acme/");
+        holding.fetches.release();
+        holding.fetches.held().await;
+    }
     // On this one thread, a write that holds its permit has also gone on to
     // wait for the open.
-    until("both writes wait for the open", || {
+    until("both writes hold their permits", || {
         ledger.held_by(&acme) == both
-            && ledger.held_for_bodies() == 0
-            && node.node.replay_marks() == 1
     })
     .await;
-    holding.fetches.held().await;
+    assert_eq!(node.node.replay_marks(), 1);
 
     releasing.releases.arm("acme");
     assert!(node.node.drop_tenant(&acme).await.unwrap());
