@@ -9,11 +9,12 @@ use std::time::Duration;
 use tokio::time::{timeout, timeout_at, Instant};
 
 use tokio::sync::{watch, OnceCell};
-use vellev_core::{CollectionName, Embedding, TenantId};
+use vellev_core::{CollectionName, Embedding, NodeId, TenantId};
 use vellev_embed::Embedders;
+use vellev_storage::account::Account;
 use vellev_storage::coordinator::{Committed, CoordinatorError, Incarnation, LogPosition};
 use vellev_storage::format::FORMAT_VERSION;
-use vellev_storage::{Follower, Mutation, Observer, Partition, State, StorageError};
+use vellev_storage::{Figures, Follower, Mutation, Observer, Partition, State, StorageError};
 
 use crate::{key, Asked, Inner, Node, NodeError, Outcome, Result, Tenant};
 
@@ -216,6 +217,10 @@ impl QueryEmbedding {
 pub struct Followed {
     follower: Follower,
     embedders: Arc<Embedders>,
+    /// How long it took to open.
+    pub(crate) opened_in: Duration,
+    /// Its load's account, held until the node has it among its copies.
+    handover: Mutex<Option<Arc<Account>>>,
     used: Mutex<Instant>,
     /// Where on the warm list the copy stood, while it was opened by
     /// warming and nobody has read it since (see [`Node::warming`]); else
@@ -251,10 +256,15 @@ impl Followed {
         *self.used.lock().expect("use lock")
     }
 
+    /// What the copy comes to, as it was last changed.
+    pub(crate) fn figures(&self) -> Figures {
+        self.follower.partition().figures()
+    }
+
     /// About how many bytes the copy takes in memory, as it was last
     /// changed: read without its lock.
     pub(crate) fn resident(&self) -> usize {
-        self.follower.partition().figures().resident
+        self.follower.partition().figures().counted()
     }
 
     fn reached(&self, incarnation: Incarnation, position: LogPosition) -> bool {
@@ -661,7 +671,7 @@ impl Node {
                 // have committed what it never applied.
                 Freshness::Strong => {
                     *worked = true;
-                    let committed = self.committed(tenant).await?;
+                    let (committed, holder) = self.committed_held(tenant).await?;
                     partition.readable().await;
                     let all = !writer.work.writer.is_closed()
                         && committed.generation == writer.work.writer.lease().generation
@@ -670,8 +680,9 @@ impl Node {
                     // Past what was read as committed: a commit landed since,
                     // or the database was restored and another node writes on
                     // from there, which only the holder's name tells (DW-997).
+                    // The holder is the one read with the committed state, of
+                    // the same moment, and no second call is made for it.
                     if all && partition.read(State::position) > committed.log_position {
-                        let holder = self.0.coordinator.holder(&key(tenant)).await?;
                         holder.as_ref() == Some(&self.0.settings.node)
                     } else {
                         all
@@ -761,6 +772,16 @@ impl Node {
             .ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))
     }
 
+    /// The committed state of `tenant` and who holds its lease, read in one
+    /// call of the coordinator.
+    async fn committed_held(&self, tenant: &TenantId) -> Result<(Committed, Option<NodeId>)> {
+        self.0
+            .coordinator
+            .committed_held(&key(tenant))
+            .await?
+            .ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))
+    }
+
     /// The copy of `tenant` this node follows, opened if this is the first
     /// read of it, and whether it was this call that opened it. Callers
     /// arriving together share one opening, which runs to its end and
@@ -799,6 +820,9 @@ impl Node {
                 inner.following(&id, warmed, &following)
             };
             let opened = following.copy.get_or_try_init(open).await.cloned();
+            if let Ok(copy) = &opened {
+                copy.handover.lock().expect("handover lock").take();
+            }
             inner.asked(&id, &following);
             opened
         })
@@ -1036,17 +1060,18 @@ impl Inner {
             .committed(&key(tenant))
             .await?
             .ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))?;
-        let follower = self
-            .loads
-            .of(|| {
-                Box::pin(Follower::open_through(
-                    key(tenant),
-                    self.blobs.clone(),
-                    self.coordinator.clone(),
-                    &committed,
-                ))
-            })
-            .await?;
+        let begun = Instant::now();
+        let mut load = self.loads.of(|| {
+            Box::pin(Follower::open_through(
+                key(tenant),
+                self.blobs.clone(),
+                self.coordinator.clone(),
+                &committed,
+            ))
+        });
+        let account = load.account();
+        let follower = (&mut load).await?;
+        drop(load);
         follower.loading_into(self.loads.clone());
         // A writer that waits for this copy to go waits for it to be freed.
         follower
@@ -1057,6 +1082,8 @@ impl Inner {
             follower,
             embedders: self.embedders.clone(),
             used: Mutex::new(Instant::now()),
+            opened_in: begun.elapsed(),
+            handover: Mutex::new(account),
             warmed: AtomicUsize::new(warmed.unwrap_or(NOT_WARMED)),
             kept: opening.kept.clone(),
         });

@@ -39,6 +39,7 @@ use crate::format::{
     SegmentMeta, DEFAULT_MAX_FORMAT, FORMAT_VERSION, SUMMED_AT_ONCE,
 };
 use crate::freed::{off_the_async_threads, FreedOff};
+use crate::group::Kept;
 use crate::merge_builds::{
     FlushShare, HeldAt, MergeBuild, MergeBuilds, OnPool, Probe, Reservation, UnlessDeleted,
     Uploading, ASKS_EVERY, MERGE_BUILDS,
@@ -1515,6 +1516,10 @@ impl Partition {
                         })
                         .await??;
                         self.replayed_together(together);
+                        let mut state = state;
+                        if let Some(holds) = account::net() {
+                            state.charge_memtable(holds);
+                        }
                         let replaced = self.changing(|now| std::mem::replace(now, state));
                         // What is replaced was not this load's to hold, and its
                         // going is not booked to it.
@@ -1540,6 +1545,9 @@ impl Partition {
                 // it ends: given up or not, no other replay runs beside it.
                 let (published, logs) = (self.state.clone(), tail.logs);
                 let epoch = committed.epoch;
+                // A first load's alone: a copy following along charges
+                // nothing for the logs it applies.
+                let first = ours && position == LogPosition::default();
                 #[cfg(test)]
                 let replaying = self.replaying.lock().expect("hook lock").clone();
                 let together = blocking(move || {
@@ -1557,6 +1565,9 @@ impl Partition {
                 })
                 .await??;
                 self.replayed_together(together);
+                if let Some(holds) = account::net().filter(|_| first) {
+                    self.changing(|state| state.charge_memtable(holds));
+                }
             }
         }
         Ok(committed.log_position)
@@ -1660,6 +1671,52 @@ impl Partition {
         let threads = account::Threads::of_the_current_account(decodes.slots());
         let threads = Arc::new(threads.map_err(StorageError::Background)?);
         let open = decodes.open();
+        // Segments held whose indexes a collection brought back is missing
+        // from are indexed again before any segment is read, one at a time,
+        // so that what each takes is told apart.
+        let mut held = held;
+        let mut again = 0;
+        // Which lack an index is looked at in one piece of work, not one for
+        // each segment held.
+        let mut lacking = HashSet::new();
+        if !held.is_empty() {
+            let asked = catalog.clone();
+            let wanted: HashSet<_> = manifest.segments.iter().map(|m| m.key.clone()).collect();
+            (held, lacking) = blocking(move || {
+                let lacking = held
+                    .iter()
+                    .filter(|(key, loaded)| wanted.contains(*key) && loaded.to_index_again(&asked))
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                (held, lacking)
+            })
+            .await?;
+        }
+        for meta in &manifest.segments {
+            if !lacking.contains(&meta.key) {
+                continue;
+            }
+            let Some(loaded) = held.remove(&meta.key) else {
+                continue;
+            };
+            let slot = decodes
+                .slot(open)
+                .await
+                .ok_or_else(|| StorageError::Background("no slot to decode in".to_string()))?;
+            let (key, catalog) = (meta.key.clone(), catalog.clone());
+            let (threads, working) = (threads.clone(), decodes.clone());
+            let (indexed, took) = blocking(move || {
+                let _slot = slot;
+                working.held_here();
+                threads.run(move || loaded.indexed_again(&key, &catalog))
+            })
+            .await??;
+            again += took;
+            held.insert(meta.key.clone(), indexed);
+        }
+        // What the load holds before it reads a segment: the manifest and
+        // the log tails, which are not the segments' to be charged with.
+        let before = account::net();
         let own = tokio::sync::Semaphore::new(FETCHED_AHEAD);
         let segment = |meta: &SegmentMeta| {
             let (decodes, own) = (decodes.clone(), &own);
@@ -1725,6 +1782,7 @@ impl Partition {
                     .await?
             }
         };
+        let took = before.zip(account::net()).map(|(before, now)| now - before);
         let tokenized_on = segments
             .iter()
             .map(|loaded: &Loaded| loaded.tokenized_on)
@@ -1745,15 +1803,26 @@ impl Partition {
             Ok::<_, StorageError>((key.clone(), log))
         }))
         .await?;
+        // With the manifest's replay logs, which are not part of what is
+        // built next.
+        let read = account::net();
         let key = key.to_string();
-        let (state, together) = blocking(move || {
+        let (state, together, built) = blocking(move || {
             let (position, after) = (manifest.position, manifest.replay_after);
             threads.replay(move || {
-                State::from_manifest(&key, manifest, segments)?
-                    .replayed(&key, position, after, &replay)
+                let state = State::from_manifest(&key, manifest, segments)?;
+                // What the state holds of the segments' rows, before any log
+                // is replayed.
+                let built = read.zip(account::net()).map(|(read, now)| now - read);
+                let (state, together) = state.replayed(&key, position, after, &replay)?;
+                Ok::<_, StorageError>((state, together, built))
             })
         })
         .await??;
+        let mut state = state;
+        if let (Some(took), Some(built)) = (took, built) {
+            state.charge_segments(took, built, again);
+        }
         self.replayed_together(together);
         Ok(state)
     }
@@ -1980,6 +2049,9 @@ pub struct Writer {
     writing: Mutex<()>,
     /// Set for good once an attempt fails or is given up part way.
     closed: AtomicBool,
+    /// Set while the group under way only asks who is current, and left set
+    /// if it is dropped there: see [`Self::only_asking`].
+    asking: AtomicBool,
     /// Held while a flush builds its segment without `writing`, and while
     /// a merge plans and while it commits, so that what replaces segments
     /// goes one at a time, and a flush never builds on a state a merge is
@@ -2768,6 +2840,10 @@ impl Writer {
         partition.with_epoch(committed.epoch);
         partition.replayed_together(together);
         if !built {
+            // With no lot built, what was replayed is all in the memtable.
+            if let Some(holds) = account::net() {
+                partition.changing(|state| state.charge_memtable(holds));
+            }
             // What is replayed counts toward when a flush is due, as `set`
             // saw the partition while it was empty.
             self.lag.applied(partition.read(State::unflushed));
@@ -2874,6 +2950,7 @@ impl Writer {
             in_lots: AtomicBool::new(false),
             writing: Mutex::new(()),
             closed: AtomicBool::new(false),
+            asking: AtomicBool::new(false),
             building: Arc::new(Mutex::new(())),
             restoring: Arc::default(),
             held: Arc::default(),
@@ -3087,7 +3164,9 @@ impl Writer {
 
     /// Whether the writer can write no more: an attempt to commit failed,
     /// or was given up part way, so its outcome is unknown or the lease is
-    /// lost. Anything else that fails leaves the writer as it was.
+    /// lost; or, asked who is current before it answered with no commit, the
+    /// coordinator said the partition is no longer its own (DW-1261).
+    /// Anything else that fails leaves the writer as it was.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
@@ -3233,7 +3312,12 @@ impl Writer {
     ///
     /// Whatever fails a batch without the writer trying to commit, a
     /// refusal, a vector not made or a restore under way, is that batch's
-    /// own result. An error for the whole group means the writer is closed:
+    /// own result. A group that changes nothing and records no request
+    /// makes no commit, so the coordinator is asked whether this writer is
+    /// still the partition's before any of it is answered (DW-1261): where
+    /// it is not, or the coordinator does not say, each such batch fails.
+    ///
+    /// An error for the whole group means the writer is closed:
     /// it was already, or the commit failed or was given up part way; or,
     /// with nothing tried, that the runtime is shutting down.
     ///
@@ -3249,8 +3333,25 @@ impl Writer {
         batches: Vec<Batch>,
         made: Embedded,
     ) -> Result<Vec<Result<Receipt>>> {
+        self.commit_batches_keeping(batches, made, Vec::new()).await
+    }
+
+    /// As [`Self::commit_batches`], keeping `kept` while this or any work it
+    /// sends off holds the batches, what they come to or the file. A store's
+    /// own work on the file, as its copy to local disk, can outlive the
+    /// commit and does not keep it.
+    pub(crate) async fn commit_batches_keeping(
+        &self,
+        batches: Vec<Batch>,
+        made: Embedded,
+        kept: Vec<Kept>,
+    ) -> Result<Vec<Result<Receipt>>> {
+        let kept = Arc::new(kept);
         self.not_lost()?;
         let turn = self.turn().await?;
+        // Only with the turn held: before it, another caller of this writer
+        // may yet be dropped while asking, and leave it set.
+        self.asking.store(false, Ordering::SeqCst);
         if self.restoring.load(Ordering::SeqCst) {
             return Ok(batches
                 .iter()
@@ -3312,7 +3413,10 @@ impl Writer {
                 })
                 .collect();
             let (partition, batches) = (self.partition.clone(), batches.clone());
+            let held = kept.clone();
             let resolved = turn.at_once(move || {
+                // Freed before what holds them is let go.
+                let (_held, batches) = (held, batches);
                 partition.read(|state| {
                     let mut draft = Draft::new(state, format);
                     let outcomes: Vec<_> = batches
@@ -3395,15 +3499,33 @@ impl Writer {
         // Nothing after this reads them: not held while the log is encoded
         // and applied, which each take a copy of their own.
         drop(batches);
+        // The batches answered from the state as it is here, not from a
+        // commit before this one nor failed for want of a vector.
+        let drafted: Vec<bool> = unembedded
+            .iter()
+            .zip(&earlier)
+            .map(|(unembedded, earlier)| unembedded.is_none() && matches!(earlier, Earlier::None))
+            .collect();
+        // Why they cannot be answered, where no commit is made to say.
+        let mut unsure = None;
         let position = if ops.is_empty() && answered.is_empty() {
+            // Answers already recorded are of commits made: a group of those
+            // alone asks nothing.
+            if drafted.contains(&true) {
+                self.asking.store(true, Ordering::SeqCst);
+                unsure = self.still_current(&turn).await.err();
+                self.asking.store(false, Ordering::SeqCst);
+            }
             position
         } else {
             self.attempt(async {
                 let position = following(position)?;
                 let key = Layout(&self.lease.key).log(position, &self.author);
                 let resolved = turn.taken.elapsed();
+                let held = kept.clone();
                 let (log, frame) = turn
                     .at_once(move || {
+                        let _held = held;
                         let log = LogSegment {
                             position,
                             prev,
@@ -3430,7 +3552,9 @@ impl Writer {
                 let wait = turn.lock_wait();
                 #[cfg(test)]
                 let hook = self.changing_hook.lock().expect("hook lock").clone();
+                let held = kept.clone();
                 turn.at_once(move || {
+                    let (_held, log) = (held, log);
                     // Coded first, while readers may still read; the apply
                     // under the lock then only stores the codes.
                     let prepared = partition.read(|state| state.prepared(&log));
@@ -3476,6 +3600,16 @@ impl Writer {
                 None => outcomes.map(|outcomes| receipt(position, outcomes)),
             })
             .collect();
+        if let Some(unsure) = unsure {
+            // Nothing was tried to be committed, so each batch has it for its
+            // own: a refusal drawn from that state is no surer than an OK.
+            let unsure = Arc::new(unsure);
+            for (result, drafted) in results.iter_mut().zip(drafted) {
+                if drafted {
+                    *result = Err(told_unsure(&unsure));
+                }
+            }
+        }
         for (at, earlier) in earlier.into_iter().enumerate() {
             results[at] = match earlier {
                 Earlier::None => continue,
@@ -4454,12 +4588,7 @@ impl Writer {
     /// which commits nothing, goes by (see [`Self::current`]).
     async fn abreast(&self) -> Result<()> {
         let (position, head) = self.partition.read(State::at);
-        let within = self.commit_within();
-        let asked = self.coordinator.committed(&self.lease.key);
-        let committed = tokio::time::timeout(within, asked).await.map_err(|_| {
-            let reason = format!("the coordinator did not say what is committed within {within:?}");
-            CoordinatorError::backend(std::io::Error::new(std::io::ErrorKind::TimedOut, reason))
-        })??;
+        let committed = self.asked_committed().await?;
         let here = committed.is_some_and(|committed| {
             let at = committed.manifest.as_ref().map(|head| head.0.as_str());
             committed.generation == self.lease.generation
@@ -4470,6 +4599,75 @@ impl Writer {
             true => Ok(()),
             false => Err(StorageError::Diverged { head }),
         }
+    }
+
+    /// What the coordinator says is committed, asked once and waited for as
+    /// long as one try to commit is.
+    async fn asked_committed(&self) -> Result<Option<Committed>> {
+        let within = self.commit_within();
+        let asked = self.coordinator.committed(&self.lease.key);
+        let committed = tokio::time::timeout(within, asked).await.map_err(|_| {
+            let reason = format!("the coordinator did not say what is committed within {within:?}");
+            CoordinatorError::backend(std::io::Error::new(std::io::ErrorKind::TimedOut, reason))
+        })??;
+        Ok(committed)
+    }
+
+    /// Whether the group under way, or the one last given up, was asking
+    /// who is current: such a group makes no commit (DW-1261).
+    pub(crate) fn only_asking(&self) -> bool {
+        self.asking.load(Ordering::SeqCst)
+    }
+
+    /// See that this writer is still the partition's before it answers from
+    /// its own state with no commit to be refused (DW-1261): nothing else
+    /// would tell it that it was overtaken. Asked as often, and waited for
+    /// as long, as a commit is.
+    ///
+    /// The turn is held, so that no commit of this writer's own lands
+    /// between what it holds and what the coordinator is asked.
+    ///
+    /// Told the writer is no longer the partition's, it is closed. Told
+    /// nothing, it stays open: nothing was tried.
+    async fn still_current(&self, turn: &Turn<'_>) -> Result<()> {
+        let waits = (1..COMMIT_ATTEMPTS)
+            .map(|tries| COMMIT_RETRY_DELAY * tries)
+            .sum::<Duration>();
+        turn.allow(self.commit_within() * COMMIT_ATTEMPTS + waits);
+        let mut tries = 1;
+        let committed = loop {
+            match self.asked_committed().await {
+                Err(StorageError::Coordinator(error))
+                    if error.is_retryable() && tries < COMMIT_ATTEMPTS =>
+                {
+                    tokio::time::sleep(COMMIT_RETRY_DELAY * tries).await;
+                    tries += 1;
+                }
+                asked => break asked?,
+            }
+        };
+        let (position, head) = self.partition.read(State::at);
+        let left_behind = match committed {
+            None => CoordinatorError::UnknownPartition(self.lease.key.clone()).into(),
+            Some(committed) if committed.generation != self.lease.generation => {
+                CoordinatorError::Fenced {
+                    key: self.lease.key.clone(),
+                    held: self.lease.generation,
+                    current: committed.generation,
+                }
+                .into()
+            }
+            Some(committed)
+                if committed.log_position != position
+                    || committed.manifest.as_ref().map(|head| head.0.as_str())
+                        != head.as_deref() =>
+            {
+                StorageError::Diverged { head }
+            }
+            Some(_) => return Ok(()),
+        };
+        self.closed.store(true, Ordering::SeqCst);
+        Err(left_behind)
     }
 
     /// Build and upload a segment of the rows taken out of `snapshot` and
@@ -4835,6 +5033,7 @@ impl Writer {
         };
         let (file, indexes, parts, _segment, _column, _index, _probe) = held.into_inner();
         let loaded = Loaded {
+            charged: Some(0),
             file: Arc::new(file),
             vectors: Arc::new(vectors),
             indexes: Some(Arc::new(indexes)),
@@ -7230,6 +7429,26 @@ fn told_again(first: &mut Result<Receipt>) -> Result<Receipt> {
     })
 }
 
+/// The failure of [`Writer::still_current`], for one of the batches it fails.
+/// Not [`StorageError::Shared`], which callers are told may have been made.
+fn told_unsure(unsure: &StorageError) -> StorageError {
+    match unsure {
+        StorageError::Coordinator(CoordinatorError::Fenced { key, held, current }) => {
+            CoordinatorError::Fenced {
+                key: key.clone(),
+                held: *held,
+                current: *current,
+            }
+            .into()
+        }
+        StorageError::Coordinator(CoordinatorError::UnknownPartition(key)) => {
+            CoordinatorError::UnknownPartition(key.clone()).into()
+        }
+        StorageError::Diverged { head } => StorageError::Diverged { head: head.clone() },
+        other => CoordinatorError::backend(std::io::Error::other(other.to_string())).into(),
+    }
+}
+
 /// Writes refused for as long as this lives.
 struct Refusing<'a>(&'a Writer);
 
@@ -8444,6 +8663,103 @@ mod tests {
             .max_blocking_threads(1)
             .build()
             .unwrap()
+    }
+
+    /// VEL-203: what a commit keeps is let go when it is stopped where it
+    /// is, once its work has ended, and when it panics.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_commit_keeps_is_let_go_when_it_is_stopped_or_panics() {
+        for panics in [false, true] {
+            let (writer, _) = writer_on(Gated::keeping("/none/")).await;
+            let writer = Arc::new(writer);
+            let (let_go, blocked) = std::sync::mpsc::channel::<()>();
+            let blocked = std::sync::Mutex::new(blocked);
+            let (hung, has_hung) = std::sync::mpsc::channel::<()>();
+            *writer.changing_hook.lock().unwrap() = Some(Hook(Arc::new(move || {
+                hung.send(()).unwrap();
+                if panics {
+                    panic!("a panic in the commit");
+                }
+                let _ = blocked.lock().unwrap().recv();
+            })));
+            let kept: Kept = Arc::new(());
+            let held = Arc::downgrade(&kept);
+            let committer = crate::group::GroupCommitter::spawn(writer, 1, 4);
+            let submitting = tokio::spawn({
+                let committer = committer.clone();
+                async move {
+                    let batch = Batch::from(vec![create()]);
+                    let made = Default::default();
+                    committer
+                        .submit_keeping(batch, made, None, Some(kept))
+                        .await
+                }
+            });
+            let by = std::time::Instant::now() + Duration::from_secs(30);
+            while has_hung.try_recv().is_err() {
+                assert!(std::time::Instant::now() < by, "never applied");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if !panics {
+                committer.stop();
+            }
+            assert!(submitting.await.unwrap().is_err(), "panics: {panics}");
+            if !panics {
+                // The work under way holds it until it ends.
+                assert!(held.upgrade().is_some());
+                let_go.send(()).unwrap();
+            }
+            while held.upgrade().is_some() {
+                assert!(std::time::Instant::now() < by, "kept still: {panics}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    /// VEL-203: a caller that goes while it waits for room in the queue
+    /// lets go of what it gave with its batch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_caller_gone_before_its_batch_is_queued_lets_go_of_what_it_gave() {
+        let (writer, _) = writer_on(Gated::keeping("/none/")).await;
+        let (let_go, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        let (hung, has_hung) = std::sync::mpsc::channel::<()>();
+        *writer.changing_hook.lock().unwrap() = Some(Hook(Arc::new(move || {
+            let _ = hung.send(());
+            let _ = blocked.lock().unwrap().recv();
+        })));
+        let committer = crate::group::GroupCommitter::spawn(Arc::new(writer), 1, 1);
+        let submit = |kept: Option<Kept>| {
+            let committer = committer.clone();
+            tokio::spawn(async move {
+                let batch = Batch::from(vec![create()]);
+                let made = Default::default();
+                committer.submit_keeping(batch, made, None, kept).await
+            })
+        };
+        // One is committing and held there, and one fills the queue.
+        let committing = submit(None);
+        let by = std::time::Instant::now() + Duration::from_secs(30);
+        while has_hung.try_recv().is_err() {
+            assert!(std::time::Instant::now() < by, "never applied");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let queued = submit(None);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let kept: Kept = Arc::new(());
+        let held = Arc::downgrade(&kept);
+        let sending = submit(Some(kept));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(held.upgrade().is_some());
+        sending.abort();
+        assert!(sending.await.unwrap_err().is_cancelled());
+        assert!(held.upgrade().is_none(), "kept after its caller went");
+        for _ in 0..3 {
+            let _ = let_go.send(());
+        }
+        drop(let_go);
+        let _ = committing.await.unwrap();
+        let _ = queued.await.unwrap();
     }
 
     /// DW-1173: once a commit is uploaded and made, a hang within its apply
@@ -9791,6 +10107,9 @@ mod tests {
             async fn held(&self) -> Result<bool> {
                 Ok(true)
             }
+            async fn confirmed(&self) -> Result<bool> {
+                Ok(true)
+            }
             fn still(&self) -> bool {
                 true
             }
@@ -9846,6 +10165,9 @@ mod tests {
     #[async_trait::async_trait]
     impl crate::backups::Held for Always {
         async fn held(&self) -> Result<bool> {
+            Ok(true)
+        }
+        async fn confirmed(&self) -> Result<bool> {
             Ok(true)
         }
         fn still(&self) -> bool {

@@ -970,6 +970,12 @@ mod releasing {
         async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>> {
             self.inner.committed(key).await
         }
+        async fn committed_held(
+            &self,
+            key: &PartitionKey,
+        ) -> Result<Option<(Committed, Option<NodeId>)>> {
+            self.inner.committed_held(key).await
+        }
 
         async fn cleaned(&self, key: &PartitionKey) -> Result<Option<Cleaned>> {
             self.inner.cleaned(key).await
@@ -3578,4 +3584,209 @@ async fn a_removal_tried_again_does_not_answer_that_there_was_nothing_to_remove(
         assert!(failed.is_unknown_outcome(), "{failed}");
         assert!(failed.is_not_found(), "{failed}");
     }
+}
+
+/// A large body refused before it is read reaches the caller as the 429,
+/// and not as a connection broken under it: from the node asked, and from
+/// the holder through a node that sends it on (VEL-203).
+#[tokio::test]
+async fn a_large_write_refused_unread_reaches_the_caller_as_a_429() {
+    for sent_on in [false, true] {
+        let cluster = Cluster::new().taking(16 << 20);
+        let bounded = |settings: vellev_node::Settings| vellev_node::Settings {
+            waiting_bytes: Some(64 << 20),
+            ..settings
+        };
+        let first = cluster.serve_embedding_adjusted(&[], bounded).await;
+        let second = cluster.serve_embedding_adjusted(&[], bounded).await;
+        first.with_notes(supplied()).await;
+        // What the tenant holds leaves no room in its share for the write.
+        let _held = first
+            .node
+            .ledger()
+            .unwrap()
+            .take(&tenant("acme"), 14 << 20, true)
+            .unwrap();
+        let through = if sent_on { &second } else { &first };
+        let client = Client::connect(&[&through.url], KEY, tries(1)).unwrap();
+        let large = content(&"x".repeat(8 << 20), 1, Some([1.0, 0.0]));
+        let acme = client.tenant(&tenant("acme"));
+        let refused = acme
+            .collection(&notes_named())
+            .put(oid(1), &large)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, Error::Limited { .. }),
+            "sent on: {sent_on}: {refused:?}"
+        );
+    }
+}
+
+/// The notes' row, its title `bytes` long.
+fn titled(bytes: usize) -> Value {
+    json!({ "properties": { "title": "x".repeat(bytes), "n": 1 }, "vector": [1.0, 0.0] })
+}
+
+/// A write to be sent on, whose holder stops, is made here under the permit
+/// it came with (VEL-203). The write is over its tenant's share of the
+/// count, so it is taken only while the tenant holds nothing else: counted
+/// a second time, it would be refused.
+#[tokio::test]
+async fn a_write_kept_here_after_all_is_counted_once() {
+    let adjusted = |settings| vellev_node::Settings {
+        waiting_bytes: Some(100 * 1024),
+        ..settings
+    };
+    let made = |app: App| app.waiting_out_stops(NEVER, WAITING_ROOM);
+    let handing = Handing::adjusted(Cluster::new(), adjusted, made).await;
+    let (asked, peer) = (handing.asked, handing.peer);
+
+    let write = asking(&peer, Method::PUT, &object(2), titled(40 * 1024));
+    until("the first is asked", || asked.load(Ordering::SeqCst) == 1).await;
+    handing.first.stop().await;
+    let (status, _, body) = write.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "made here");
+    assert_eq!(waits(&peer, "let_go"), Some(1.0));
+    assert_eq!(peer.node.ledger().unwrap().held(), (0, 0));
+}
+
+/// What a write waited for its permit is taken from the time it has to be
+/// sent on in (VEL-203). Takes as long as a node waits for the one it sent a
+/// write on to.
+#[tokio::test]
+async fn a_wait_for_a_permit_comes_off_the_time_to_send_a_write_on() {
+    // A holder reached at an address that takes what it is sent and says
+    // nothing.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            open.push(tokio::spawn(async move {
+                let mut sink = tokio::io::sink();
+                tokio::io::copy(&mut socket, &mut sink).await
+            }));
+        }
+    });
+    let cluster = Cluster::new().taking(1 << 20);
+    let holder = cluster.serve_advertising(&url).await;
+    holder.with_notes(supplied()).await;
+    let adjusted = |settings| vellev_node::Settings {
+        waiting_bytes: Some(4 << 20),
+        ..settings
+    };
+    let peer = cluster.serve_made(adjusted, |app| app).await;
+    let ledger = peer.node.ledger().unwrap();
+    let full: Vec<_> = ["a", "b", "c", "d"]
+        .map(|name| ledger.take(&tenant(name), 1 << 20, true).unwrap())
+        .into();
+
+    let began = Instant::now();
+    let write = asking(&peer, Method::PUT, &object(1), titled(300 * 1024));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!write.is_finished(), "it waits for its permit");
+    let room = Instant::now();
+    drop(full);
+    let (status, _, body) = write.await.unwrap();
+    let (took, since_room) = (began.elapsed(), room.elapsed());
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "uncertain", "{body}");
+    // 25 seconds to send it on in, the five it waited among them: with
+    // those not taken off, it would have 25 from when there was room.
+    assert!(
+        took >= Duration::from_secs(24) && since_room < Duration::from_secs(25),
+        "{took:?}, {since_room:?} of it with room"
+    );
+}
+
+/// What the cluster's store holds of `acme`.
+async fn kept_of_acme(cluster: &Cluster) -> Vec<vellev_storage::blobs::Listed> {
+    let mut listed = cluster.blobs().list("acme/").await.unwrap();
+    listed.sort_by(|one, other| one.key.cmp(&other.key));
+    listed
+}
+
+/// Two writes share an open of their tenant, which is dropped before the
+/// open ends, so the writer it makes is given up. Each keeps its permit
+/// while that writer's release is unanswered, and is then refused, not made,
+/// and gives its permit back.
+#[tokio::test]
+async fn a_write_whose_writer_is_given_up_as_it_opens_gives_its_permit_back() {
+    let cluster = Cluster::new();
+    let first = cluster.serve().await;
+    first.with_notes(supplied()).await;
+    first.stop().await;
+
+    let holding = Holding::to(&cluster);
+    let releasing = releasing::Releasing::to(&cluster);
+    let node = cluster
+        .through(holding.clone())
+        .coordinated_through(releasing.clone())
+        .serve_unstarted_with(|settings| vellev_node::Settings {
+            waiting_bytes: Some(1 << 20),
+            // The release stays held for as long as the test holds it.
+            release_within: Duration::from_secs(60),
+            ..settings
+        })
+        .await;
+    let acme = tenant("acme");
+    let ledger = node.node.ledger().unwrap();
+    let before = kept_of_acme(&cluster).await;
+
+    holding.fetches.arm("acme/");
+    // Padded past what the write is reckoned to hold, so that its permit is
+    // for its stated length.
+    let lengths = [16 * 1024, 32 * 1024];
+    let writes = [(1, lengths[0]), (2, lengths[1])].map(|(n, length)| {
+        let url = format!("{}{}", node.url, object(n));
+        let mut body = stored().to_string();
+        body.push_str(&" ".repeat(length - body.len()));
+        tokio::spawn(async move {
+            let request = patient()
+                .put(url)
+                .bearer_auth(KEY)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body);
+            let response = request.send().await.expect("the node answers");
+            let status = response.status();
+            (status, response.json::<Value>().await.unwrap())
+        })
+    });
+    let both: usize = lengths.iter().sum();
+    holding.fetches.held().await;
+    // The open sizes its backlog before it marks its replay: those reads are
+    // let go, and the replay's is the one held.
+    while node.node.replay_marks() == 0 {
+        holding.fetches.arm("acme/");
+        holding.fetches.release();
+        holding.fetches.held().await;
+    }
+    // On this one thread, a write that holds its permit has also gone on to
+    // wait for the open.
+    until("both writes hold their permits", || {
+        ledger.held_by(&acme) == both
+    })
+    .await;
+    assert_eq!(node.node.replay_marks(), 1);
+
+    releasing.releases.arm("acme");
+    assert!(node.node.drop_tenant(&acme).await.unwrap());
+    holding.fetches.release();
+    releasing.releases.held().await;
+    assert_eq!(ledger.held_by(&acme), both);
+    assert!(writes.iter().all(|write| !write.is_finished()));
+
+    releasing.releases.release();
+    for write in writes {
+        let (status, body) = tokio::time::timeout(Duration::from_secs(30), write)
+            .await
+            .expect("the write is answered")
+            .unwrap();
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(code(&body), "not_found", "{body}");
+    }
+    assert_eq!(kept_of_acme(&cluster).await, before, "nothing was written");
+    assert_eq!(node.node.ledger().unwrap().held(), (0, 0));
 }

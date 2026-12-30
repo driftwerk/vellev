@@ -550,6 +550,54 @@ hold a slot for ever.
 - Not guarded: that a backup pass is running on the node. The plan takes no
   claim, so it can read beside one; it reads only.
 
+## What a backup clean-up deletes (DW-1244)
+
+A file in the backup store goes once no backup record lists it **and** the
+tenant's own store has not got it either. A point restore names old files by
+the keys they had, so a later backup can list one again and reuse its copy;
+a delete sent before then, by a node that had since lost or given up its
+claim, could take it. So a pass that has something no record lists lists the
+tenant's store first, and deletes no file if that listing fails or ends part
+way (the run logs "backed up; pruning failed" and counts
+`vellev_backup_failures_total{stage="prune"}`), nor forgets any record.
+While it keeps failing, a pass that has such a file prunes nothing at all.
+Copies therefore stay for as long as the tenant's store keeps the files, which
+is past the restore window and its grace, and go on the first pass after.
+
+A backup also confirms its claim with the coordinator just before it writes
+its complete record. One that cannot, the coordinator failing, not answering
+or saying another node has the claim, fails and is not recorded.
+
+Three things this does not close:
+
+- **Until every node runs a release with this, an older node can still
+  delete a newer node's file.** The same holds for as long as an older
+  release runs after a rollback.
+- **A node paused between that confirmation and the write.** The record is
+  then written whatever happened meanwhile. Harm takes a pause that outlasts
+  the pending record (24 hours from when the backup was taken, its copying
+  included) and the restore window and its grace, so that another node's
+  clean-up has taken a file this backup reuses and the tenant's store has
+  deleted it too; a pause before the node's last look at its own clock does
+  this only if that clock stopped with it, as a frozen virtual machine's may.
+  The looks made just after the record is written may forget such a backup,
+  but cannot be relied on: if the node stops, or the coordinator or a store
+  fails them, or it has by then found its claim lost, the backup may stay
+  recorded and lack the file. This is read from the code, not reproduced.
+- **A tenant's store that does not have what it should.** A node pointed at
+  an empty or wrong bucket, or a store that has lost the files, lists
+  nothing, and every copy no record lists is deleted, as before this release.
+  With the store on local disk, a listing can also skip a file whose details
+  cannot be read, and a missing folder lists as empty rather than failing.
+  Files undeleted in the tenant's store after a pass listed it without them
+  can lose a copy to a delete sent before.
+
+Also, a backup can still be left short if the tenant's store has already lost
+a segment's `.index` file and nothing else. A point restore still succeeds and
+names the file; a backup after it reuses the copy the backup store has, if it
+has one, which a delete sent before the restore can still take. With no copy
+left, that backup fails instead.
+
 ## What a backup pass costs (DW-667)
 
 Measured on made-up data with `crates/vellev-storage/tests/backup_scale.rs`
@@ -570,7 +618,16 @@ listings, 3 puts and 1 delete whatever `R` is; the mend is 1 listing of
 the files; prune lists the records, reads those it does not remember, 8 at
 a time, and, only when it has something to delete, reads again the records
 it always keeps (the newest, and the newest holding data: 1 to 3 gets) and
-lists the records a second time, then deletes. A listing is a call for each
+lists the records a second time, then deletes. Since DW-1244, a pass that
+has a file no record lists also lists the tenant's own store, once, whether
+or not anything then goes, which for a tenant written to is most passes. The
+listing is held in memory whole while the pass goes through it, outside the
+memory budget, so this grows with the tenant's files, its log among them: an
+estimate, from the sizes of what is held and not measured, is 250 to 400 bytes
+a file at the peak, 0.3 to 0.4 GB for a million files, and 250 to 300 bytes
+more for each file no record lists. Neither
+the time nor the memory is in the figures below: they are measured with a
+tenant's store that is empty and not counted. A listing is a call for each
 1,000 keys. Which records it remembers (DW-1005, "Reading every record"
 above) sets what a pass costs:
 
@@ -700,6 +757,11 @@ keep node clocks on NTP, and watch for clock steps on database failover.
   hazard: a delete landing late can take a file the restored head names.
   Upgrade every node before asking for a restore, and ask for none while
   the deploy runs.
+- **During a rolling deploy** of the DW-1244 release, an older node's backup
+  clean-up can still delete a file a newer node's backup has reused (see
+  "What a backup clean-up deletes"), and an older node does not confirm its
+  claim before recording a backup. Ask for no point restore until every node
+  runs this release.
 - **Rollback** to a release before DW-680 reads everything this release
   wrote: a restored tenant's files differ only in their names. It brings
   the old hazard back for as long as the older release runs.
