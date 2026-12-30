@@ -2985,6 +2985,8 @@ async fn a_node_notices_that_another_took_its_tenant() {
 #[derive(Debug)]
 struct Unrenewing {
     inner: Arc<MemoryCoordinator>,
+    /// While true, releases of leases wait.
+    lease_releases_held: tokio::sync::watch::Sender<bool>,
     failing: AtomicBool,
     /// Renewals of leases are refused, as a lease another node took is.
     refusing: AtomicBool,
@@ -3143,6 +3145,7 @@ impl Unrenewing {
     fn new(inner: Arc<MemoryCoordinator>) -> Self {
         Self {
             inner,
+            lease_releases_held: Default::default(),
             failing: AtomicBool::new(false),
             refusing: AtomicBool::new(false),
             history_forgotten: AtomicUsize::new(0),
@@ -3298,6 +3301,8 @@ impl Coordinator for Unrenewing {
         if self.lease_releases_hang.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
+        let mut held = self.lease_releases_held.subscribe();
+        held.wait_for(|held| !held).await.expect("its own sender");
         self.inner.release(lease).await
     }
     async fn commit(&self, lease: &Lease, commit: Commit) -> Result<Committed, CoordinatorError> {
@@ -14173,6 +14178,234 @@ async fn a_restore_that_shared_a_failed_opening_puts_back_lost_files() {
     restoring.await.unwrap().unwrap();
     let opened = node.tenant(&acme).await.unwrap();
     assert!(opened.read(|state| state.get(&notes(), id(1)).is_some()));
+}
+
+/// DW-1058. Once a second writer opens, even under the same node's name, a
+/// write through the first is refused, and every confirmed write is still there.
+#[tokio::test]
+async fn a_writer_is_refused_once_a_second_opens_under_the_same_nodes_name_and_loses_nothing_confirmed(
+) {
+    let cluster = Cluster::new();
+    let settings = cluster.settings();
+    let first = cluster.node_from(settings.clone());
+    first.create_tenant(&tenant("acme")).await.unwrap();
+    let older = first.tenant(&tenant("acme")).await.unwrap();
+    older
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    // Under the same node's name, as a second writer on one node is.
+    let second = cluster.node_from(settings);
+    let newer = second.tenant(&tenant("acme")).await.unwrap();
+    newer.write(vec![note(2, "hare", None)]).await.unwrap();
+    let refused = older.write(vec![note(3, "stoat", None)]).await;
+    let refused = refused.expect_err("the older writer's write was taken");
+    assert!(
+        matches!(
+            &refused,
+            NodeError::Storage(error) if matches!(
+                error.root(),
+                StorageError::Coordinator(CoordinatorError::Fenced { .. })
+            )
+        ),
+        "{refused:?}"
+    );
+    newer.write(vec![note(4, "vole", None)]).await.unwrap();
+    second.shutdown().await;
+    let after = cluster.node().tenant(&tenant("acme")).await.unwrap();
+    for (n, there) in [(1, true), (2, true), (3, false), (4, true)] {
+        let found = after.read(|state| state.get(&notes(), id(n)).is_some());
+        assert_eq!(found, there, "note {n}");
+    }
+}
+
+/// DW-1058. A node shutting down waits for the release of the lease of a
+/// writer it gave up as it opened.
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_for_the_release_of_a_writer_given_up_as_it_opened() {
+    let cluster = Cluster::new();
+    let before = cluster.node();
+    before.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = before.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    before.shutdown().await;
+
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    coordinator.lease_releases_held.send_replace(true);
+    let node = node_leasing(&cluster, coordinator.clone(), LEASE);
+    // Slow, so that the tenant is dropped with its lease taken and its load
+    // under way.
+    *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(1));
+    let caller = tokio::spawn({
+        let node = node.clone();
+        async move { node.tenant(&tenant("acme")).await }
+    });
+    let marked = async {
+        while node.replay_marks() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), marked)
+        .await
+        .expect("no replay was marked");
+    assert!(node.drop_tenant(&tenant("acme")).await.unwrap());
+    *cluster.store.slow.lock().unwrap() = None;
+    let releasing = async {
+        while coordinator.lease_releases_in_flight.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), releasing)
+        .await
+        .expect("the lease was not released");
+
+    let stopping = tokio::spawn({
+        let node = node.clone();
+        async move { node.shutdown().await }
+    });
+    // Well within the time a release is given.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!stopping.is_finished(), "shutdown did not wait");
+    coordinator.lease_releases_held.send_replace(false);
+    tokio::time::timeout(Duration::from_secs(30), stopping)
+        .await
+        .expect("shutdown did not end")
+        .unwrap();
+    assert_eq!(node.leases().released, 1);
+    let told = caller.await.unwrap();
+    assert!(matches!(told, Err(NodeError::Lost(_))), "{:?}", told.err());
+}
+
+/// Drop `acme` on `node` as its marked open loads, and make it again: the
+/// writer then opened is given up, and its release asked of `coordinator`.
+/// Returns what the open's caller is told.
+async fn remade_as_it_loads(
+    cluster: &Cluster,
+    coordinator: &Unrenewing,
+    node: &Node,
+) -> tokio::task::JoinHandle<Option<NodeError>> {
+    let acme = tenant("acme");
+    *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(1));
+    let caller = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        async move { node.tenant(&acme).await.err() }
+    });
+    let marked = async {
+        while node.replay_marks() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), marked)
+        .await
+        .expect("no replay was marked");
+    assert!(node.drop_tenant(&acme).await.unwrap());
+    *cluster.store.slow.lock().unwrap() = None;
+    let purge = cluster
+        .coordinator
+        .claim_purge(&acme, Duration::ZERO, LEASE);
+    let purge = purge.await.unwrap().expect("the tenant is to be purged");
+    let purged = cluster.coordinator.purged(&acme, purge.id, LEASE);
+    purged.await.unwrap();
+    node.create_tenant(&acme).await.unwrap();
+    let releasing = async {
+        while coordinator.lease_releases_in_flight.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), releasing)
+        .await
+        .expect("the lease was not released");
+    caller
+}
+
+/// A cluster with `acme` written and held by no node.
+async fn acme_written() -> Cluster {
+    let cluster = Cluster::new();
+    let before = cluster.node();
+    before.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = before.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    before.shutdown().await;
+    cluster
+}
+
+/// DW-1058. While the release of a given-up writer's lease is pending, a read
+/// of its tenant, made again meanwhile, waits and opens no copy.
+#[tokio::test(start_paused = true)]
+async fn a_read_waits_for_the_release_of_a_writer_given_up_as_it_opened() {
+    let cluster = acme_written().await;
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    coordinator.lease_releases_held.send_replace(true);
+    let node = node_leasing(&cluster, coordinator.clone(), LEASE);
+    let caller = remade_as_it_loads(&cluster, &coordinator, &node).await;
+
+    let read = tokio::spawn({
+        let node = node.clone();
+        async move {
+            let acme = tenant("acme");
+            let read = node.reader(&acme, Freshness::Eventual);
+            read.await.map(drop)
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!read.is_finished(), "the read did not wait");
+    assert_eq!(node.copies(), 0, "a copy beside the writer");
+    coordinator.lease_releases_held.send_replace(false);
+    let read = tokio::time::timeout(Duration::from_secs(30), read).await;
+    read.expect("the read was not answered")
+        .unwrap()
+        .expect("the read was refused");
+    assert_eq!(node.copies(), 1);
+    let told = caller.await.unwrap();
+    assert!(matches!(told, Some(NodeError::Lost(_))), "{told:?}");
+}
+
+/// DW-1058. A release that is never answered holds that read off only until
+/// it is given up, after `release_within`.
+#[tokio::test(start_paused = true)]
+async fn a_read_is_answered_once_an_unanswered_release_of_a_given_up_writer_is_left() {
+    let cluster = acme_written().await;
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    coordinator
+        .lease_releases_hang
+        .store(true, Ordering::SeqCst);
+    let node = Node::new(
+        coordinator.clone(),
+        cluster.store.clone(),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        Settings {
+            lease: LEASE,
+            release_within: Duration::from_secs(2),
+            ..Settings::new(NodeId::generate("node"))
+        },
+    );
+    let caller = remade_as_it_loads(&cluster, &coordinator, &node).await;
+
+    let began = tokio::time::Instant::now();
+    let read = tokio::spawn({
+        let node = node.clone();
+        async move {
+            let acme = tenant("acme");
+            let read = node.reader(&acme, Freshness::Eventual);
+            read.await.map(drop)
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!read.is_finished(), "the read did not wait");
+    assert_eq!(node.copies(), 0, "a copy beside the writer");
+    let read = tokio::time::timeout(Duration::from_secs(30), read).await;
+    read.expect("the read was not answered")
+        .unwrap()
+        .expect("the read was refused");
+    let waited = began.elapsed();
+    assert!(waited < Duration::from_millis(2_100), "waited {waited:?}");
+    assert_eq!(node.leases().released, 0);
+    let told = caller.await.unwrap();
+    assert!(matches!(told, Some(NodeError::Lost(_))), "{told:?}");
 }
 
 /// The node's bound on what waits, in the tests below (VEL-203).

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use tokio::task::JoinSet;
 use tokio::time::Instant;
+use vellev_storage::coordinator::Lease;
 use vellev_storage::{State, StoppedPlanned};
 
 use crate::{Inner, Lost, Node, Open, Tenant};
@@ -108,7 +109,8 @@ pub(crate) struct Watch {
     line: Mutex<Line>,
     pub(crate) stops: AtomicU64,
     pub(crate) let_go: AtomicU64,
-    /// The leases of the tenants let go at the line, on their way back.
+    /// The leases of the tenants let go at the line, and of writers given up
+    /// as they opened, on their way back.
     releasing: Mutex<JoinSet<()>>,
 }
 
@@ -243,9 +245,30 @@ impl Inner {
         releasing.spawn(async move { inner.release(&lease, counted).await });
     }
 
-    /// Wait for the leases of tenants let go at the line to be given back,
-    /// each bounded as any release is. For a node shutting down, which lets
-    /// none go there from now on.
+    /// Give `lease` back on a task a node shutting down waits for, as it
+    /// does for those of tenants let go at the line: the receiver is told
+    /// once that is done. To be asked under the node's lock while the node
+    /// is not stopped, so that its shutdown finds the task.
+    pub(crate) fn release_awaited(
+        self: &Arc<Self>,
+        lease: Lease,
+        counted: bool,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (done, released) = tokio::sync::oneshot::channel();
+        let inner = self.clone();
+        let mut releasing = self.hard_line.releasing.lock().expect("releasing lock");
+        while releasing.try_join_next().is_some() {}
+        releasing.spawn(async move {
+            inner.release(&lease, counted).await;
+            // Nobody may be left to tell.
+            let _ = done.send(());
+        });
+        released
+    }
+
+    /// Wait for the leases of tenants let go at the line, and of writers
+    /// given up as they opened, to be given back, each bounded as any release
+    /// is. For a node shutting down, which lets none go from now on.
     pub(crate) async fn released_at_the_line(&self) {
         drop(self.hard_line.line.lock().expect("hard line lock"));
         let releasing =

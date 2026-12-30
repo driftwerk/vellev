@@ -1254,11 +1254,12 @@ impl Hold {
     /// counted for `why`; one stopped already is not, so what first stopped
     /// it is what it is counted as. A merge that no task of this hold runs,
     /// as a request's, past where a stop ends it, goes on: nothing here
-    /// stopped it. Only the first call does anything.
-    fn lose(&self, why: Lost) {
+    /// stopped it. Only the first call does anything, and says so by
+    /// returning true.
+    fn lose(&self, why: Lost) -> bool {
         let mut tasks = self.tasks.lock().expect("tasks lock");
         if self.lost.swap(true, Ordering::SeqCst) {
-            return;
+            return false;
         }
         if matches!(why, Lost::Lease) {
             self.lease_lost.store(true, Ordering::SeqCst);
@@ -1275,6 +1276,7 @@ impl Hold {
             }
         }
         tasks.iter().for_each(AbortHandle::abort);
+        true
     }
 
     /// Note the tenant's `writer` and queue of `commits` as it opens:
@@ -2823,7 +2825,8 @@ pub(crate) struct WriterOpening {
     /// Told by the task that announced the opening as it ends, and closed
     /// should that task end with nothing said, which reads as failed.
     outcome: Mutex<Option<watch::Receiver<Outcome>>>,
-    /// Why the last opening that failed did, for those that waited for it.
+    /// Why the last opening that failed did, or that its writer was given up
+    /// as it opened, for those that waited for it.
     failed: Mutex<Option<NodeError>>,
     /// The requests that wait for an opening, and would be told why it
     /// failed. Counted under the node's lock, while the entry is in its map.
@@ -4558,9 +4561,10 @@ impl Node {
     /// The tenant, opened if this is the first call for it or its writer
     /// was lost. Callers arriving together share one opening, which runs
     /// to its end even if they all stop waiting for it, and fails them all
-    /// if it fails: only a caller arriving after it ends starts another. A
-    /// tenant the node does not serve is refused before anything is kept for
-    /// it or its lease is asked for.
+    /// if it fails, or if the tenant is dropped as it opens: only a caller
+    /// arriving after it ends, or after the drop, starts another. A tenant
+    /// the node does not serve is refused before anything is kept for it or
+    /// its lease is asked for.
     pub async fn tenant(&self, tenant: &TenantId) -> Result<Arc<Tenant>> {
         self.0.served(tenant)?;
         let (opening, tell, followed) = {
@@ -4624,17 +4628,12 @@ impl Node {
             // The mark the opening makes is kept until the writer is set,
             // so that no read finds neither.
             let mut replaying = None;
-            let (inner, of, mark) = (&*node.0, &id, &mut replaying);
+            let (opener, of, at, mark) = (&node, &id, &shared, &mut replaying);
             let opened = shared
-                .get_or_try_init(move || inner.opening(of, false, mark))
+                .get_or_try_init(move || opener.opening_while_listed(of, at, mark))
                 .await;
             let opened = match opened.cloned() {
-                Ok(held) => {
-                    node.0.opened().drop_copy(&id);
-                    held.touch();
-                    node.bound();
-                    Ok(held)
-                }
+                Ok(held) => node.listed_or_given_up(&id, &shared, held).await,
                 Err(error) => {
                     let followed = {
                         let mut open = node.0.opened();
@@ -4677,6 +4676,87 @@ impl Node {
         }
     }
 
+    /// Open `tenant` for the entry `shared`, unless it has left the map since
+    /// it was made, as by a drop: what it opened would be given up, and its
+    /// lease could fence a newer writer. One that leaves after this look,
+    /// before the lease is taken, can still do that: the newer writer's next
+    /// commit or renewal is refused, and the tenant is opened again.
+    async fn opening_while_listed(
+        &self,
+        tenant: &TenantId,
+        shared: &Opening,
+        replaying: &mut Option<reading::Replaying>,
+    ) -> Result<Arc<Tenant>> {
+        {
+            let open = self.0.opened();
+            let listed = open.tenants.get(tenant);
+            if !listed.is_some_and(|listed| Arc::ptr_eq(listed, shared)) {
+                return Err(match open.stopped {
+                    true => NodeError::Stopped,
+                    false => NodeError::Lost(tenant.clone()),
+                });
+            }
+        }
+        self.0.opening(tenant, false, replaying).await
+    }
+
+    /// `held`, which the opening of `shared` has just made, if the node still
+    /// lists that entry. One that left the map meanwhile has a writer no call
+    /// would find: it is given up, and all who asked are told so.
+    async fn listed_or_given_up(
+        &self,
+        tenant: &TenantId,
+        shared: &Opening,
+        held: Arc<Tenant>,
+    ) -> Result<Arc<Tenant>> {
+        let given_up = {
+            let open = self.0.opened();
+            let listed = open.tenants.get(tenant);
+            if listed.is_some_and(|listed| Arc::ptr_eq(listed, shared)) {
+                None
+            } else {
+                // A node shutting down empties the map, and gives up itself
+                // what it takes out of it. An entry that left the map before
+                // that, as by a drop, it does not take: no release is sent
+                // here for that lease, which runs out unless whatever took
+                // the entry out released it.
+                let (refused, kept, why) = match open.stopped {
+                    true => (NodeError::Stopped, NodeError::Stopped, Lost::Shutdown),
+                    false => (
+                        NodeError::Lost(tenant.clone()),
+                        NodeError::Lost(tenant.clone()),
+                        Lost::Dropped,
+                    ),
+                };
+                // Before those that wait are told, who would otherwise take
+                // the writer from the entry.
+                *shared.failed.lock().expect("failed lock") = Some(kept);
+                // The lease is given back only by the call that ends the
+                // hold: what ended it before saw to the lease, or left it to
+                // run out.
+                let ours = held.work.hold.lose(why);
+                // Counted: the hold was ended here, and not as a lost lease.
+                let released = (ours && !open.stopped).then(|| {
+                    let lease = held.work.writer.lease().clone();
+                    self.0.release_awaited(lease, true)
+                });
+                Some((refused, released))
+            }
+        };
+        if let Some((refused, released)) = given_up {
+            // The tenant stays in memory until the release is answered, or
+            // given up on as any is.
+            if let Some(released) = released {
+                let _ = released.await;
+            }
+            return Err(refused);
+        }
+        self.0.opened().drop_copy(tenant);
+        held.touch();
+        self.bound();
+        Ok(held)
+    }
+
     /// Wait, as long as an opener would, for the opening of `tenant` that
     /// another request started, and be told what it came to.
     async fn followed(
@@ -4697,15 +4777,16 @@ impl Node {
         if ended.is_err() {
             return Err(NodeError::Lost(tenant.clone()));
         }
-        if let Some(held) = opening.get() {
-            held.touch();
-            return Ok(held.clone());
-        }
+        // Looked at first: a writer given up as it opened is in the entry.
         let failed = opening.failed.lock().expect("failed lock");
-        Err(match failed.as_ref() {
-            Some(error) => error.again(tenant),
-            None => NodeError::Lost(tenant.clone()),
-        })
+        if let Some(error) = failed.as_ref() {
+            return Err(error.again(tenant));
+        }
+        let held = opening
+            .get()
+            .ok_or_else(|| NodeError::Lost(tenant.clone()))?;
+        held.touch();
+        Ok(held.clone())
     }
 
     /// How many replays built no lots, as nodes died building those of the
@@ -6327,5 +6408,75 @@ mod merge_settings {
     fn no_builds_at_once_is_refused() {
         let wrong = set(Some(1_000_000_000), Some(0)).check();
         assert!(matches!(wrong, Err(NodeError::Settings(_))), "{wrong:?}");
+    }
+}
+
+#[cfg(test)]
+mod given_up_as_opened {
+    use super::*;
+
+    /// A node, and a writer of `acme` opened on an entry it does not list.
+    async fn unlisted() -> (Node, TenantId, Opening, Arc<Tenant>) {
+        let store = object_store::memory::InMemory::new();
+        let node = Node::new(
+            Arc::new(vellev_storage::coordinator::MemoryCoordinator::default()),
+            Arc::new(vellev_storage::blobs::ObjectBlobs::new(Arc::new(store))),
+            Arc::new(Embedders::new(Default::default())),
+            Settings {
+                warm: None,
+                ..Settings::new(NodeId::generate("node"))
+            },
+        );
+        let id = TenantId::new("acme").unwrap();
+        node.create_tenant(&id).await.unwrap();
+        let writer = node.0.opening(&id, false, &mut None).await.unwrap();
+        (node, id, Opening::default(), writer)
+    }
+
+    /// A node shutting down that no longer has the entry, as after a drop,
+    /// refuses the writer and sends no release: the shutdown did not take
+    /// the entry either, so the lease is left to run out (DW-1058).
+    #[tokio::test]
+    async fn a_writer_of_an_unlisted_entry_of_a_stopping_node_is_refused() {
+        let (node, id, entry, writer) = unlisted().await;
+        node.0.opened().stopped = true;
+
+        let refused = node.listed_or_given_up(&id, &entry, writer.clone()).await;
+
+        let refused = refused.expect_err("a stopping node handed the writer out");
+        assert!(matches!(refused, NodeError::Stopped), "{refused:?}");
+        assert!(!writer.held(), "the hold was kept");
+        assert_eq!(node.leases().released, 0);
+    }
+
+    /// The lease of a writer given up as it opened is let go at the
+    /// coordinator, not only counted so (DW-1058).
+    #[tokio::test]
+    async fn the_lease_of_a_writer_given_up_as_it_opened_is_freed() {
+        let (node, id, entry, writer) = unlisted().await;
+        let ours = Some(node.0.settings.node.clone());
+        assert_eq!(node.0.coordinator.holder(&key(&id)).await.unwrap(), ours);
+
+        let refused = node.listed_or_given_up(&id, &entry, writer).await;
+
+        let refused = refused.expect_err("an unlisted writer was handed out");
+        assert!(matches!(refused, NodeError::Lost(_)), "{refused:?}");
+        assert_eq!(node.0.coordinator.holder(&key(&id)).await.unwrap(), None);
+        assert_eq!(node.leases().released, 1);
+    }
+
+    /// A writer another call gave up first, as for a model the node cannot
+    /// run, has its lease counted as given back once (DW-1058).
+    #[tokio::test]
+    async fn a_writer_given_up_already_is_not_released_again() {
+        let (node, id, entry, writer) = unlisted().await;
+        assert!(writer.work.hold.lose(Lost::LetGo));
+        node.0.release(writer.work.writer.lease(), true).await;
+
+        let refused = node.listed_or_given_up(&id, &entry, writer.clone()).await;
+
+        let refused = refused.expect_err("an unlisted writer was handed out");
+        assert!(matches!(refused, NodeError::Lost(_)), "{refused:?}");
+        assert_eq!(node.leases().released, 1);
     }
 }
