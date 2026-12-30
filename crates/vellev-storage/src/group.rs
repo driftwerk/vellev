@@ -9,10 +9,16 @@ use crate::{Result, StorageError};
 /// Kept until a batch's commit has ended, or the batch is given up.
 pub type Held = Box<dyn std::any::Any + Send>;
 
+/// Held by a batch and by each piece of its commit's work that holds its
+/// parts, and let go when the last of them is done with them. A store's own
+/// copy of the log file is not among them.
+pub type Kept = Arc<dyn std::any::Any + Send + Sync>;
+
 struct Request {
     batch: Batch,
     made: Embedded,
     held: Option<Held>,
+    kept: Option<Kept>,
     reply: oneshot::Sender<Result<Receipt>>,
 }
 
@@ -90,12 +96,14 @@ impl GroupCommitter {
                 }
                 let mut made = Embedded::new();
                 let mut held = Vec::new();
+                let mut kept = Vec::new();
                 let (batches, replies): (Vec<_>, Vec<_>) = group
                     .into_iter()
                     .filter(|request| !request.reply.is_closed())
                     .map(|request| {
                         made.extend(request.made);
                         held.extend(request.held);
+                        kept.extend(request.kept);
                         (request.batch, request.reply)
                     })
                     .unzip();
@@ -128,7 +136,7 @@ impl GroupCommitter {
                             });
                         (told.collect::<Vec<_>>(), false)
                     }
-                    committed = writer.commit_batches(batches, made) => match committed {
+                    committed = writer.commit_batches_keeping(batches, made, kept) => match committed {
                         Ok(results) => (results, true),
                         Err(StorageError::Closed) => {
                             let closed = replies.iter().map(|_| Err(StorageError::Closed));
@@ -197,11 +205,24 @@ impl GroupCommitter {
         made: Embedded,
         held: Option<Held>,
     ) -> Result<Receipt> {
+        self.submit_keeping(batch, made, held, None).await
+    }
+
+    /// As [`Self::submit_holding`], with `kept` let go only once no work of
+    /// the commit holds the batch's parts.
+    pub async fn submit_keeping(
+        &self,
+        batch: Batch,
+        made: Embedded,
+        held: Option<Held>,
+        kept: Option<Kept>,
+    ) -> Result<Receipt> {
         let (reply, outcome) = oneshot::channel();
         let request = Request {
             batch,
             made,
             held,
+            kept,
             reply,
         };
         self.queue

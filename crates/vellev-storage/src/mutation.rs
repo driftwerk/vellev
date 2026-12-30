@@ -1,7 +1,7 @@
 use serde_json::{Map, Value as Json};
 use vellev_core::{
-    Collection, CollectionName, Embedding, ModelFault, ObjectId, Property, RequestId, Value,
-    Version,
+    Collection, CollectionName, Embedding, EmbeddingProvider, ModelFault, ObjectId, Property,
+    RequestId, Value, Version,
 };
 
 use vellev_index::filter::Filter;
@@ -100,6 +100,157 @@ pub enum Mutation {
         filter: Filter,
         limit: Option<usize>,
     },
+}
+
+// About what a parsed mutation holds in memory. The sizes are estimates:
+// a map's node of up to eleven names, a place in an array, and what a
+// string takes beside its text.
+const NAMES_IN_NODE: usize = 11;
+const NODE_BYTES: usize = 640;
+const ELEMENT_BYTES: usize = 32;
+const STRING_BYTES: usize = 24;
+
+fn text_held(text: &str) -> usize {
+    text.len() + STRING_BYTES
+}
+
+fn value_held(value: &Json) -> usize {
+    match value {
+        Json::String(text) => text_held(text),
+        Json::Array(values) if values.is_empty() => 0,
+        // A short array is given room for four at the least.
+        Json::Array(values) => {
+            values.len().max(4) * ELEMENT_BYTES + values.iter().map(value_held).sum::<usize>()
+        }
+        Json::Object(values) => object_held(values),
+        _ => 0,
+    }
+}
+
+fn object_held(values: &Map<String, Json>) -> usize {
+    let entries: usize = values
+        .iter()
+        .map(|(name, value)| text_held(name) + value_held(value))
+        .sum();
+    values.len().div_ceil(NAMES_IN_NODE) * NODE_BYTES + entries
+}
+
+fn property_held(property: &Property) -> usize {
+    std::mem::size_of::<Property>() + text_held(&property.name)
+}
+
+fn schema_held(schema: &Collection) -> usize {
+    let embedding = &schema.embedding;
+    let rule = schema.access_rule.as_ref().map_or(0, |rule| {
+        text_held(&rule.owner)
+            + rule.team.as_deref().map_or(0, text_held)
+            + text_held(&rule.team_prefix)
+    });
+    let endpoint = match &embedding.provider {
+        EmbeddingProvider::Bedrock { region } => text_held(region),
+        EmbeddingProvider::Http { url, .. } => text_held(url),
+        EmbeddingProvider::Local | EmbeddingProvider::None => 0,
+    };
+    std::mem::size_of::<Collection>()
+        + endpoint
+        + text_held(schema.name.as_str())
+        + schema.properties.iter().map(property_held).sum::<usize>()
+        + text_held(&embedding.model)
+        + embedding.query_prefix.as_deref().map_or(0, text_held)
+        + embedding.document_prefix.as_deref().map_or(0, text_held)
+        + (embedding.properties.iter())
+            .map(|name| text_held(name))
+            .sum::<usize>()
+        + rule
+}
+
+fn filter_held(filter: &Filter) -> usize {
+    std::mem::size_of::<Filter>()
+        + match filter {
+            Filter::Eq { property, value }
+            | Filter::Ne { property, value }
+            | Filter::Gt { property, value }
+            | Filter::Gte { property, value }
+            | Filter::Lt { property, value }
+            | Filter::Lte { property, value } => text_held(property) + value_held(value),
+            Filter::IsNull { property } => text_held(property),
+            Filter::And(filters) | Filter::Or(filters) => filters.iter().map(filter_held).sum(),
+            Filter::Not(filter) => filter_held(filter),
+        }
+}
+
+impl Mutation {
+    /// About what the mutation itself holds in memory, nested values
+    /// included.
+    fn held_bytes(&self) -> usize {
+        let name = |collection: &CollectionName| text_held(collection.as_str());
+        let vector = |vector: &Option<Vec<f32>>| vector.as_ref().map_or(0, |v| v.len() * 4);
+        std::mem::size_of::<Self>()
+            + match self {
+                Self::CreateCollection(schema) => schema_held(schema),
+                Self::AddProperty {
+                    collection,
+                    property,
+                } => name(collection) + property_held(property),
+                Self::DropCollection(collection) => name(collection),
+                Self::Upsert {
+                    collection,
+                    properties,
+                    vector: numbers,
+                    ..
+                }
+                | Self::Insert {
+                    collection,
+                    properties,
+                    vector: numbers,
+                    ..
+                } => name(collection) + object_held(properties) + vector(numbers),
+                Self::Patch {
+                    collection,
+                    properties,
+                    vector: numbers,
+                    only_if,
+                    ..
+                } => {
+                    let condition = only_if.as_ref().map_or(0, |condition| {
+                        text_held(&condition.property) + value_held(&condition.equals)
+                    });
+                    name(collection) + object_held(properties) + vector(numbers) + condition
+                }
+                Self::Increment {
+                    collection,
+                    property,
+                    ..
+                } => name(collection) + text_held(property),
+                Self::Append {
+                    collection,
+                    property,
+                    values,
+                    ..
+                } => {
+                    let values: usize = values
+                        .iter()
+                        .map(|value| ELEMENT_BYTES + text_held(value))
+                        .sum();
+                    name(collection) + text_held(property) + values
+                }
+                Self::Delete { collection, .. } => name(collection),
+                Self::DeleteWhere {
+                    collection, filter, ..
+                } => name(collection) + filter_held(filter),
+            }
+    }
+}
+
+impl Batch {
+    /// About what the batch is charged as it waits for its commit
+    /// (VEL-203): the larger of what its rows would take and what it holds
+    /// as it is.
+    pub fn reckoned_bytes(&self) -> usize {
+        let rows: usize = self.mutations.iter().map(crate::state::carried_bytes).sum();
+        let held: usize = self.mutations.iter().map(Mutation::held_bytes).sum();
+        rows.max(held)
+    }
 }
 
 /// Turns text into vectors for the collections that embed their own
@@ -299,4 +450,59 @@ pub struct Receipt {
     pub incarnation: Incarnation,
     pub position: LogPosition,
     pub outcomes: Vec<Outcome>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_value_is_reckoned_by_what_it_holds_parsed() {
+        assert_eq!(value_held(&json!(1)), 0);
+        assert_eq!(value_held(&json!([])), 0);
+        assert_eq!(value_held(&json!([1])), 128);
+        let texts = json!(["ab", "ab", "ab", "ab", "ab"]);
+        assert_eq!(value_held(&texts), 5 * (32 + 24 + 2));
+        assert_eq!(value_held(&json!({"a": 0})), 640 + 25);
+        assert_eq!(
+            value_held(&json!([[1], {"a": [1]}])),
+            128 + 128 + 640 + 25 + 128
+        );
+    }
+
+    #[test]
+    fn a_filter_is_reckoned_with_each_filter_under_it() {
+        let each = std::mem::size_of::<Filter>();
+        let equal = || Filter::Eq {
+            property: "a".to_owned(),
+            value: json!("x"),
+        };
+        assert_eq!(filter_held(&equal()), each + 50);
+        let not = Filter::Not(Box::new(Filter::And(vec![equal(), equal()])));
+        assert_eq!(filter_held(&not), 2 * each + 2 * (each + 50));
+    }
+
+    #[test]
+    fn a_batch_is_reckoned_at_no_less_than_it_holds() {
+        let notes = || CollectionName::new("notes").unwrap();
+        let id = ObjectId(uuid::Uuid::from_u128(1));
+        let reckoned = |mutation: Mutation| Batch::from(vec![mutation]).reckoned_bytes();
+        let append = |values: Vec<String>| Mutation::Append {
+            collection: notes(),
+            id,
+            property: "text".to_owned(),
+            values,
+            unique: false,
+        };
+        assert!(reckoned(append(vec!["x".repeat(100_000)])) >= 200_000);
+        assert!(reckoned(append(vec!["x".to_owned(); 10_000])) >= 570_000);
+        let delete = Mutation::Delete {
+            collection: notes(),
+            id,
+            only_if_version: None,
+        };
+        assert!(reckoned(delete) > 0);
+    }
 }

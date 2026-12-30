@@ -1627,7 +1627,7 @@ fn indexes_bytes(indexes: &Indexes) -> usize {
 /// itself carries: nothing for one that writes no row. A vector still to be
 /// made is not counted, as the collection it would be made for is not known
 /// to be there.
-fn carried_bytes(mutation: &Mutation) -> usize {
+pub(crate) fn carried_bytes(mutation: &Mutation) -> usize {
     let json = |properties: &serde_json::Map<String, serde_json::Value>| {
         let values = properties.iter().map(|(name, value)| {
             let value = match value {

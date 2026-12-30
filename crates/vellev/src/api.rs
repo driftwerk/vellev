@@ -442,9 +442,16 @@ async fn write(
     })?;
     let node = app.node()?;
     let batch = Writes { request, mutations };
+    // What the body came to once parsed, before anything waits.
+    let mut permit = crate::weighed::taken();
+    if let Some(permit) = permit.as_mut() {
+        permit
+            .parsed(&batch)
+            .map_err(|refused| refused.error(tenant))?;
+    }
     node.refuse_unembeddable(tenant, &batch).await?;
     let held = node.tenant(tenant).await?;
-    match held.write(batch).await {
+    match held.write_holding(batch, permit).await {
         Ok(receipt) => Ok(Json(written(receipt))),
         Err(error) => {
             node.give_up_if_unable(&held, &error).await;

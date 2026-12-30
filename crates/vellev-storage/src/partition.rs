@@ -39,6 +39,7 @@ use crate::format::{
     SegmentMeta, DEFAULT_MAX_FORMAT, FORMAT_VERSION, SUMMED_AT_ONCE,
 };
 use crate::freed::{off_the_async_threads, FreedOff};
+use crate::group::Kept;
 use crate::merge_builds::{
     FlushShare, HeldAt, MergeBuild, MergeBuilds, OnPool, Probe, Reservation, UnlessDeleted,
     Uploading, ASKS_EVERY, MERGE_BUILDS,
@@ -3260,6 +3261,20 @@ impl Writer {
         batches: Vec<Batch>,
         made: Embedded,
     ) -> Result<Vec<Result<Receipt>>> {
+        self.commit_batches_keeping(batches, made, Vec::new()).await
+    }
+
+    /// As [`Self::commit_batches`], keeping `kept` while this or any work it
+    /// sends off holds the batches, what they come to or the file. A store's
+    /// own work on the file, as its copy to local disk, can outlive the
+    /// commit and does not keep it.
+    pub(crate) async fn commit_batches_keeping(
+        &self,
+        batches: Vec<Batch>,
+        made: Embedded,
+        kept: Vec<Kept>,
+    ) -> Result<Vec<Result<Receipt>>> {
+        let kept = Arc::new(kept);
         self.not_lost()?;
         let turn = self.turn().await?;
         // Only with the turn held: before it, another caller of this writer
@@ -3326,7 +3341,10 @@ impl Writer {
                 })
                 .collect();
             let (partition, batches) = (self.partition.clone(), batches.clone());
+            let held = kept.clone();
             let resolved = turn.at_once(move || {
+                // Freed before what holds them is let go.
+                let (_held, batches) = (held, batches);
                 partition.read(|state| {
                     let mut draft = Draft::new(state, format);
                     let outcomes: Vec<_> = batches
@@ -3432,8 +3450,10 @@ impl Writer {
                 let position = following(position)?;
                 let key = Layout(&self.lease.key).log(position, &self.author);
                 let resolved = turn.taken.elapsed();
+                let held = kept.clone();
                 let (log, frame) = turn
                     .at_once(move || {
+                        let _held = held;
                         let log = LogSegment {
                             position,
                             prev,
@@ -3460,7 +3480,9 @@ impl Writer {
                 let wait = turn.lock_wait();
                 #[cfg(test)]
                 let hook = self.changing_hook.lock().expect("hook lock").clone();
+                let held = kept.clone();
                 turn.at_once(move || {
+                    let (_held, log) = (held, log);
                     // Coded first, while readers may still read; the apply
                     // under the lock then only stores the codes.
                     let prepared = partition.read(|state| state.prepared(&log));
@@ -8568,6 +8590,103 @@ mod tests {
             .max_blocking_threads(1)
             .build()
             .unwrap()
+    }
+
+    /// VEL-203: what a commit keeps is let go when it is stopped where it
+    /// is, once its work has ended, and when it panics.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_commit_keeps_is_let_go_when_it_is_stopped_or_panics() {
+        for panics in [false, true] {
+            let (writer, _) = writer_on(Gated::keeping("/none/")).await;
+            let writer = Arc::new(writer);
+            let (let_go, blocked) = std::sync::mpsc::channel::<()>();
+            let blocked = std::sync::Mutex::new(blocked);
+            let (hung, has_hung) = std::sync::mpsc::channel::<()>();
+            *writer.changing_hook.lock().unwrap() = Some(Hook(Arc::new(move || {
+                hung.send(()).unwrap();
+                if panics {
+                    panic!("a panic in the commit");
+                }
+                let _ = blocked.lock().unwrap().recv();
+            })));
+            let kept: Kept = Arc::new(());
+            let held = Arc::downgrade(&kept);
+            let committer = crate::group::GroupCommitter::spawn(writer, 1, 4);
+            let submitting = tokio::spawn({
+                let committer = committer.clone();
+                async move {
+                    let batch = Batch::from(vec![create()]);
+                    let made = Default::default();
+                    committer
+                        .submit_keeping(batch, made, None, Some(kept))
+                        .await
+                }
+            });
+            let by = std::time::Instant::now() + Duration::from_secs(30);
+            while has_hung.try_recv().is_err() {
+                assert!(std::time::Instant::now() < by, "never applied");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if !panics {
+                committer.stop();
+            }
+            assert!(submitting.await.unwrap().is_err(), "panics: {panics}");
+            if !panics {
+                // The work under way holds it until it ends.
+                assert!(held.upgrade().is_some());
+                let_go.send(()).unwrap();
+            }
+            while held.upgrade().is_some() {
+                assert!(std::time::Instant::now() < by, "kept still: {panics}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    /// VEL-203: a caller that goes while it waits for room in the queue
+    /// lets go of what it gave with its batch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_caller_gone_before_its_batch_is_queued_lets_go_of_what_it_gave() {
+        let (writer, _) = writer_on(Gated::keeping("/none/")).await;
+        let (let_go, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        let (hung, has_hung) = std::sync::mpsc::channel::<()>();
+        *writer.changing_hook.lock().unwrap() = Some(Hook(Arc::new(move || {
+            let _ = hung.send(());
+            let _ = blocked.lock().unwrap().recv();
+        })));
+        let committer = crate::group::GroupCommitter::spawn(Arc::new(writer), 1, 1);
+        let submit = |kept: Option<Kept>| {
+            let committer = committer.clone();
+            tokio::spawn(async move {
+                let batch = Batch::from(vec![create()]);
+                let made = Default::default();
+                committer.submit_keeping(batch, made, None, kept).await
+            })
+        };
+        // One is committing and held there, and one fills the queue.
+        let committing = submit(None);
+        let by = std::time::Instant::now() + Duration::from_secs(30);
+        while has_hung.try_recv().is_err() {
+            assert!(std::time::Instant::now() < by, "never applied");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let queued = submit(None);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let kept: Kept = Arc::new(());
+        let held = Arc::downgrade(&kept);
+        let sending = submit(Some(kept));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(held.upgrade().is_some());
+        sending.abort();
+        assert!(sending.await.unwrap_err().is_cancelled());
+        assert!(held.upgrade().is_none(), "kept after its caller went");
+        for _ in 0..3 {
+            let _ = let_go.send(());
+        }
+        drop(let_go);
+        let _ = committing.await.unwrap();
+        let _ = queued.await.unwrap();
     }
 
     /// DW-1173: once a commit is uploaded and made, a hang within its apply

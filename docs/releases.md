@@ -790,6 +790,21 @@ whole (write beside it and rename), so that none is read half-written.
   once a restore is under way, allowance or none; should the restore fail,
   its segments are merged again.
   `vellev_merge_cap_short` and `vellev_segments_full_unclustered` are new.
+- **A node bounds what writes waiting for their commit hold**, by default a
+  sixteenth of its memory (`VELLEV_WAITING_WRITES_MB`, 0 for no bound). Busy
+  nodes and tenants get new 429s. 2 GiB nodes get new 413s too. By estimate,
+  on 2 GiB: rows of one number, 100 bytes of body each, from about 14 MiB;
+  `text[]` of one-letter texts from about 9 MiB; rows of 640 bytes of text
+  the node embeds at 768 dimensions from about 17,400. Smaller nodes get
+  more: long texts are counted about twice, so on 512 MiB, where the bound
+  is 32 MiB, a body over about 16 MiB of them is refused. A write with no
+  `Content-Length`, or of 256 KiB or less, never waits, so a busy node can
+  refuse it with 429 each time. So can a retry of a write already made,
+  until there is room. Over 256 KiB, send a `Content-Length`.
+- **A very slow upload can be refused**, with 408: the body of any request
+  but a query must arrive at 256 KiB a second once ten seconds have passed
+  (`VELLEV_LEAST_BODY_KIB_PER_SECOND`, 0 for no least speed). New:
+  `vellev_write_bodies_being_read_bytes`.
 - **A merge keeps its tenant.** A node over its memory budget no longer
   stops a merge to let its tenant go: a tenant whose merge has planned is
   kept, begins no further merge, and is let go once the merge ends, or
