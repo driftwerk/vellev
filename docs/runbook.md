@@ -822,11 +822,12 @@ These refusals pass:
 - the request id was used for another restore: ask under a new one;
 - the backup store does not answer: ask again once it does;
 - the run is not stalled: just after a database restore the stall may not
-  have been noticed yet, so look at `backups status` now, and again after
-  the tenant's next writes. If `shipped` is above `committed`, and still is
-  when you read it again, backup is not sound though nothing says
-  `stalled`: keep taking ordinary backups of the tenant and tell the
-  maintainers. Otherwise there is nothing to do.
+  have been noticed yet, so look at `backups status` now, and again after the
+  tenant's next writes. If it says `stalled` then, ask again. If `shipped` is
+  above `committed`, read it once more: if the second `committed` is still
+  below the first `shipped`, backup is not sound though nothing says
+  `stalled`, and asking again does not help. Keep taking ordinary backups of
+  the tenant and tell the maintainers. Otherwise there is nothing to do.
 
 So does a `503` for the coordinator or a store not answering, another node
 holding the tenant, a lost lease, a node stopping or restarting, a copy of
@@ -1080,23 +1081,23 @@ replacement says this. Alert on `vellev_database_behind` above 0 and on
    whatever its status says. Then read each tenant's status before its first
    new write, if you can. The status reads `committed` first and `shipped`
    just after, so a busy tenant can show `shipped` above `committed` for a
-   moment: read it again. If it stays above, backup is not sound, even if
-   the status is `ok`: keep taking ordinary backups of that tenant and tell
-   the maintainers. Restarting the node that holds the tenant makes it check
-   again, and the run then stalls with `T8:`, but only while the backup
-   store still holds a link past `committed`. Once new writes have passed
-   that, neither the status nor a restart shows the fault. A tenant whose
-   shipped links reach past its
+   moment: read it again. If the second `committed` is still below the first
+   `shipped`, backup is not sound, even if the status is `ok`: keep taking
+   ordinary backups of that tenant and tell the maintainers. Restarting a
+   node does not bring the fault out: nothing is checked while `shipped` is
+   above `committed`. Once new writes have passed `shipped`, the run may
+   stall, or may go on and show `ok` though it is not sound, so a later `ok`
+   does not clear it. Any other tenant whose shipped links reach past its
    restored position will stall, but it may show `ok` until its first new
    write, and for a while after it: the stall is noticed at a later sweep.
    Read its status just after that write, note `committed`, and look a minute
-   after the write: backup is sound only if the status is `ok` and `shipped`
-   has reached that `committed`. Watch
-   `vellev_shipping_partitions_stalled` too. `renew-era` does not change a
-   stall: see "Starting shipping again after the database was restored". For a
-   tenant that stalls, keep taking ordinary backups until shipping has been
-   started again and, after a new write, its status passes the same check. Do
-   not edit the shipping rows by hand.
+   after the write: backup is sound only if the status is `ok`, `shipped` has
+   reached that `committed`, and `shipped` is not above `committed` when read
+   twice as above. Watch `vellev_shipping_partitions_stalled` too.
+   `renew-era` does not change a stall: see "Starting shipping again after
+   the database was restored". For a tenant that stalls, keep taking ordinary
+   backups until shipping has been started again and, after a new write, its
+   status passes the same check. Do not edit the shipping rows by hand.
 
 **Do not roll back to get rid of the alarm.** The release before serves a
 restored database without a word. If an orchestrator would roll back a
