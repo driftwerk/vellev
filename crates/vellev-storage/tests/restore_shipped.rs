@@ -19,6 +19,9 @@ impl Held for Always {
     async fn held(&self) -> vellev_storage::Result<bool> {
         Ok(true)
     }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
     fn still(&self) -> bool {
         true
     }
@@ -1027,5 +1030,321 @@ async fn shipping_goes_on_from_the_restore_over_the_commits_that_were_lost() {
             None,
             Some(8)
         ]
+    );
+}
+
+/// Link `position`'s commit time set to `at`, as the clock of a restored
+/// database that is behind would have dated it.
+async fn dated(
+    backup: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    position: u64,
+    at: chrono::DateTime<chrono::Utc>,
+) {
+    let key = timeline.link(LogPosition(position));
+    let link = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
+    let header = link::Header {
+        committed_at: at,
+        ..link.header
+    };
+    let bytes = link::encode(&header, link.frame.as_deref()).unwrap();
+    backup.put(&key, bytes).await.unwrap();
+}
+
+/// A moment asked for after a restore whose database clock was behind:
+/// shipped positions 3 to 7, a break after 3 and before 6, the commits of 4
+/// and 5 made before the restore and lost, 6 and 7 made after it, by a clock
+/// that was behind. By the clocks of the links:
+///
+/// | position | time     | history                    |
+/// |----------|----------|----------------------------|
+/// | 3        | 10:00:00 | shared                     |
+/// | 4        | 10:01:00 | lost                       |
+/// | 5        | 10:02:00 | lost                       |
+/// | 6        | 10:00:30 | new, the run's base        |
+/// | 7        | 10:00:50 | new                        |
+///
+/// Asked for 10:00:40, the restore may not settle on position 3: commits
+/// were lost after it, and those of the new history that are at or before
+/// the moment are not what the halving over the times finds. It is refused,
+/// as a moment where commits were lost is.
+#[tokio::test]
+async fn a_moment_after_a_break_with_the_clock_behind_is_not_put_back_as_the_commit_before_it() {
+    let (cluster, writer) = written().await;
+    writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
+    assert_eq!(cluster.committed().await.log_position, LogPosition(7));
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let at = |seconds: i64| {
+        chrono::Utc
+            .with_ymd_and_hms(2026, 12, 28, 10, 0, 0)
+            .unwrap()
+            + chrono::Duration::seconds(seconds)
+    };
+    for (position, seconds) in [(3, 0), (4, 60), (5, 120), (6, 30), (7, 50)] {
+        dated(&backup, &timeline, position, at(seconds)).await;
+    }
+    vellev_storage::breaks::put(
+        &backup,
+        &timeline,
+        vellev_storage::breaks::Break {
+            after: LogPosition(3),
+            before: LogPosition(6),
+        },
+    )
+    .await
+    .unwrap();
+
+    // At the commit before the break, it is that commit.
+    let exactly = assemble(&backup, &timeline, Point::At(at(0)))
+        .await
+        .unwrap();
+    assert_eq!(exactly.position, LogPosition(3));
+    // After it, by the clock of the new history, it is not position 3.
+    let asked = assemble(&backup, &timeline, Point::At(at(40))).await;
+    assert!(
+        matches!(asked, Err(StorageError::NotShipped { .. })),
+        "{:?}",
+        asked.map(|assembled| assembled.position)
+    );
+}
+
+/// A break put on the timeline.
+async fn broken(backup: &Arc<dyn Blobs>, timeline: &Timeline, after: u64, before: u64) {
+    vellev_storage::breaks::put(
+        backup,
+        timeline,
+        vellev_storage::breaks::Break {
+            after: LogPosition(after),
+            before: LogPosition(before),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+fn told(error: StorageError) -> String {
+    match error {
+        StorageError::NotShipped { reason } => reason,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The link at the break's `after` is gone from the store. The first link at
+/// or above the break's `before`, the new base at 7 (dated 10:00:30), is dated
+/// before the moment, 10:00:40, and that is what refuses it: the search
+/// settles on 3, below the break, and with no link at `after` nothing says the
+/// moment is before the histories parted (DW-1285). Positions 3, 5 and 7 are
+/// shipped; the break is after 4 and before 6.
+#[tokio::test]
+async fn a_moment_below_a_break_whose_after_has_no_link_is_refused() {
+    let (cluster, writer) = written().await;
+    writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let at = |seconds: i64| {
+        chrono::Utc
+            .with_ymd_and_hms(2026, 12, 28, 10, 0, 0)
+            .unwrap()
+            + chrono::Duration::seconds(seconds)
+    };
+    for (position, seconds) in [(3, 0), (5, 120), (7, 30)] {
+        dated(&backup, &timeline, position, at(seconds)).await;
+    }
+    for gone in [4, 6] {
+        backup
+            .delete(&timeline.link(LogPosition(gone)))
+            .await
+            .unwrap();
+    }
+    broken(&backup, &timeline, 4, 6).await;
+    let asked = assemble(&backup, &timeline, Point::At(at(40))).await;
+    assert!(
+        matches!(asked, Err(StorageError::NotShipped { .. })),
+        "{:?}",
+        asked.map(|assembled| assembled.position)
+    );
+}
+
+/// A moment asked for while nothing is shipped from the break's `before` on
+/// is refused, and the refusal names no position that has no link (DW-1285).
+#[tokio::test]
+async fn a_moment_after_a_break_that_nothing_is_shipped_after_is_refused_naming_no_missing_link() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let at = |seconds: i64| {
+        chrono::Utc
+            .with_ymd_and_hms(2026, 12, 28, 10, 0, 0)
+            .unwrap()
+            + chrono::Duration::seconds(seconds)
+    };
+    dated(&backup, &timeline, 3, at(0)).await;
+    broken(&backup, &timeline, 3, 9).await;
+    let reason = told(
+        assemble(&backup, &timeline, Point::At(at(500)))
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        reason.contains("nothing is shipped from position 9"),
+        "{reason}"
+    );
+    assert!(!reason.contains("position 9 and later"), "{reason}");
+    // Asked for by name, a lost position is refused the same way.
+    let reason = told(
+        assemble(&backup, &timeline, Point::Position(LogPosition(5)))
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        reason.contains("nothing is shipped from position 9"),
+        "{reason}"
+    );
+}
+
+/// The latest with nothing shipped yet from the newest break's `before`
+/// says what can be asked for: stepping down under an earlier break whose
+/// lost run holds the newest's `after` (DW-1285).
+#[tokio::test]
+async fn the_latest_under_two_breaks_names_the_position_below_the_earlier_one() {
+    let (cluster, writer) = written().await;
+    writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    broken(&backup, &timeline, 3, 6).await;
+    broken(&backup, &timeline, 5, 9).await;
+    let reason = told(
+        assemble(&backup, &timeline, Point::Latest)
+            .await
+            .unwrap_err(),
+    );
+    assert!(reason.contains("position 3 can be asked for"), "{reason}");
+    assert!(!reason.contains("position 5 can be asked for"), "{reason}");
+}
+
+/// A clock so far behind that the new history's base is dated before the
+/// commit at the break's `after`: positions 3 to 7, a break after 4 and before
+/// 6, so that 3 is a link below it.
+///
+/// | position | time     | history              |
+/// |----------|----------|----------------------|
+/// | 3        | 10:00:00 | shared               |
+/// | 4        | 10:01:00 | shared, the `after`  |
+/// | 5        | 10:02:00 | lost                 |
+/// | 6        | 10:00:30 | new, the run's base  |
+/// | 7        | 10:00:50 | new                  |
+///
+/// A moment of 10:00:40 is at or before the commit at 4 and at or after the
+/// new base: which history it is in cannot be told, and the halving settles
+/// on 3, an older state than the base's. It is refused (DW-1285). 10:00:20 is
+/// before the base, and is still position 3.
+#[tokio::test]
+async fn a_moment_the_new_base_is_dated_before_is_refused_though_it_is_before_the_commit_at_after()
+{
+    let (cluster, writer) = written().await;
+    writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let at = |seconds: i64| {
+        chrono::Utc
+            .with_ymd_and_hms(2026, 12, 28, 10, 0, 0)
+            .unwrap()
+            + chrono::Duration::seconds(seconds)
+    };
+    for (position, seconds) in [(3, 0), (4, 60), (5, 120), (6, 30), (7, 50)] {
+        dated(&backup, &timeline, position, at(seconds)).await;
+    }
+    broken(&backup, &timeline, 4, 6).await;
+    let before_the_base = assemble(&backup, &timeline, Point::At(at(20)))
+        .await
+        .unwrap();
+    assert_eq!(before_the_base.position, LogPosition(3));
+    let asked = assemble(&backup, &timeline, Point::At(at(40))).await;
+    assert!(
+        matches!(asked, Err(StorageError::NotShipped { .. })),
+        "{:?}",
+        asked.map(|assembled| assembled.position)
+    );
+}
+
+/// The links of the clock-behind history of the tests above, and four commits
+/// more: positions 3 to 10, dated as `seconds` says from 10:00:00.
+async fn shipped_to_ten(seconds: [i64; 8]) -> (Arc<dyn Blobs>, Timeline) {
+    let (cluster, writer) = written().await;
+    for object in 6..=9 {
+        writer
+            .commit(vec![upsert("notes", object, i64::from(object))])
+            .await
+            .unwrap();
+    }
+    assert_eq!(cluster.committed().await.log_position, LogPosition(10));
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    for (position, seconds) in (3..=10).zip(seconds) {
+        dated(&backup, &timeline, position, ten_oclock(seconds)).await;
+    }
+    (backup, timeline)
+}
+
+fn ten_oclock(seconds: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc
+        .with_ymd_and_hms(2026, 12, 28, 10, 0, 0)
+        .unwrap()
+        + chrono::Duration::seconds(seconds)
+}
+
+/// The refusal is only where the halving settles at or below the break's
+/// `after`: with the new history's links after the base, a moment between the
+/// base's time and the commit at `after` that settles on the new history is
+/// answered from it. Positions 3 to 10, a break after 4 and before 6; 3 to 5
+/// at :00, :60, :120, the base 6 at :30, then 7, 8, 9 and 10 at :50, :55, :58
+/// and :59. Asked for :52, the halving lands on 7, the new history's answer.
+#[tokio::test]
+async fn a_moment_the_halving_settles_on_the_new_history_is_answered_from_it() {
+    let (backup, timeline) = shipped_to_ten([0, 60, 120, 30, 50, 55, 58, 59]).await;
+    broken(&backup, &timeline, 4, 6).await;
+    let asked = assemble(&backup, &timeline, Point::At(ten_oclock(52)))
+        .await
+        .unwrap();
+    assert_eq!(asked.position, LogPosition(7));
+}
+
+/// Two breaks, the older ambiguous and the newer sound: a check of the last
+/// break alone would answer position 3. Breaks after 4 / before 6 and after 8 /
+/// before 10; 3 to 10 at :00, :60, :120, :30, :50, :55, :200 (lost) and :100.
+/// Asked for :40, the halving lands on 3, and the older break refuses it; :20,
+/// before the older base, is still 3.
+#[tokio::test]
+async fn an_older_break_that_is_ambiguous_refuses_though_the_newer_is_sound() {
+    let (backup, timeline) = shipped_to_ten([0, 60, 120, 30, 50, 55, 200, 100]).await;
+    broken(&backup, &timeline, 4, 6).await;
+    broken(&backup, &timeline, 8, 10).await;
+    let before_the_base = assemble(&backup, &timeline, Point::At(ten_oclock(20)))
+        .await
+        .unwrap();
+    assert_eq!(before_the_base.position, LogPosition(3));
+    let asked = assemble(&backup, &timeline, Point::At(ten_oclock(40))).await;
+    assert!(
+        matches!(asked, Err(StorageError::NotShipped { .. })),
+        "{:?}",
+        asked.map(|assembled| assembled.position)
+    );
+}
+
+/// A moment before the commit of the oldest link shipped is refused, and the
+/// message says that, and that a position can be asked for.
+#[tokio::test]
+async fn a_moment_before_the_oldest_link_is_refused_saying_so() {
+    let (backup, timeline) = shipped_to_ten([0, 10, 20, 30, 40, 50, 60, 70]).await;
+    let reason = told(
+        assemble(&backup, &timeline, Point::At(ten_oclock(-1)))
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        reason.contains("before the commit of the oldest link shipped")
+            && reason.contains("a position can be asked for"),
+        "{reason}"
     );
 }

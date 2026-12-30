@@ -68,6 +68,15 @@ Migration `0014_database_mark.sql` adds a column. A node now needs the store
 to answer a listing before it starts. See `docs/runbook.md` and
 `docs/compatibility.md`.
 
+A write that changes nothing and names no request, one refused as it is
+committed for what the tenant holds among them, is now checked with the
+coordinator before it is answered (DW-1261). So it fails with 503 while
+Postgres cannot be reached, where a node still holding the tenant answered
+it before, and a tenant that has been removed is answered 404. Each group
+of such writes that commits nothing costs one read of the partition's row,
+asked again if it fails; the cost is not measured. A refusal the node makes
+before the commit, as for a backlog or a limit, is not checked.
+
 Bring clients up to this release before the nodes: see
 `model_unavailable` below.
 
@@ -379,6 +388,20 @@ whole (write beside it and rename), so that none is read half-written.
   200,000 vectors about 140 B a row. With `VELLEV_MEMORY_MB` unchanged,
   a node lets the least recently used tenants go sooner than before;
   raise it by as much if the node has the memory to spare.
+- **A tenant is now counted at what opening it took**, where that is more
+  than its rows come to by size; where it is less, the reported figure is
+  lower but the rows still decide what is let go. What tenants being opened
+  hold counts too. For a tenant the node writes for, segments that a flush or
+  merge writes afterwards count by their rows alone until the tenant is opened
+  again; a read copy counts them at what loading them took. With `VELLEV_MEMORY_MB` unchanged a node can
+  let tenants go much sooner than before; raise it if the node has the
+  memory to spare. What loads and that correction alone put over the budget
+  lets go no tenant used in the last 30 seconds (longer for one slow to
+  open), nor the one used last, so the node can be over its budget:
+  `vellev_memory_over_budget` says by how many bytes. A load ending while a
+  sweep looked counts twice in that sweep, which can let go tenants one
+  count would have kept, and read high: alert only on several sweeps in a
+  row.
 - **A new code, `model_unavailable` (501)**, where a node used to answer
   `unavailable` (503): it cannot use the collection's embedding model as
   it is set up, and will not until someone puts that right. Nothing was
@@ -695,6 +718,10 @@ whole (write beside it and rename), so that none is read half-written.
 - **A restarted node opens what it lately served before it is read**
   (`VELLEV_WARM_TENANTS`, 16; 0 for none): it keeps a list of those
   tenants in its cache directory and opens copies of them as it starts.
+  It stops once its share of the memory budget is filled, counting the tenants
+  being opened at that moment: one large open while the node starts can end it
+  early. What it had not come to drops off the list at its next write, so a
+  later start does not warm it either, unless it was used since.
   Opening a tenant fetches the logs it replays sixteen at a time, named by
   the commits the coordinator records, rather than one after another.
 - **Metrics for Prometheus**, on a listener of their own: set
@@ -792,6 +819,21 @@ whole (write beside it and rename), so that none is read half-written.
   once a restore is under way, allowance or none; should the restore fail,
   its segments are merged again.
   `vellev_merge_cap_short` and `vellev_segments_full_unclustered` are new.
+- **A node bounds what writes waiting for their commit hold**, by default a
+  sixteenth of its memory (`VELLEV_WAITING_WRITES_MB`, 0 for no bound). Busy
+  nodes and tenants get new 429s. 2 GiB nodes get new 413s too. By estimate,
+  on 2 GiB: rows of one number, 100 bytes of body each, from about 14 MiB;
+  `text[]` of one-letter texts from about 9 MiB; rows of 640 bytes of text
+  the node embeds at 768 dimensions from about 17,400. Smaller nodes get
+  more: long texts are counted about twice, so on 512 MiB, where the bound
+  is 32 MiB, a body over about 16 MiB of them is refused. A write with no
+  `Content-Length`, or of 256 KiB or less, never waits, so a busy node can
+  refuse it with 429 each time. So can a retry of a write already made,
+  until there is room. Over 256 KiB, send a `Content-Length`.
+- **A very slow upload can be refused**, with 408: the body of any request
+  but a query must arrive at 256 KiB a second once ten seconds have passed
+  (`VELLEV_LEAST_BODY_KIB_PER_SECOND`, 0 for no least speed). New:
+  `vellev_write_bodies_being_read_bytes`.
 - **A merge keeps its tenant.** A node over its memory budget no longer
   stops a merge to let its tenant go: a tenant whose merge has planned is
   kept, begins no further merge, and is let go once the merge ends, or

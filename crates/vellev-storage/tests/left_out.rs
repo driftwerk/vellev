@@ -23,6 +23,9 @@ impl Held for Holding {
     async fn held(&self) -> vellev_storage::Result<bool> {
         Ok(true)
     }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
     fn still(&self) -> bool {
         true
     }
@@ -633,7 +636,10 @@ async fn a_partial_backup_does_not_have_the_last_whole_one_pruned() {
         .await
         .unwrap();
     let owner = owner(&cluster).await;
-    backups.prune(&owner, 35 * DAY, &Holding).await.unwrap();
+    backups
+        .prune(&cleaned(), &owner, 35 * DAY, &Holding)
+        .await
+        .unwrap();
     let listed = backups.list(&owner).await.unwrap();
     assert!(listed.iter().any(|b| b.id == whole.id), "{listed:?}");
 }
@@ -656,7 +662,10 @@ async fn a_partial_backup_takes_no_whole_ones_place_in_a_tier() {
         every: DAY,
     }]);
     let owner = owner(&cluster).await;
-    backups.prune(&owner, tiers, &Holding).await.unwrap();
+    backups
+        .prune(&cleaned(), &owner, tiers, &Holding)
+        .await
+        .unwrap();
     let listed = backups.list(&owner).await.unwrap();
     assert!(listed.iter().any(|b| b.id == taken[0].id), "{listed:?}");
 }

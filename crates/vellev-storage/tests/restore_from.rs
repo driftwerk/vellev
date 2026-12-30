@@ -29,6 +29,9 @@ impl Held for Holding {
     async fn held(&self) -> vellev_storage::Result<bool> {
         Ok(self.0)
     }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        Ok(self.0)
+    }
     fn still(&self) -> bool {
         self.0
     }
@@ -1495,6 +1498,9 @@ impl Held for RunningOut {
     async fn held(&self) -> vellev_storage::Result<bool> {
         Ok(self.still())
     }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        Ok(self.still())
+    }
     fn still(&self) -> bool {
         let left = self.0.load(Ordering::SeqCst);
         self.0.store(left.saturating_sub(1), Ordering::SeqCst);
@@ -1963,6 +1969,9 @@ struct HeldUntil(Arc<AtomicBool>);
 #[async_trait]
 impl Held for HeldUntil {
     async fn held(&self) -> vellev_storage::Result<bool> {
+        Ok(self.still())
+    }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
         Ok(self.still())
     }
     fn still(&self) -> bool {

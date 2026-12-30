@@ -238,7 +238,7 @@ impl Inner {
         let walk = Account::new().of(walk);
         // Let in with nothing: it is counted above.
         let unadmitted = Admission::default();
-        let found = self.watched(tenant, hold, &unadmitted, walk).await?;
+        let (found, _) = self.watched(tenant, hold, &unadmitted, walk).await?;
         Ok(found?)
     }
 
@@ -328,14 +328,16 @@ impl Inner {
 
     /// Run `load`, the open of `tenant` let in by `admission`, for as long
     /// as it gets on and the node holds the tenant. Given up, what of it
-    /// runs on stays counted.
+    /// runs on stays counted. Ended, what it came to is given with its
+    /// account, for the caller to hold until what was loaded is counted
+    /// elsewhere.
     pub(crate) async fn watched<F: Future>(
         &self,
         tenant: &TenantId,
         hold: &Hold,
         admission: &Admission,
         load: Accounted<F>,
-    ) -> Result<F::Output> {
+    ) -> Result<(F::Output, Option<Arc<Account>>)> {
         let account = load.account().expect("an open books to an account");
         admission.follows(&account);
         let account_left = Arc::downgrade(&account);
@@ -347,7 +349,7 @@ impl Inner {
         let why = loop {
             tokio::select! {
                 biased;
-                ended = &mut load => return Ok(ended),
+                ended = &mut load => return Ok((ended, load.account())),
                 () = tokio::time::sleep(every) => {}
             }
             // Only for a lost lease: a hold lost to shutdown ends no load.

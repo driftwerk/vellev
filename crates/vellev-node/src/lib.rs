@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, watch, Notify, OnceCell, Semaphore};
 use tokio::task::{AbortHandle, JoinHandle};
 use vellev_core::{Embedding, ModelFault, NodeId, Partition, RequestId, TenantId};
 use vellev_embed::{EmbedError, Embedders};
-use vellev_storage::account::Loads;
+use vellev_storage::account::{Account, Loads};
 use vellev_storage::blobs::{Blobs, SpillFigures};
 use vellev_storage::coordinator::{
     Acquired, Clock, Coordinator, CoordinatorError, Lease, Lineage, LogPosition, ManifestRef,
@@ -49,6 +49,8 @@ mod opens;
 mod purging;
 mod reading;
 mod unflushed;
+mod waiting;
+pub use waiting::{BeingRead, Ledger, Permit, Refused};
 
 use unflushed::{Refusal, Share};
 mod warm;
@@ -229,6 +231,16 @@ pub struct Settings {
     /// all of them writes are refused, [`NodeError::Full`]. `None` for no
     /// bound.
     pub unflushed_bytes: Option<usize>,
+    /// The most that writes waiting for their commit may hold on the node,
+    /// from before their bodies are read: see [`Ledger`]. `None` for no
+    /// bound.
+    pub waiting_bytes: Option<usize>,
+    /// The least speed, in bytes a second, at which the body of any
+    /// request but a query that holds a permit must arrive: it is cut off
+    /// once reading it has taken longer than ten seconds and what has
+    /// arrived at this speed.
+    /// 0 for none.
+    pub least_body_speed: usize,
     /// How long after a failed flush the tenant's next is tried, at the
     /// least: twice as long after each that fails in a row, up to 64 times
     /// this, and from this again once one goes through.
@@ -270,6 +282,11 @@ pub struct Settings {
     /// How long a tenant this node writes for is kept unused before it is
     /// let go, its memory given back and its lease left for any node.
     pub tenant_idle: Duration,
+    /// How long a tenant used is kept from being let go for what loads under
+    /// way and tenants' charges add to what is held (node memory note, M6b):
+    /// they cannot be let go themselves, and counted in full they would push
+    /// out tenants in use.
+    pub churn_window: Duration,
     /// How long a tenant a sweep would let go is kept for a merge that has
     /// planned, or for a busy building lock, at the most: past it the tenant
     /// is taken, and its merge stopped or cut off.
@@ -289,7 +306,11 @@ pub struct Settings {
     pub writes_per_second: Option<f64>,
     /// About how many bytes the tenants this node holds, written for or
     /// copied for reads, may take in memory together, if there is a bound.
-    /// Past it the least recently used that nobody is using go first.
+    /// Past it the least recently used that nobody is using go first. What
+    /// only tenants' loads and the loads under way put over it lets go none
+    /// used within [`Settings::churn_window`] (longer for one slow to open),
+    /// nor the one used last (a copy warming opened that nobody has read is
+    /// not kept so); what is kept can leave the node over.
     pub memory: Option<usize>,
     /// Where tenants are backed up to, if anywhere.
     pub backups: Option<Arc<dyn Blobs>>,
@@ -525,6 +546,8 @@ impl Settings {
             merge_builds: None,
             backlog_rows: None,
             unflushed_bytes: None,
+            waiting_bytes: None,
+            least_body_speed: 256 * 1024,
             flush_backoff: Duration::from_secs(1),
             restore_window: Duration::from_secs(14 * 24 * 60 * 60),
             grace: Duration::from_secs(60 * 60),
@@ -535,6 +558,7 @@ impl Settings {
             warm_most: 16,
             max_format: DEFAULT_MAX_FORMAT,
             tenant_idle: Duration::from_secs(15 * 60),
+            churn_window: Duration::from_secs(30),
             spared_at_most: SPARED_AT_MOST,
             clean_at_least_every: Duration::from_secs(10 * 60),
             queries_per_second: None,
@@ -840,6 +864,25 @@ pub enum NodeError {
         reckoned: usize,
         limit: usize,
     },
+    /// There is no room for this write among those waiting for their
+    /// commit ([`Settings::waiting_bytes`]).
+    #[error("tenant {tenant}: {why}")]
+    WaitingFull {
+        tenant: TenantId,
+        wait: Duration,
+        why: String,
+    },
+    /// This write holds more than all the writes waiting for their commit
+    /// may ([`Settings::waiting_bytes`]).
+    #[error(
+        "tenant {tenant}: the write is reckoned to hold {reckoned} bytes as it waits, and all \
+         of this node's waiting writes may hold {limit}; send it in smaller batches"
+    )]
+    WriteTooLarge {
+        tenant: TenantId,
+        reckoned: usize,
+        limit: usize,
+    },
     #[error("this node's hold on tenant {0} was lost; ask again")]
     Lost(TenantId),
     /// A writer's opening waited [`Settings::copy_let_go_within`] for the
@@ -1002,6 +1045,7 @@ fn unembedded(error: EmbedError) -> Unembedded {
 /// Its tasks hold what they work on instead, its `TenantWork`.
 #[derive(Debug)]
 pub struct Tenant {
+    ledger: Option<Arc<Ledger>>,
     work: Arc<TenantWork>,
     commits: GroupCommitter,
     embedders: Arc<Embedders>,
@@ -1015,6 +1059,10 @@ pub struct Tenant {
     write_bytes: Option<usize>,
     /// When the tenant was last asked for.
     used: Mutex<Instant>,
+    /// How long it took to open.
+    opened_in: Duration,
+    /// Its load's account, held until the node has it among its tenants.
+    handover: Mutex<Option<Arc<Account>>>,
     limits: Arc<Limits>,
     /// The restore running here, if any.
     running: Mutex<Option<Running>>,
@@ -1225,11 +1273,12 @@ impl Hold {
     /// counted for `why`; one stopped already is not, so what first stopped
     /// it is what it is counted as. A merge that no task of this hold runs,
     /// as a request's, past where a stop ends it, goes on: nothing here
-    /// stopped it. Only the first call does anything.
-    fn lose(&self, why: Lost) {
+    /// stopped it. Only the first call does anything, and says so by
+    /// returning true.
+    fn lose(&self, why: Lost) -> bool {
         let mut tasks = self.tasks.lock().expect("tasks lock");
         if self.lost.swap(true, Ordering::SeqCst) {
-            return;
+            return false;
         }
         if matches!(why, Lost::Lease) {
             self.lease_lost.store(true, Ordering::SeqCst);
@@ -1246,6 +1295,7 @@ impl Hold {
             }
         }
         tasks.iter().for_each(AbortHandle::abort);
+        true
     }
 
     /// Note the tenant's `writer` and queue of `commits` as it opens:
@@ -1787,7 +1837,32 @@ impl Tenant {
     /// else is writing. A batch naming a request answered lately is
     /// answered as it was, and not made again.
     pub async fn write(&self, batch: impl Into<Batch>) -> Result<Receipt> {
-        let batch = batch.into();
+        self.write_holding(batch.into(), None).await
+    }
+
+    /// As [`Self::write`], for a caller that holds the permit its body was
+    /// read under, if it took one. With none, one is taken here.
+    pub async fn write_holding(&self, batch: Batch, permit: Option<Permit>) -> Result<Receipt> {
+        // Held from here, before anything waits, until no part of the batch
+        // is held.
+        let mut permit = match (permit, &self.ledger) {
+            (Some(mut permit), _) => {
+                permit
+                    .parsed(&batch)
+                    .map_err(|refused| refused.error(&self.work.id))?;
+                Some(permit)
+            }
+            (None, Some(ledger)) => Some(
+                ledger
+                    .take(
+                        &self.work.id,
+                        batch.reckoned_bytes(),
+                        unflushed::adds_rows(&batch),
+                    )
+                    .map_err(|refused| refused.error(&self.work.id))?,
+            ),
+            (None, None) => None,
+        };
         // What is read of the tenant here is read on an async thread.
         self.partition().readable().await;
         // A request answered already is answered as it was: it costs
@@ -1897,6 +1972,16 @@ impl Tenant {
                 }
             }
         }
+        // The vectors the node makes are held twice beside the batch: as
+        // they are, and in the log.
+        if let Some(permit) = permit.as_mut() {
+            let made: usize = (wanted.iter())
+                .map(|(embedding, _)| embedding.dimensions as usize * 4 * 2)
+                .sum();
+            if let Err(refused) = permit.add(made, unflushed::adds_rows(&batch)) {
+                return Err(given_back(refused.error(&self.work.id)));
+            }
+        }
         let made = self.embedded(wanted).await;
         if waiting.is_some() {
             // Looked up again: the rows it corrected may have gone while its
@@ -1917,7 +2002,12 @@ impl Tenant {
         }
         let receipt = self
             .commits
-            .submit_holding(batch, made, coming.map(|coming| Box::new(coming) as _))
+            .submit_keeping(
+                batch,
+                made,
+                coming.map(|coming| Box::new(coming) as _),
+                permit.map(|permit| Arc::new(permit) as _),
+            )
             .await
             .map_err(|error| self.work.failed(error))?;
         // A delete by filter was let through as one write: every object
@@ -2754,7 +2844,8 @@ pub(crate) struct WriterOpening {
     /// Told by the task that announced the opening as it ends, and closed
     /// should that task end with nothing said, which reads as failed.
     outcome: Mutex<Option<watch::Receiver<Outcome>>>,
-    /// Why the last opening that failed did, for those that waited for it.
+    /// Why the last opening that failed did, or that its writer was given up
+    /// as it opened, for those that waited for it.
     failed: Mutex<Option<NodeError>>,
     /// The requests that wait for an opening, and would be told why it
     /// failed. Counted under the node's lock, while the entry is in its map.
@@ -2982,7 +3073,13 @@ struct Held {
     id: TenantId,
     kind: Kind,
     unused: Duration,
+    /// What it is held to the budget at: `reckoned` and its charge.
     size: usize,
+    /// What it is reckoned to take, its charge left out.
+    reckoned: usize,
+    /// How long it must have gone unused before loads and charges may have it
+    /// let go.
+    keep_for: Duration,
     /// A copy warming opened that nobody has read.
     warmed: bool,
 }
@@ -3016,6 +3113,8 @@ struct Taken {
     kept_by: KeptBySweeps,
     /// About how many bytes what was taken out held.
     freed: usize,
+    /// And as it was reckoned, its charges left out.
+    freed_reckoned: usize,
     /// How many were taken out for being idle, and for the budget.
     idle: u64,
     for_budget: u64,
@@ -3057,6 +3156,7 @@ impl Taken {
         let tenant = tenant.clone();
         self.going.push(Going { tenant, building });
         self.freed += held.size;
+        self.freed_reckoned += held.reckoned;
         true
     }
 
@@ -3143,6 +3243,7 @@ impl Taken {
                 if same && Arc::strong_count(following) == 2 && Arc::strong_count(copy) == 2 {
                     open.drop_copy(&held.id);
                     self.freed += held.size;
+                    self.freed_reckoned += held.reckoned;
                     return true;
                 } else if same {
                     self.kept_by.count(KeptFor::Held);
@@ -3220,6 +3321,7 @@ struct Open {
 
 #[derive(Debug)]
 struct Inner {
+    ledger: Option<Arc<Ledger>>,
     /// Where the files of every backup of this node wait to be copied.
     copying: vellev_storage::backups::Places,
     /// What pruning backups remembers of their records.
@@ -3276,6 +3378,8 @@ struct Inner {
     /// The merge builds of every tenant this node writes for, taken in
     /// turns, at most [`MERGE_BUILDS`] at once.
     merge_builds: Arc<MergeBuilds>,
+    /// How far over the memory budget the last sweep left the node.
+    over_budget: AtomicU64,
     /// The loads under way on this node, and what they hold.
     loads: Arc<Loads>,
     /// What the last sweep found the node holding: see [`Node::census`].
@@ -3297,6 +3401,8 @@ struct Inner {
     sweep_on_time: AtomicBool,
     /// Where a test holds each sweep as it is about to take tenants out.
     sweep_hold: Mutex<Option<Arc<SweepHold>>>,
+    /// Where a test holds each opening once its load has ended.
+    publish_hold: Mutex<Option<Arc<SweepHold>>>,
     /// Set as the node shuts down: from then on it renews no hold.
     renewals_stopped: Arc<AtomicBool>,
     /// The task that backs tenants up of the node's own accord, while there
@@ -3549,7 +3655,8 @@ pub struct Holding {
 }
 
 /// Where a test holds each sweep as it is about to take tenants out (see
-/// [`Node::holding_sweeps`]).
+/// [`Node::holding_sweeps`]), or each opening as its load has ended (see
+/// [`Node::holding_publishing`]).
 #[derive(Debug, Default)]
 #[doc(hidden)]
 pub struct SweepHold {
@@ -3559,12 +3666,12 @@ pub struct SweepHold {
 }
 
 impl SweepHold {
-    /// How many sweeps have reached the hold.
+    /// How many sweeps, or openings, have reached the hold.
     pub fn reached(&self) -> u64 {
         self.reached.load(Ordering::SeqCst)
     }
 
-    /// Let every sweep held, and every one to come, go on.
+    /// Let every sweep or opening held, and every one to come, go on.
     pub fn release(&self) {
         self.released.store(true, Ordering::SeqCst);
         self.release.notify_waiters();
@@ -3582,8 +3689,8 @@ impl SweepHold {
     }
 }
 
-/// What a sweep found the node holding as it began, which is what it
-/// held to the memory budget: published by every sweep, so that reading
+/// What a sweep found the node holding as it began, each tenant as it was
+/// counted against the memory budget: published by every sweep, so that reading
 /// it holds no tenant. A sweep lets a tenant go only if nothing else holds
 /// it, so whatever held the tenants to read them would keep them. What is
 /// not the sweep's own decision (what waits for a flush, the segments) is
@@ -3738,12 +3845,14 @@ impl Node {
             replays_without_lots: Default::default(),
             flushing: Arc::default(),
             opens: Arc::default(),
+            ledger: settings.waiting_bytes.and_then(Ledger::new),
             unflushed: unflushed::Unflushed::new(
                 settings.unflushed_bytes,
                 settings.hard_line.clone(),
             ),
             warm: warm::Warm::default(),
             merge_builds: merge_builds(&settings),
+            over_budget: AtomicU64::new(0),
             loads: Arc::default(),
             census: Mutex::default(),
             sweeping: Arc::new(tokio::sync::Mutex::new(())),
@@ -3753,6 +3862,7 @@ impl Node {
             sweep_queued: AtomicBool::new(false),
             sweep_on_time: AtomicBool::new(false),
             sweep_hold: Mutex::default(),
+            publish_hold: Mutex::default(),
             renewals_stopped: Arc::default(),
             backing: Mutex::default(),
             backing_stopped: Arc::default(),
@@ -3887,11 +3997,16 @@ impl Node {
     /// About how many bytes the tenants and copies this node holds, and what
     /// it keeps of backup records between passes (DW-1005), take in memory
     /// together, as of now. Read under the node's own lock and
-    /// holding no tenant, as warming asks it before each copy it opens: a
-    /// sweep lets go only what nothing else holds, so asking must never
-    /// hold one. Each is a read of what its state counts as it changes.
+    /// holding no tenant: a sweep lets go only what nothing else holds, so
+    /// asking must never hold one. Each is a read of what its state counts as it changes.
     pub fn resident(&self) -> usize {
         self.0.resident()
+    }
+
+    /// How many bytes over its memory budget the last sweep left the node,
+    /// with nothing more it would let go: 0 within it.
+    pub fn over_budget(&self) -> u64 {
+        self.0.over_budget.load(Ordering::Relaxed)
     }
 
     /// What the loads under way hold (node memory note, M6b). None where the
@@ -3920,6 +4035,16 @@ impl Node {
     pub fn holding_sweeps(&self) -> Arc<SweepHold> {
         let hold = Arc::new(SweepHold::default());
         *self.0.sweep_hold.lock().expect("sweep hold lock") = Some(hold.clone());
+        hold
+    }
+
+    /// Hold each writer's opening from now on, its load ended and its tenant
+    /// not yet published, until what is given back is released: for tests
+    /// that the load is counted meanwhile.
+    #[doc(hidden)]
+    pub fn holding_publishing(&self) -> Arc<SweepHold> {
+        let hold = Arc::new(SweepHold::default());
+        *self.0.publish_hold.lock().expect("publish hold lock") = Some(hold.clone());
         hold
     }
 
@@ -3959,10 +4084,13 @@ impl Node {
         *self.0.kept_by_sweeps.lock().expect("kept by sweeps lock")
     }
 
-    /// What the last sweep found this node holding, as it began: what it
-    /// held to the memory budget. Read without holding any tenant, so that
-    /// reading it, as /metrics does, never keeps a tenant from being let
-    /// go. All zero until the first sweep.
+    /// What the last sweep found this node holding, as it began: each tenant
+    /// as the memory budget counts it, from its rows' sizes, put right by
+    /// what its load took. The loads under way, abandoned merges and what is
+    /// kept of backup records, which the budget is also held to, are not in
+    /// it. Read without holding any tenant, so that reading it, as /metrics
+    /// does, never keeps a tenant from being let go. All zero until the first
+    /// sweep.
     pub fn census(&self) -> Census {
         *self.0.census.lock().expect("census lock")
     }
@@ -4089,6 +4217,17 @@ impl Node {
     #[doc(hidden)]
     pub fn merge_builds(&self) -> &Arc<MergeBuilds> {
         &self.0.merge_builds
+    }
+
+    /// The count of what writes waiting for their commit hold, unless
+    /// [`Settings::waiting_bytes`] sets no bound.
+    pub fn ledger(&self) -> Option<&Arc<Ledger>> {
+        self.0.ledger.as_ref()
+    }
+
+    /// See [`Settings::least_body_speed`].
+    pub fn least_body_speed(&self) -> usize {
+        self.0.settings.least_body_speed
     }
 
     /// Whether this node serves `tenant`: see [`Settings::served`].
@@ -4400,6 +4539,10 @@ impl Node {
         }
         // Opening a lost tenant replays nothing, and marks nothing.
         let opened = self.0.opening(tenant, true, &mut None).await;
+        // Never among the tenants: its account is let go of here.
+        if let Ok(tenant) = &opened {
+            tenant.handover.lock().expect("handover lock").take();
+        }
         if opened.is_err() {
             self.0.opened().lost.remove(tenant);
         }
@@ -4476,9 +4619,10 @@ impl Node {
     /// The tenant, opened if this is the first call for it or its writer
     /// was lost. Callers arriving together share one opening, which runs
     /// to its end even if they all stop waiting for it, and fails them all
-    /// if it fails: only a caller arriving after it ends starts another. A
-    /// tenant the node does not serve is refused before anything is kept for
-    /// it or its lease is asked for.
+    /// if it fails, or if the tenant is dropped as it opens: only a caller
+    /// arriving after it ends, or after the drop, starts another. A tenant
+    /// the node does not serve is refused before anything is kept for it or
+    /// its lease is asked for.
     pub async fn tenant(&self, tenant: &TenantId) -> Result<Arc<Tenant>> {
         self.0.served(tenant)?;
         let (opening, tell, followed) = {
@@ -4542,17 +4686,12 @@ impl Node {
             // The mark the opening makes is kept until the writer is set,
             // so that no read finds neither.
             let mut replaying = None;
-            let (inner, of, mark) = (&*node.0, &id, &mut replaying);
+            let (opener, of, at, mark) = (&node, &id, &shared, &mut replaying);
             let opened = shared
-                .get_or_try_init(move || inner.opening(of, false, mark))
+                .get_or_try_init(move || opener.opening_while_listed(of, at, mark))
                 .await;
             let opened = match opened.cloned() {
-                Ok(held) => {
-                    node.0.opened().drop_copy(&id);
-                    held.touch();
-                    node.bound();
-                    Ok(held)
-                }
+                Ok(held) => node.listed_or_given_up(&id, &shared, held).await,
                 Err(error) => {
                     let followed = {
                         let mut open = node.0.opened();
@@ -4595,6 +4734,90 @@ impl Node {
         }
     }
 
+    /// Open `tenant` for the entry `shared`, unless it has left the map since
+    /// it was made, as by a drop: what it opened would be given up, and its
+    /// lease could fence a newer writer. One that leaves after this look,
+    /// before the lease is taken, can still do that: the newer writer's next
+    /// commit or renewal is refused, and the tenant is opened again.
+    async fn opening_while_listed(
+        &self,
+        tenant: &TenantId,
+        shared: &Opening,
+        replaying: &mut Option<reading::Replaying>,
+    ) -> Result<Arc<Tenant>> {
+        {
+            let open = self.0.opened();
+            let listed = open.tenants.get(tenant);
+            if !listed.is_some_and(|listed| Arc::ptr_eq(listed, shared)) {
+                return Err(match open.stopped {
+                    true => NodeError::Stopped,
+                    false => NodeError::Lost(tenant.clone()),
+                });
+            }
+        }
+        self.0.opening(tenant, false, replaying).await
+    }
+
+    /// `held`, which the opening of `shared` has just made, if the node still
+    /// lists that entry. One that left the map meanwhile has a writer no call
+    /// would find: it is given up, and all who asked are told so.
+    async fn listed_or_given_up(
+        &self,
+        tenant: &TenantId,
+        shared: &Opening,
+        held: Arc<Tenant>,
+    ) -> Result<Arc<Tenant>> {
+        let given_up = {
+            let open = self.0.opened();
+            let listed = open.tenants.get(tenant);
+            if listed.is_some_and(|listed| Arc::ptr_eq(listed, shared)) {
+                None
+            } else {
+                // A node shutting down empties the map, and gives up itself
+                // what it takes out of it. An entry that left the map before
+                // that, as by a drop, it does not take: no release is sent
+                // here for that lease, which runs out unless whatever took
+                // the entry out released it.
+                let (refused, kept, why) = match open.stopped {
+                    true => (NodeError::Stopped, NodeError::Stopped, Lost::Shutdown),
+                    false => (
+                        NodeError::Lost(tenant.clone()),
+                        NodeError::Lost(tenant.clone()),
+                        Lost::Dropped,
+                    ),
+                };
+                // Before those that wait are told, who would otherwise take
+                // the writer from the entry.
+                *shared.failed.lock().expect("failed lock") = Some(kept);
+                // The lease is given back only by the call that ends the
+                // hold: what ended it before saw to the lease, or left it to
+                // run out.
+                let ours = held.work.hold.lose(why);
+                // Counted: the hold was ended here, and not as a lost lease.
+                let released = (ours && !open.stopped).then(|| {
+                    let lease = held.work.writer.lease().clone();
+                    self.0.release_awaited(lease, true)
+                });
+                Some((refused, released))
+            }
+        };
+        if let Some((refused, released)) = given_up {
+            // The tenant stays in memory until the release is answered, or
+            // given up on as any is.
+            if let Some(released) = released {
+                let _ = released.await;
+            }
+            return Err(refused);
+        }
+        // Among the tenants now, where a sweep counts it: its
+        // load's account is let go of before a sweep is asked for.
+        held.handover.lock().expect("handover lock").take();
+        self.0.opened().drop_copy(tenant);
+        held.touch();
+        self.bound();
+        Ok(held)
+    }
+
     /// Wait, as long as an opener would, for the opening of `tenant` that
     /// another request started, and be told what it came to.
     async fn followed(
@@ -4615,15 +4838,16 @@ impl Node {
         if ended.is_err() {
             return Err(NodeError::Lost(tenant.clone()));
         }
-        if let Some(held) = opening.get() {
-            held.touch();
-            return Ok(held.clone());
-        }
+        // Looked at first: a writer given up as it opened is in the entry.
         let failed = opening.failed.lock().expect("failed lock");
-        Err(match failed.as_ref() {
-            Some(error) => error.again(tenant),
-            None => NodeError::Lost(tenant.clone()),
-        })
+        if let Some(error) = failed.as_ref() {
+            return Err(error.again(tenant));
+        }
+        let held = opening
+            .get()
+            .ok_or_else(|| NodeError::Lost(tenant.clone()))?;
+        held.touch();
+        Ok(held.clone())
     }
 
     /// How many replays built no lots, as nodes died building those of the
@@ -4978,7 +5202,13 @@ impl Inner {
     /// [`Settings::tenant_idle`], and of the least recently used beyond
     /// [`Settings::memory`]; for a tenant written for, flush what it holds
     /// in memory, so that whoever opens it next need not read its log, and
-    /// release its lease. None used within [`RESIDENT_AT_LEAST`] is let go,
+    /// release its lease. The budget is over by either of two figures: what
+    /// the tenants' rows are reckoned at, and what their loads took with the
+    /// loads under way, each with abandoned merges. What the rows alone put
+    /// over lets go as above; what only the second does lets go none used
+    /// within [`Settings::churn_window`] or ten times its open's time, nor
+    /// the one used last, copies warming opened that nobody has read aside.
+    /// None used within [`RESIDENT_AT_LEAST`] is let go,
     /// so that tenants in use are not opened over and over, and none a
     /// request holds or is opening.
     ///
@@ -4999,6 +5229,10 @@ impl Inner {
     async fn sweep(&self) {
         self.sweeps_begun.fetch_add(1, Ordering::Relaxed);
         *self.last_swept.lock().expect("last swept lock") = Some(Instant::now());
+        // Before what is held: a load ending meanwhile is then in both, and
+        // counts twice for this sweep, which can then let go what one count
+        // would have kept.
+        let loading = self.loads.loading().unwrap_or(0);
         let held = self.held_now();
         *self.census.lock().expect("census lock") = Census {
             swept_at: Some(Instant::now()),
@@ -5006,21 +5240,28 @@ impl Inner {
         };
         let (idle, recent) = (self.settings.tenant_idle, RESIDENT_AT_LEAST);
         let abandoned = self.merge_builds.abandoned();
-        let mut total = held.iter().map(|held| held.size).sum::<usize>() + abandoned;
-        // What is remembered of backup records counts too, and goes before
-        // any tenant does.
+        // What is reckoned to be held, and beyond it what the tenants' loads
+        // took and what the loads under way hold (node memory note, M6b).
+        let mut reckoned = held.iter().map(|held| held.reckoned).sum::<usize>() + abandoned;
+        let loading = usize::try_from(loading).unwrap_or(usize::MAX);
+        let total = held.iter().map(|held| held.size).sum::<usize>() + abandoned;
+        let mut total = total.saturating_add(loading);
+        // What is remembered of backup records counts too, in both, and goes
+        // before any tenant does.
         let remembered = self.summaries.bytes();
         if self
             .settings
             .memory
-            .is_some_and(|budget| total.saturating_add(remembered) > budget)
+            .is_some_and(|budget| total.max(reckoned).saturating_add(remembered) > budget)
         {
             self.summaries.drop_all();
         } else {
-            total += remembered;
+            total = total.saturating_add(remembered);
+            reckoned += remembered;
         }
         // Within the budget, no tenant in use need be spared any longer.
-        if self.settings.memory.is_none_or(|budget| total <= budget) {
+        let within = |budget: usize| total <= budget && reckoned <= budget;
+        if self.settings.memory.is_none_or(within) {
             for held in held.iter().filter(|held| held.unused < idle) {
                 if let Kind::Writer(_, tenant) = &held.kind {
                     tenant.work.end_spare();
@@ -5048,7 +5289,10 @@ impl Inner {
         if let Some(hold) = hold {
             hold.reached_here().await;
         }
-        let taken = self.taken_out(&idle, &older, total);
+        // A copy warming opened that nobody has read was not used.
+        let used = held.iter().filter(|held| !held.warmed);
+        let latest = used.map(|held| held.unused).min();
+        let taken = self.taken_out(&idle, &older, total, reckoned, latest);
         self.kept_by_sweeps
             .lock()
             .expect("kept by sweeps lock")
@@ -5059,15 +5303,22 @@ impl Inner {
             .fetch_add(taken.for_budget, Ordering::Relaxed);
         if let Some(budget) = self.settings.memory {
             // Only what was taken out comes off: what something else held
-            // is held still.
-            let left = total - taken.freed;
-            if left > budget {
+            // is held still. Over by either figure is over: what opening took
+            // may have put the total under what is reckoned.
+            let reckoned_left = reckoned.saturating_sub(taken.freed_reckoned);
+            let left = total.saturating_sub(taken.freed).max(reckoned_left);
+            let over = left.saturating_sub(budget);
+            let before = self.over_budget.swap(over as u64, Ordering::Relaxed);
+            // Over by charges and loads alone, tenants are kept on purpose,
+            // and it is said once, not at every sweep.
+            let by_reckoning = reckoned_left > budget;
+            if left > budget && (by_reckoning || before == 0) {
                 tracing::warn!(
                     budget,
                     held = left,
                     abandoned,
                     spared = self.spared_bytes(),
-                    "over the memory budget with nothing more that can be let go now"
+                    "over the memory budget with nothing more that will be let go now"
                 );
             }
         }
@@ -5211,7 +5462,7 @@ impl Inner {
         (self.opened().tenants.values())
             .filter_map(|opening| opening.get())
             .filter(|tenant| tenant.work.spared_since().is_some())
-            .map(|tenant| tenant.figures().resident)
+            .map(|tenant| tenant.figures().counted())
             .sum()
     }
 
@@ -5223,13 +5474,41 @@ impl Inner {
         let open = self.opened();
         let writers: usize = (open.tenants.values())
             .filter_map(|opening| opening.get())
-            .map(|tenant| tenant.figures().resident)
+            .map(|tenant| tenant.figures().counted())
             .sum();
         let copies: usize = (open.followers.values())
             .filter_map(|following| following.get())
             .map(|copy| copy.resident())
             .sum();
         writers + copies + self.summaries.bytes()
+    }
+
+    /// The larger of the two figures a sweep lets go by, as they stand: what
+    /// the tenants and copies held are counted at, with the loads under way,
+    /// and what their rows are reckoned at, each with abandoned merges and
+    /// what is kept of backup records. Warming stops by either.
+    fn held_by_either(&self) -> usize {
+        // Before what is held: a load ending meanwhile is then in both.
+        let loading = self.loads.loading().unwrap_or(0);
+        let open = self.opened();
+        let writers = (open.tenants.values())
+            .filter_map(|opening| opening.get())
+            .map(|tenant| tenant.figures());
+        let copies = (open.followers.values())
+            .filter_map(|following| following.get())
+            .map(|copy| copy.figures());
+        let (counted, reckoned) = writers
+            .chain(copies)
+            .fold((0, 0), |(counted, reckoned), held| {
+                (counted + held.counted(), reckoned + held.resident)
+            });
+        let loading = usize::try_from(loading).unwrap_or(usize::MAX);
+        let abandoned = self.merge_builds.abandoned();
+        counted
+            .saturating_add(loading)
+            .max(reckoned)
+            .saturating_add(abandoned)
+            .saturating_add(self.summaries.bytes())
     }
 
     /// Call `f` with each tenant written for, under the node's lock and
@@ -5259,15 +5538,27 @@ impl Inner {
         };
         held.into_iter()
             .map(|(id, kind)| {
-                let (unused, size, warmed) = match &kind {
-                    Kind::Writer(_, tenant) => (tenant.idle(), tenant.figures().resident, false),
-                    Kind::Copy(_, copy) => (copy.idle(), copy.resident(), copy.warmed().is_some()),
+                let (unused, figures, opened_in, warmed) = match &kind {
+                    Kind::Writer(_, tenant) => {
+                        (tenant.idle(), tenant.figures(), tenant.opened_in, false)
+                    }
+                    Kind::Copy(_, copy) => (
+                        copy.idle(),
+                        copy.figures(),
+                        copy.opened_in,
+                        copy.warmed().is_some(),
+                    ),
                 };
+                // Kept from what only loads and charges would push out, the
+                // longer the dearer it is to open again.
+                let keep_for = (self.settings.churn_window).max(opened_in.saturating_mul(10));
                 Held {
                     id,
                     kind,
                     unused,
-                    size,
+                    size: figures.counted(),
+                    reckoned: figures.resident,
+                    keep_for,
                     warmed,
                 }
             })
@@ -5311,11 +5602,19 @@ impl Inner {
     }
 
     /// Take out of what the node holds each of `idle`, and then, while what
-    /// is left of `total` is over the budget, each of `older` in turn: each
-    /// only if [`Taken::take`] finds it free to go. Those something else
+    /// is left of `total` or of `reckoned` is over the budget, each of `older`
+    /// in turn, passing over, where only `total` is, one used of late or
+    /// `latest` unless it is a warmed copy nobody has read: each only if [`Taken::take`] finds it free to go. Those something else
     /// holds are kept, and the next is tried, so that what can go goes
     /// first.
-    fn taken_out(&self, idle: &[&Held], older: &[&Held], total: usize) -> Taken {
+    fn taken_out(
+        &self,
+        idle: &[&Held],
+        older: &[&Held],
+        total: usize,
+        reckoned: usize,
+        latest: Option<Duration>,
+    ) -> Taken {
         let mut open = self.opened();
         let mut taken = Taken {
             spared_at_most: self.settings.spared_at_most,
@@ -5326,8 +5625,18 @@ impl Inner {
         }
         if let Some(budget) = self.settings.memory {
             for held in older {
-                if total - taken.freed <= budget {
-                    break;
+                // What the reckoning alone would let go is let go. What only
+                // charges and loads push over lets go no tenant used of late,
+                // and never the one used last.
+                if reckoned.saturating_sub(taken.freed_reckoned) <= budget {
+                    if total.saturating_sub(taken.freed) <= budget {
+                        break;
+                    }
+                    // A copy warming opened that nobody has read was not used.
+                    let used_of_late = held.unused < held.keep_for || Some(held.unused) == latest;
+                    if !held.warmed && used_of_late {
+                        continue;
+                    }
                 }
                 taken.take(&mut open, held, true);
             }
@@ -5505,14 +5814,20 @@ impl Inner {
                     .map(set),
             }
         };
+        let begun = Instant::now();
         let load = self.loads.of(|| Box::pin(opening));
-        let opened = match self.watched(tenant, &hold, &admission, load).await {
-            Ok(opened) => opened,
+        let (opened, account) = match self.watched(tenant, &hold, &admission, load).await {
+            Ok(ended) => ended,
             Err(error) => {
                 self.release(&lease, !hold.lease_was_lost()).await;
                 return Err(error);
             }
         };
+        let opened_in = begun.elapsed();
+        let hold_publishing = self.publish_hold.lock().expect("publish hold lock").clone();
+        if let Some(hold) = hold_publishing {
+            hold.reached_here().await;
+        }
         let still_held =
             !hold.is_lost() && Instant::now() < *deadline.lock().expect("deadline lock");
         let writer = match opened {
@@ -5587,9 +5902,12 @@ impl Inner {
             embedders: self.embedders.clone(),
             backlog_rows: self.settings.backlog(),
             unflushed: self.unflushed.clone(),
+            ledger: self.ledger.clone(),
             capacity: self.settings.tenant_capacity,
             write_bytes: self.settings.write_bytes,
             used: Mutex::new(Instant::now()),
+            opened_in,
+            handover: Mutex::new(account),
             limits: self.limits.clone(),
             running: Mutex::default(),
         }))
@@ -6244,5 +6562,75 @@ mod merge_settings {
     fn no_builds_at_once_is_refused() {
         let wrong = set(Some(1_000_000_000), Some(0)).check();
         assert!(matches!(wrong, Err(NodeError::Settings(_))), "{wrong:?}");
+    }
+}
+
+#[cfg(test)]
+mod given_up_as_opened {
+    use super::*;
+
+    /// A node, and a writer of `acme` opened on an entry it does not list.
+    async fn unlisted() -> (Node, TenantId, Opening, Arc<Tenant>) {
+        let store = object_store::memory::InMemory::new();
+        let node = Node::new(
+            Arc::new(vellev_storage::coordinator::MemoryCoordinator::default()),
+            Arc::new(vellev_storage::blobs::ObjectBlobs::new(Arc::new(store))),
+            Arc::new(Embedders::new(Default::default())),
+            Settings {
+                warm: None,
+                ..Settings::new(NodeId::generate("node"))
+            },
+        );
+        let id = TenantId::new("acme").unwrap();
+        node.create_tenant(&id).await.unwrap();
+        let writer = node.0.opening(&id, false, &mut None).await.unwrap();
+        (node, id, Opening::default(), writer)
+    }
+
+    /// A node shutting down that no longer has the entry, as after a drop,
+    /// refuses the writer and sends no release: the shutdown did not take
+    /// the entry either, so the lease is left to run out (DW-1058).
+    #[tokio::test]
+    async fn a_writer_of_an_unlisted_entry_of_a_stopping_node_is_refused() {
+        let (node, id, entry, writer) = unlisted().await;
+        node.0.opened().stopped = true;
+
+        let refused = node.listed_or_given_up(&id, &entry, writer.clone()).await;
+
+        let refused = refused.expect_err("a stopping node handed the writer out");
+        assert!(matches!(refused, NodeError::Stopped), "{refused:?}");
+        assert!(!writer.held(), "the hold was kept");
+        assert_eq!(node.leases().released, 0);
+    }
+
+    /// The lease of a writer given up as it opened is let go at the
+    /// coordinator, not only counted so (DW-1058).
+    #[tokio::test]
+    async fn the_lease_of_a_writer_given_up_as_it_opened_is_freed() {
+        let (node, id, entry, writer) = unlisted().await;
+        let ours = Some(node.0.settings.node.clone());
+        assert_eq!(node.0.coordinator.holder(&key(&id)).await.unwrap(), ours);
+
+        let refused = node.listed_or_given_up(&id, &entry, writer).await;
+
+        let refused = refused.expect_err("an unlisted writer was handed out");
+        assert!(matches!(refused, NodeError::Lost(_)), "{refused:?}");
+        assert_eq!(node.0.coordinator.holder(&key(&id)).await.unwrap(), None);
+        assert_eq!(node.leases().released, 1);
+    }
+
+    /// A writer another call gave up first, as for a model the node cannot
+    /// run, has its lease counted as given back once (DW-1058).
+    #[tokio::test]
+    async fn a_writer_given_up_already_is_not_released_again() {
+        let (node, id, entry, writer) = unlisted().await;
+        assert!(writer.work.hold.lose(Lost::LetGo));
+        node.0.release(writer.work.writer.lease(), true).await;
+
+        let refused = node.listed_or_given_up(&id, &entry, writer.clone()).await;
+
+        let refused = refused.expect_err("an unlisted writer was handed out");
+        assert!(matches!(refused, NodeError::Lost(_)), "{refused:?}");
+        assert_eq!(node.leases().released, 1);
     }
 }
