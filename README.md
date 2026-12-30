@@ -530,7 +530,8 @@ held are counted apart: as many writes already wait for their vectors to be
 made as may (`vellev_writes_held_for_vectors_total`), and rows that cannot be
 flushed, their tenant's flushes failing or its hold out, holding as much as
 they may (`vellev_writes_held_for_unflushable_total`). Deletes and changes to collections,
-which add no rows, are not refused for memory. **This does not bound the node's
+which add no rows, are refused for neither of these, nor at the memory line;
+the bound on waiting writes below can refuse them. **This does not bound the node's
 memory: large writes can still get it killed, even one sender at a time.**
 In tests on 2 GiB, 20
 requests of about 30 MiB at once killed the node, and so did one sender of
@@ -556,12 +557,40 @@ requests of about 30 MiB at once killed the node, and so did one sender of
   however high the bound is set, and is refused the same way past it, with
   that as its `limit`: it is kept in one log, which a restart holds whole. A
   write taken by a node with more memory may not open on a smaller one. This
-  refuses writes that earlier releases took. A
-  retry of a write already taken gets its first answer. The importer makes a
-  refused page an object at a time, which is slow if every page is over the
-  bound: lower `--page` or `--batch-bytes` then. The client's `store_all` does not split
-  again, so lower its batch on a small container. One object over the bound
-  by itself needs a node with more memory.
+  refuses writes that earlier releases took. A retry of a write already
+  taken gets its first answer, once there is room for it under the bound on
+  waiting writes below: a 429 before that does not say whether the first try
+  was made. The importer makes a refused page an object at a time, which is
+  slow if every page is over the bound: lower `--page` or `--batch-bytes`
+  then. The client's `store_all` does not split again, so lower its batch on
+  a small container. One object over the bound by itself needs a node with
+  more memory.
+- `VELLEV_WAITING_WRITES_MB` bounds what writes waiting for their commit
+  hold on the node, from before their bodies are read until no part of the
+  commit's work holds them; unset, it is a sixteenth of the smaller of the
+  cgroup's `memory.max` and the machine's memory (128 MiB on 2 GiB), or
+  128 MiB where neither can be read, and 0 is no bound. The node logs the
+  figure and where it came from as it starts. A write is counted as the
+  largest of its body, what its rows would take and what it holds parsed,
+  and vectors the node makes are added. One tenant holds a quarter of the
+  bound at most, but a write over the quarter is taken while its tenant holds
+  nothing else. A write over 256 KiB and within the quarter that names a
+  `Content-Length` and finds no room on the node for its body waits up to
+  ten seconds for it, in a line of 256 at the most (not again at a node it
+  is sent on to). Every other write there is no room for is refused at once,
+  with 429 and a `retry-after`, as is one that needs more room once its body
+  is read and finds none. So a busy node can refuse a write of 256 KiB or
+  less, or one of no stated length, each time it is sent. Over 256 KiB, send
+  a `Content-Length`. An eighth of the bound more is kept for requests of
+  256 KiB or less that add no rows, so that a full node still takes deletes.
+  One write that holds more than the whole bound is refused with 413
+  `too_large`: send it in smaller batches.
+- The body of any request but a query must arrive at
+  `VELLEV_LEAST_BODY_KIB_PER_SECOND` (256) or more while the node keeps that
+  bound: one that has taken longer than ten seconds and what has arrived of
+  it at this speed is refused with 408, and nothing of it is made. 0 for no
+  least speed. `vellev_write_bodies_being_read_bytes` is what of the bound
+  is held for bodies still arriving.
 - While anonymous memory is at or past ten points under the hard line (75%
   of `memory.max` by default) writes are refused while what a flush could
   free is a sixteenth of the bound (16 MiB at 2 GiB) or more, and it is
@@ -588,9 +617,10 @@ the process's measured memory. A write that would take it past is refused with
 507 `over_capacity` (`vellev_writes_over_capacity_total`), which sending again
 does not change: delete rows first, or give the node more memory. Neither
 this limit nor the one on one write refuses a write that only deletes (a
-tenant's backlog and rate limits still can). A write that both deletes and adds
-is judged by what it adds alone, with nothing taken off for what it deletes, so
-at the share it is refused whole, with 507 where nothing else would make room:
+tenant's backlog and rate limits, and the bound on waiting writes, still
+can). A write that both deletes and adds is judged by what it adds alone,
+with nothing taken off for what it deletes, so at the share it is refused
+whole, with 507 where nothing else would make room:
 send the deletes first, as a write of their own. A write that could not be made
 anyway, as one naming an object that is not there, is told so in place of 507 or
 413; refused with 429, it learns that once there is room. And a write that only

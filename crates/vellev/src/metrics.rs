@@ -1132,6 +1132,15 @@ impl Collector for Counted {
         let Some(node) = self.node.get() else {
             return Ok(());
         };
+        if let Some(ledger) = node.ledger() {
+            let held = gauge_of(ledger.held_for_bodies());
+            held.encode(encoder.encode_descriptor(
+                "write_bodies_being_read_bytes",
+                "Bytes of the bound on waiting writes held for bodies still being read. Much of the bound held so for long means writes arrive slowly",
+                None,
+                held.metric_type(),
+            )?)?;
+        }
         // As the last sweep found the node, which reading holds no tenant
         // for: a sweep lets go only what nothing else holds.
         let census = node.census();
