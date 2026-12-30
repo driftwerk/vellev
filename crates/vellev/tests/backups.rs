@@ -790,3 +790,28 @@ async fn an_over_large_body_is_too_large_as_on_any_route() {
     let (status, body) = served.call(Method::POST, BACKUPS, Some(large)).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
 }
+
+/// Starting shipping again on a node that does not ship is refused as a
+/// conflict, with what is wrong (DW-1285): over HTTP, through the client and
+/// on the command line.
+#[tokio::test]
+async fn starting_shipping_again_where_nothing_ships_is_a_conflict_over_http_the_client_and_the_command_line(
+) {
+    const RESTART: &str = "/v1/tenants/acme/backups/shipping-restart";
+    let served = Cluster::new().serve_backing_up_to(memory()).await;
+    served.with_notes(supplied()).await;
+    served.ok(Method::PUT, &object(1), Some(titled(1))).await;
+
+    let (status, body) = served.post(RESTART, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("does not ship"), "{body}");
+
+    let client = vellev_client::Client::connect(&[&served.url], KEY, Default::default()).unwrap();
+    let acme = client.tenant(&vellev_core::TenantId::new("acme").unwrap());
+    let refused = acme.restart_shipping().await.unwrap_err();
+    assert_eq!(refused.code(), Some(vellev_api::Code::Conflict));
+    assert!(refused.to_string().contains("does not ship"), "{refused}");
+
+    let refused = command(&served, &["shipping-restart"]).await.unwrap_err();
+    assert!(refused.contains("does not ship"), "{refused}");
+}
