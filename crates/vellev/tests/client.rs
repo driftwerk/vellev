@@ -3700,3 +3700,93 @@ async fn a_wait_for_a_permit_comes_off_the_time_to_send_a_write_on() {
         "{took:?}, {since_room:?} of it with room"
     );
 }
+
+/// What the cluster's store holds of `acme`.
+async fn kept_of_acme(cluster: &Cluster) -> Vec<vellev_storage::blobs::Listed> {
+    let mut listed = cluster.blobs().list("acme/").await.unwrap();
+    listed.sort_by(|one, other| one.key.cmp(&other.key));
+    listed
+}
+
+/// Two writes share an open of their tenant, which is dropped before the
+/// open ends, so the writer it makes is given up. Each keeps its permit
+/// while that writer's release is unanswered, and is then refused, not made,
+/// and gives its permit back.
+#[tokio::test]
+async fn a_write_whose_writer_is_given_up_as_it_opens_gives_its_permit_back() {
+    let cluster = Cluster::new();
+    let first = cluster.serve().await;
+    first.with_notes(supplied()).await;
+    first.stop().await;
+
+    let holding = Holding::to(&cluster);
+    let releasing = releasing::Releasing::to(&cluster);
+    let node = cluster
+        .through(holding.clone())
+        .coordinated_through(releasing.clone())
+        .serve_unstarted_with(|settings| vellev_node::Settings {
+            waiting_bytes: Some(1 << 20),
+            // The release stays held for as long as the test holds it.
+            release_within: Duration::from_secs(60),
+            ..settings
+        })
+        .await;
+    let acme = tenant("acme");
+    let ledger = node.node.ledger().unwrap();
+    let before = kept_of_acme(&cluster).await;
+
+    holding.fetches.arm("acme/");
+    // Padded past what the write is reckoned to hold, so that its permit is
+    // for its stated length.
+    let lengths = [16 * 1024, 32 * 1024];
+    let writes = [(1, lengths[0]), (2, lengths[1])].map(|(n, length)| {
+        let url = format!("{}{}", node.url, object(n));
+        let mut body = stored().to_string();
+        body.push_str(&" ".repeat(length - body.len()));
+        tokio::spawn(async move {
+            let request = patient()
+                .put(url)
+                .bearer_auth(KEY)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body);
+            let response = request.send().await.expect("the node answers");
+            let status = response.status();
+            (status, response.json::<Value>().await.unwrap())
+        })
+    });
+    let both: usize = lengths.iter().sum();
+    holding.fetches.held().await;
+    // The open sizes its backlog before it marks its replay: those reads are
+    // let go, and the replay's is the one held.
+    while node.node.replay_marks() == 0 {
+        holding.fetches.arm("acme/");
+        holding.fetches.release();
+        holding.fetches.held().await;
+    }
+    // On this one thread, a write that holds its permit has also gone on to
+    // wait for the open.
+    until("both writes hold their permits", || {
+        ledger.held_by(&acme) == both
+    })
+    .await;
+    assert_eq!(node.node.replay_marks(), 1);
+
+    releasing.releases.arm("acme");
+    assert!(node.node.drop_tenant(&acme).await.unwrap());
+    holding.fetches.release();
+    releasing.releases.held().await;
+    assert_eq!(ledger.held_by(&acme), both);
+    assert!(writes.iter().all(|write| !write.is_finished()));
+
+    releasing.releases.release();
+    for write in writes {
+        let (status, body) = tokio::time::timeout(Duration::from_secs(30), write)
+            .await
+            .expect("the write is answered")
+            .unwrap();
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(code(&body), "not_found", "{body}");
+    }
+    assert_eq!(kept_of_acme(&cluster).await, before, "nothing was written");
+    assert_eq!(node.node.ledger().unwrap().held(), (0, 0));
+}
