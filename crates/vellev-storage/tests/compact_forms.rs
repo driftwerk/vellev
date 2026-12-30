@@ -2,40 +2,39 @@
 //! text compactly qualifies, converting today's index or building directly,
 //! and how large a resting node each could bear. All figures are MiB.
 //!
-//! Every rule below was fixed before any run.
+//! A CHECK WAS REMOVED AFTER IT FAILED, on Kingsley's decision: the run
+//! before this one had also to find today's median reload peak near that of
+//! run 52407949105, and failed it. These rules, the independent reviewer's,
+//! were fixed after that run and before this one. It is one run, and nothing
+//! from run 52412791855 is used.
 //!
-//! The run counts only if today's arm rests (median) within 1 of 304.0 at 5
-//! segments and 332.3 at 11, and its median reload peak is within 10 of 418.4
-//! at 5 and within 15 of 388.2 at 11.
+//! The run counts only if every round completes, all built-in checks hold,
+//! and today's arm rests (median) within 1 of 304.0 at 5 segments and 332.3
+//! at 11. Anything else does not count: no verdict, and no further run
+//! without a new decision. Today's peak is printed, with no range.
+//!
+//! Each layout is reloaded in 18 rounds: all six orders of the three forms,
+//! three times each.
 //!
 //! For each way and layout:
 //! - T, text saved at rest, and R, rows saved at rest, weighed here;
-//! - D, today's median reload peak less this way's, with its sign;
-//! - for each reload, the highest of (peak at a stage less the rows saving of
-//!   the rows decoded by then); K, the way's median peak less the median of
-//!   those;
-//! - saving = 1.7 T + 2 R + K + D (1.4 T is printed beside it);
-//! - the largest S it bears = 1741 - 100 - 50 - today's median peak + saving.
+//! - for each reload, its adjusted peak: the highest of (peak at a stage less
+//!   the rows saving of the rows decoded by then);
+//! - for each round, G = today's peak less that way's adjusted peak;
+//! - the largest S it bears = 1591 + 1.7 T + 2 R less the larger of (a) the
+//!   median adjusted peak and (b) the reference peak less the median G, the
+//!   reference being 418.4 at 5 segments and 388.2 at 11, from run
+//!   52407949105 (1.4 T is printed beside it).
 //!
-//! A way qualifies only if all hold:
+//! A way qualifies only if all hold, and fails otherwise:
 //! 1. it bears 1446 at 5 segments and 1418 at 11, clear of its band;
-//! 2. the band is half the range of its six peaks; inside it, either side, is
-//!    undecided, settled by one unchanged repeat, pooled, keeping the first
-//!    band; still inside counts as not clearing;
+//! 2. the band is half the range of its 18 peaks; a result inside it fails;
 //! 3. its time per segment, all its work, is at most 10% over today's;
-//! 4. a load is at most 5% slower; above 15% fails; 5 to 15% is undecided,
-//!    settled by the same repeat; still over 5% pooled fails;
+//! 4. at both layouts the median of its load ratios, each reload against
+//!    today's of the same round, is at most 1.05;
 //! 5. both ways give the same lookups and finished size, and every word the
 //!    same rows, frequencies and lengths as today's form, in the weighed
 //!    text and in a small case of two properties.
-//!
-//! How the repeat is judged: a load's time is the median of 12 ratios, each
-//! reload against today's reload of the same round, so that seconds from two
-//! machines are never mixed (in one run, the median of its 6). The repeat
-//! must pass the validity check too; if it does not, undecided counts as not
-//! clearing. Every round's ratio is printed, to be pooled.
-//!
-//! This test starts no repeat: it says what is undecided.
 //!
 //! One real merge of a whole customer for each way is measured against its
 //! estimate. Reported only: it picks no way.
@@ -116,6 +115,16 @@ static COUNTING: Counting = Counting;
 const DIMENSIONS: usize = 768;
 const CUSTOMER: usize = 93_500;
 const ROUNDS: usize = 6;
+const RELOAD_ROUNDS: usize = 18;
+/// All six orders of the three forms, taken in turn: each three times.
+const ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
 const WAYS: [Way; 3] = [Way::Today, Way::Convert, Way::Direct];
 /// As `ROWS_IN_BLOCK`, which the estimate counts tokens by.
 const EVERY: usize = 1_024;
@@ -634,13 +643,6 @@ async fn reload(store: &Store, way: Way, segments: usize, held_at_once: usize) -
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Verdict {
-    Holds,
-    Undecided,
-    Fails,
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_one() {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
@@ -653,11 +655,11 @@ async fn test_one() {
 
     // The finished forms, weighed.
     // Segments, their rows, the rows' tokens held at once, the S to bear,
-    // and what today's arm must rest at and peak at, each with how near.
+    // what today's arm must rest at with how near, and the reference peak.
     type Near = (f64, f64);
-    let layouts: [(usize, Vec<usize>, usize, f64, Near, Near); 2] = [
-        (5, vec![18_700; 5], 16_384, 1446.0, (304.0, 1.0), (418.4, 10.0)),
-        (11, vec![8_500; 11], 8_500, 1418.0, (332.3, 1.0), (388.2, 15.0)),
+    let layouts: [(usize, Vec<usize>, usize, f64, Near, f64); 2] = [
+        (5, vec![18_700; 5], 16_384, 1446.0, (304.0, 1.0), 418.4),
+        (11, vec![8_500; 11], 8_500, 1418.0, (332.3, 1.0), 388.2),
     ];
     let small_same = small_case();
     let rows_saved = weighed_rows(&texts);
@@ -672,17 +674,16 @@ async fn test_one() {
 
     // The reloads.
     let mut counts = true;
-    let mut bears = [[Verdict::Holds; 2]; 2];
-    let mut loads = [[Verdict::Holds; 2]; 2];
-    for (at, (segments, sizes, held, needed, rests, peaks_at)) in layouts.iter().enumerate() {
+    let mut bears = [[false; 2]; 2];
+    let mut loads = [[false; 2]; 2];
+    for (at, (segments, sizes, held, needed, rests, reference)) in layouts.iter().enumerate() {
         println!("layout {segments}: {sizes:?}");
         let (store, _) = written(sizes, None).await;
         // What a first open sets up for the process is not counted.
         reload(&store, Way::Today, *segments, *held).await;
         let mut measured: [Vec<Reload>; 3] = Default::default();
-        for round in 0..ROUNDS {
-            for turn in 0..3 {
-                let arm = (round + turn) % 3;
+        for round in 0..RELOAD_ROUNDS {
+            for arm in ORDERS[round % ORDERS.len()] {
                 measured[arm].push(reload(&store, WAYS[arm], *segments, *held).await);
             }
         }
@@ -690,19 +691,15 @@ async fn test_one() {
         let today = median(peaks(0));
         let rest = median(measured[0].iter().map(|r| r.rest).collect());
         let rest_holds = (rest - rests.0).abs() <= rests.1;
-        let peak_holds = (today - peaks_at.0).abs() <= peaks_at.1;
-        counts &= rest_holds && peak_holds;
+        counts &= rest_holds;
         println!(
-            "median {segments} today rest={rest:.1} within_{}_of_{}={rest_holds} \
-             peak={today:.1} within_{}_of_{}={peak_holds}",
-            rests.1, rests.0, peaks_at.1, peaks_at.0
+            "median {segments} today rest={rest:.1} within_{}_of_{}={rest_holds} peak={today:.1}",
+            rests.1, rests.0
         );
         let each_row = rows_saved / CUSTOMER as f64;
         for arm in [1, 2] {
             let way = WAYS[arm];
             let t = text_saved[at].0[arm - 1];
-            let peak = median(peaks(arm));
-            let d = today - peak;
             let at_stages: Vec<f64> = measured[arm]
                 .iter()
                 .map(|r| {
@@ -713,21 +710,24 @@ async fn test_one() {
                 })
                 .collect();
             println!("adjusted {segments} {way:?} peaks={at_stages:.1?}");
-            let k = peak - median(at_stages);
-            let saving = 1.7 * t + 2.0 * rows_saved + k + d;
-            let saving_30 = 1.4 * t + 2.0 * rows_saved + k + d;
-            let largest = 1741.0 - 100.0 - 50.0 - today + saving;
+            // Each round's G: today's peak less this way's adjusted peak.
+            let g: Vec<f64> = measured[0]
+                .iter()
+                .zip(&at_stages)
+                .map(|(today, adjusted)| today.peak - adjusted)
+                .collect();
+            println!("g {segments} {way:?} by_round={g:.1?}");
+            let adjusted = median(at_stages);
+            let median_g = median(g);
+            let from_reference = reference - median_g;
+            let used = adjusted.max(from_reference);
+            let largest = 1591.0 + 1.7 * t + 2.0 * rows_saved - used;
+            let largest_30 = 1591.0 + 1.4 * t + 2.0 * rows_saved - used;
             let low = peaks(arm).into_iter().fold(f64::MAX, f64::min);
             let high = peaks(arm).into_iter().fold(f64::MIN, f64::max);
             let band = (high - low) / 2.0;
             let margin = largest - needed;
-            bears[arm - 1][at] = if margin > band {
-                Verdict::Holds
-            } else if margin < -band {
-                Verdict::Fails
-            } else {
-                Verdict::Undecided
-            };
+            bears[arm - 1][at] = margin > band;
             // Each round's reload against today's of the same round.
             let ratios: Vec<f64> = measured[arm]
                 .iter()
@@ -735,22 +735,15 @@ async fn test_one() {
                 .map(|(of, today)| of.seconds / today.seconds)
                 .collect();
             println!("load {segments} {way:?} ratios_by_round={ratios:.3?}");
-            let slower = median(ratios) - 1.0;
-            loads[arm - 1][at] = if slower <= 0.05 {
-                Verdict::Holds
-            } else if slower > 0.15 {
-                Verdict::Fails
-            } else {
-                Verdict::Undecided
-            };
+            let ratio = median(ratios);
+            loads[arm - 1][at] = ratio <= 1.05;
             println!(
-                "sum {segments} {way:?} T={t:.1} R={rows_saved:.1} D={d:.1} K={k:.1} \
-                 saving={saving:.1} saving_30={saving_30:.1} today_peak={today:.1} \
-                 largest_S={largest:.1} largest_S_30={:.1} needs={needed} margin={margin:.1} \
-                 band={band:.1} peaks={:?} slower={:.1}% rest={:.1}",
-                largest - saving + saving_30,
+                "sum {segments} {way:?} T={t:.1} R={rows_saved:.1} \
+                 median_adjusted={adjusted:.1} median_G={median_g:.1} \
+                 reference_less_G={from_reference:.1} today_peak={today:.1} \
+                 largest_S={largest:.1} largest_S_30={largest_30:.1} needs={needed} \
+                 margin={margin:.1} band={band:.1} peaks={:?} load_ratio={ratio:.3} rest={:.1}",
                 peaks(arm),
-                slower * 100.0,
                 median(measured[arm].iter().map(|r| r.rest).collect()),
             );
         }
@@ -760,21 +753,15 @@ async fn test_one() {
     let same = small_same && text_saved.iter().all(|(_, same)| *same);
     println!("verdict run_counts: {counts}");
     for (arm, way) in [Way::Convert, Way::Direct].into_iter().enumerate() {
-        let all: Vec<Verdict> = bears[arm].into_iter().chain(loads[arm]).collect();
+        let all = bears[arm].iter().chain(&loads[arm]).all(|holds| *holds);
         let verdict = if !counts {
             "not judged: the run does not count"
-        } else if !time_holds[arm] || !same || all.contains(&Verdict::Fails) {
-            "does not qualify"
-        } else if all.contains(&Verdict::Undecided) {
-            "undecided: one unchanged repeat, started by Desk"
-        } else {
+        } else if time_holds[arm] && same && all {
             "qualifies"
+        } else {
+            "does not qualify"
         };
-        let word = |of: Verdict| match of {
-            Verdict::Holds => "holds",
-            Verdict::Undecided => "undecided",
-            Verdict::Fails => "fails",
-        };
+        let word = |holds: bool| if holds { "holds" } else { "fails" };
         println!(
             "verdict {way:?}: {verdict} (bears {} {}, load {} {}, time_per_segment {}, same {same})",
             word(bears[arm][0]),
@@ -785,7 +772,7 @@ async fn test_one() {
         );
     }
     if !counts {
-        println!("THE RUN DOES NOT COUNT: today's arm is outside its resting or peak range");
+        println!("THE RUN DOES NOT COUNT: today's arm is outside its resting range");
     }
 
     // A merge of a whole customer into one segment, each way, against its
