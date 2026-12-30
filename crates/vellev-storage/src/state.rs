@@ -1961,7 +1961,8 @@ pub struct State {
     /// How many rows were live as the load charged [`Self::built_took`],
     /// which is charged in the share of them that still are. Counted after the
     /// manifest's own logs are replayed, `built_took` measured before: not
-    /// the same moment.
+    /// the same moment. Where an open replays in lots, it is counted before
+    /// those logs are replayed, not after.
     built_over: usize,
     position: LogPosition,
     head: Option<String>,

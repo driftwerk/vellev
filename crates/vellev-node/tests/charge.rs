@@ -456,6 +456,43 @@ fn what_a_replay_took_is_counted() {
     });
 }
 
+/// With a bound on unflushed rows a writer replays in lots: what its replay
+/// took is counted too where the bound is high enough that no lot is built.
+#[test]
+fn what_a_replay_took_is_counted_where_no_lot_is_built() {
+    alone(async {
+        let coordinator: Arc<dyn Coordinator> =
+            Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+        let blobs = Watched::new();
+        let first = node(&coordinator, &blobs, None);
+        let writer = logged(&first, TENANTS[0], 5_000).await;
+        drop(writer);
+        first.shutdown().await;
+        drop(first);
+
+        let writing = Node::new(
+            coordinator.clone(),
+            blobs.clone(),
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            Settings {
+                lease: Duration::from_secs(30),
+                tenant_idle: Duration::from_secs(3600),
+                // A lot is a quarter of this, far above what the rows take.
+                unflushed_bytes: Some(1 << 30),
+                ..Settings::new(NodeId::generate("node"))
+            },
+        );
+        let tenant = TenantId::new(TENANTS[0]).unwrap();
+        let (writer, counted, took) =
+            measured_open(&writing, &tenant, Some(LEFT_OF_7_000_ROWS)).await;
+        assert!(
+            counted.abs_diff(took) < 500_000,
+            "the node counts {counted} bytes of a writer whose replay took {took}"
+        );
+        drop(writer);
+    });
+}
+
 /// M6-R7: an open under way lets the tenant used last stay, past the window
 /// too, and says how far over the budget that leaves the node.
 #[test]

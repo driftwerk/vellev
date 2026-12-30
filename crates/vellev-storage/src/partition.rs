@@ -2840,6 +2840,10 @@ impl Writer {
         partition.with_epoch(committed.epoch);
         partition.replayed_together(together);
         if !built {
+            // With no lot built, what was replayed is all in the memtable.
+            if let Some(holds) = account::net() {
+                partition.changing(|state| state.charge_memtable(holds));
+            }
             // What is replayed counts toward when a flush is due, as `set`
             // saw the partition while it was empty.
             self.lag.applied(partition.read(State::unflushed));
