@@ -54,11 +54,12 @@
 //! estimate. Reported only: it picks no way.
 //!
 //! One segment of a whole customer, today's merge reloaded six times each way,
-//! in all six orders: Convert is not taken if the median of its peaks is more
-//! than 1.0 over the median of today's, whatever it says above. Both ways
-//! share the code that makes today's peak, so with the parts working the two
-//! should be equal but for noise, about 0.5 in run 52701793255. A real rise of
-//! up to 1.0 would pass. Judged only if the run counts.
+//! in all six orders. Convert is not taken if the highest held from the start
+//! of its conversion to the reload's end, in any of its reloads, is over the
+//! lowest peak of today's, whatever it says above. There is no allowance.
+//! Before the conversion both ways run the same code, so whole-reload peaks
+//! are printed and not judged: there they differ only by noise. Judged only
+//! if the run counts.
 //!
 //! Only Convert's figures replace any of run 52701793255's. If Direct fails a
 //! rule here, that is reported, and Direct is not chosen without a new review.
@@ -89,6 +90,8 @@ static NOW: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static HIGH: [AtomicUsize; STAGES] = [const { AtomicUsize::new(0) }; STAGES];
 static ROWS: [AtomicUsize; STAGES] = [const { AtomicUsize::new(0) }; STAGES];
+/// The highest since a marked conversion began.
+static AFTER: AtomicUsize = AtomicUsize::new(0);
 
 fn added(size: usize) {
     let now = NOW.fetch_add(size, Ordering::SeqCst) + size;
@@ -97,6 +100,9 @@ fn added(size: usize) {
     let stage = segments.min(STAGES - 1);
     HIGH[stage].fetch_max(now, Ordering::SeqCst);
     ROWS[stage].fetch_max(rows, Ordering::SeqCst);
+    if probe::converting() {
+        AFTER.fetch_max(now, Ordering::SeqCst);
+    }
 }
 
 // SAFETY: every call goes to jemalloc as it came.
@@ -140,8 +146,6 @@ const DIMENSIONS: usize = 768;
 const CUSTOMER: usize = 93_500;
 const ROUNDS: usize = 6;
 const RELOAD_ROUNDS: usize = 18;
-/// How far over today's median peak at one segment Convert's may be.
-const ONE_SEGMENT_NOISE: f64 = 1.0;
 /// All six orders of the three forms, taken in turn: each three times.
 const ORDERS: [[usize; 3]; 6] = [
     [0, 1, 2],
@@ -612,6 +616,8 @@ struct Reload {
     seconds: f64,
     /// At each stage reached: the rows decoded by then and the highest held.
     stages: Vec<(usize, f64)>,
+    /// The highest from the conversion's start on; 0 where none is marked.
+    after: f64,
 }
 
 async fn reload(store: &Store, way: Way, segments: usize, held_at_once: usize) -> Reload {
@@ -627,11 +633,15 @@ async fn reload(store: &Store, way: Way, segments: usize, held_at_once: usize) -
         HIGH[stage].store(0, Ordering::SeqCst);
         ROWS[stage].store(0, Ordering::SeqCst);
     }
+    AFTER.store(0, Ordering::SeqCst);
+    probe::mark_conversion(segments == 1);
     let started = Instant::now();
     let open = Follower::open(cluster.key.clone(), cluster.blobs.clone(), &committed);
     let follower = account.of(open).await.unwrap();
     let seconds = started.elapsed().as_secs_f64();
     let peak = PEAK.load(Ordering::SeqCst).saturating_sub(before);
+    let after = AFTER.load(Ordering::SeqCst);
+    probe::mark_conversion(false);
     let rest = now().saturating_sub(before);
     let stages: Vec<(usize, f64)> = (0..STAGES)
         .filter(|stage| HIGH[*stage].load(Ordering::SeqCst) > 0)
@@ -667,7 +677,10 @@ async fn reload(store: &Store, way: Way, segments: usize, held_at_once: usize) -
         Way::Today | Way::Off => 0,
     };
     assert_eq!(compact, expected, "the switch did not take");
+    let marked = segments == 1 && way == Way::Convert;
+    assert_eq!(after > 0, marked, "the conversion was not marked as it should be");
     Reload {
+        after: mib(after.saturating_sub(before)),
         peak: mib(peak),
         rest: mib(rest),
         seconds,
@@ -829,24 +842,31 @@ async fn test_one() {
     // And that one segment reloaded.
     let store = merged_today.expect("today's merge");
     reload(&store, Way::Today, 1, TOKENIZED_AT_ONCE).await;
-    let mut peaks: [Vec<f64>; 3] = Default::default();
+    let (mut today_low, mut convert_high) = (f64::MAX, f64::MIN);
     for order in ORDERS {
         for arm in order {
-            let of = reload(&store, WAYS[arm], 1, TOKENIZED_AT_ONCE).await;
-            println!("one segment {:?} reload_peak_mib={:.3}", WAYS[arm], of.peak);
-            peaks[arm].push(of.peak);
+            let way = WAYS[arm];
+            let of = reload(&store, way, 1, TOKENIZED_AT_ONCE).await;
+            println!(
+                "one segment {way:?} reload_peak_mib={:.3} from_conversion_mib={:.3}",
+                of.peak, of.after
+            );
+            match way {
+                Way::Today => today_low = today_low.min(of.peak),
+                Way::Convert => convert_high = convert_high.max(of.after),
+                Way::Direct | Way::Off => {}
+            }
         }
     }
-    let [today, convert, _] = peaks.map(median);
     let verdict = if !counts {
         "not judged: the run does not count"
-    } else if convert <= today + ONE_SEGMENT_NOISE {
+    } else if convert_high <= today_low {
         "holds"
     } else {
         "fails: Convert is not taken"
     };
     println!(
-        "verdict one_segment Convert: {verdict} (convert_median={convert:.3} \
-         today_median={today:.3} allowed_over={ONE_SEGMENT_NOISE})"
+        "verdict one_segment Convert: {verdict} \
+         (convert_highest_from_conversion={convert_high:.3} today_low={today_low:.3})"
     );
 }

@@ -7,7 +7,7 @@
 //! holds no words.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use super::{
@@ -31,6 +31,20 @@ static WAY: AtomicU8 = AtomicU8::new(0);
 /// that an allocator reads the two together.
 static DECODED: AtomicU64 = AtomicU64::new(0);
 static HELD: Mutex<Vec<Compact>> = Mutex::new(Vec::new());
+/// Whether the start of a conversion is to be marked, and whether one began.
+static MARKING: AtomicBool = AtomicBool::new(false);
+static BEGUN: AtomicBool = AtomicBool::new(false);
+
+/// Mark the next conversion's start, or stop marking. Clears the mark.
+pub fn mark_conversion(on: bool) {
+    BEGUN.store(false, Ordering::SeqCst);
+    MARKING.store(on, Ordering::SeqCst);
+}
+
+/// Whether a marked conversion has begun. Allocates nothing.
+pub fn converting() -> bool {
+    BEGUN.load(Ordering::SeqCst)
+}
 
 /// How many of a small block's numbers a direct build holds at once.
 const SMALL: usize = 16 * 1024;
@@ -394,6 +408,9 @@ impl Compact {
 /// Drain `text`'s words into the compact form, leaving its rows and lengths,
 /// walk it and hold it aside. Each word's postings are freed once copied.
 pub fn convert(text: &mut TextIndex, every: usize, tokens: &mut [usize]) {
+    if MARKING.load(Ordering::SeqCst) {
+        BEGUN.store(true, Ordering::SeqCst);
+    }
     let mut fields = Vec::with_capacity(text.fields.len());
     for (name, field) in &mut text.fields {
         let mut words: Vec<_> = std::mem::take(&mut field.postings).into_iter().collect();
