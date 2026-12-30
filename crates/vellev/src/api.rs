@@ -442,9 +442,16 @@ async fn write(
     })?;
     let node = app.node()?;
     let batch = Writes { request, mutations };
+    // What the body came to once parsed, before anything waits.
+    let mut permit = crate::weighed::taken();
+    if let Some(permit) = permit.as_mut() {
+        permit
+            .parsed(&batch)
+            .map_err(|refused| refused.error(tenant))?;
+    }
     node.refuse_unembeddable(tenant, &batch).await?;
     let held = node.tenant(tenant).await?;
-    match held.write(batch).await {
+    match held.write_holding(batch, permit).await {
         Ok(receipt) => Ok(Json(written(receipt))),
         Err(error) => {
             node.give_up_if_unable(&held, &error).await;
@@ -1190,7 +1197,16 @@ pub struct Deleting {
 }
 
 /// Deleting an object that is not stored changes nothing, unless the
-/// delete is conditional on a version.
+/// delete is conditional on a version. A write that commits nothing and
+/// names no request, one refused for what the tenant holds among them, makes
+/// no commit: the node first asks the coordinator whether its writer is
+/// still the tenant's, and answers `unavailable` (503), with nothing done,
+/// where it is not or the coordinator does not answer, as during an outage
+/// of it. A removed tenant is answered 404. Such a write can also be taken
+/// into one commit with writes that change something or name a request: if
+/// that commit fails, it is answered `uncertain` (503) as they are. So may a
+/// write the node has taken in as it gives the tenant up, and has not yet
+/// come to ask about.
 #[utoipa::path(
     delete,
     path = "/v1/tenants/{tenant}/collections/{collection}/objects/{id}",

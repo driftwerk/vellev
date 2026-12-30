@@ -49,6 +49,8 @@ mod opens;
 mod purging;
 mod reading;
 mod unflushed;
+mod waiting;
+pub use waiting::{BeingRead, Ledger, Permit, Refused};
 
 use unflushed::{Refusal, Share};
 mod warm;
@@ -224,6 +226,16 @@ pub struct Settings {
     /// all of them writes are refused, [`NodeError::Full`]. `None` for no
     /// bound.
     pub unflushed_bytes: Option<usize>,
+    /// The most that writes waiting for their commit may hold on the node,
+    /// from before their bodies are read: see [`Ledger`]. `None` for no
+    /// bound.
+    pub waiting_bytes: Option<usize>,
+    /// The least speed, in bytes a second, at which the body of any
+    /// request but a query that holds a permit must arrive: it is cut off
+    /// once reading it has taken longer than ten seconds and what has
+    /// arrived at this speed.
+    /// 0 for none.
+    pub least_body_speed: usize,
     /// How long after a failed flush the tenant's next is tried, at the
     /// least: twice as long after each that fails in a row, up to 64 times
     /// this, and from this again once one goes through.
@@ -520,6 +532,8 @@ impl Settings {
             merge_builds: None,
             backlog_rows: None,
             unflushed_bytes: None,
+            waiting_bytes: None,
+            least_body_speed: 256 * 1024,
             flush_backoff: Duration::from_secs(1),
             restore_window: Duration::from_secs(14 * 24 * 60 * 60),
             grace: Duration::from_secs(60 * 60),
@@ -835,6 +849,25 @@ pub enum NodeError {
         reckoned: usize,
         limit: usize,
     },
+    /// There is no room for this write among those waiting for their
+    /// commit ([`Settings::waiting_bytes`]).
+    #[error("tenant {tenant}: {why}")]
+    WaitingFull {
+        tenant: TenantId,
+        wait: Duration,
+        why: String,
+    },
+    /// This write holds more than all the writes waiting for their commit
+    /// may ([`Settings::waiting_bytes`]).
+    #[error(
+        "tenant {tenant}: the write is reckoned to hold {reckoned} bytes as it waits, and all \
+         of this node's waiting writes may hold {limit}; send it in smaller batches"
+    )]
+    WriteTooLarge {
+        tenant: TenantId,
+        reckoned: usize,
+        limit: usize,
+    },
     #[error("this node's hold on tenant {0} was lost; ask again")]
     Lost(TenantId),
     /// A writer's opening waited [`Settings::copy_let_go_within`] for the
@@ -997,6 +1030,7 @@ fn unembedded(error: EmbedError) -> Unembedded {
 /// Its tasks hold what they work on instead, its `TenantWork`.
 #[derive(Debug)]
 pub struct Tenant {
+    ledger: Option<Arc<Ledger>>,
     work: Arc<TenantWork>,
     commits: GroupCommitter,
     embedders: Arc<Embedders>,
@@ -1784,7 +1818,32 @@ impl Tenant {
     /// else is writing. A batch naming a request answered lately is
     /// answered as it was, and not made again.
     pub async fn write(&self, batch: impl Into<Batch>) -> Result<Receipt> {
-        let batch = batch.into();
+        self.write_holding(batch.into(), None).await
+    }
+
+    /// As [`Self::write`], for a caller that holds the permit its body was
+    /// read under, if it took one. With none, one is taken here.
+    pub async fn write_holding(&self, batch: Batch, permit: Option<Permit>) -> Result<Receipt> {
+        // Held from here, before anything waits, until no part of the batch
+        // is held.
+        let mut permit = match (permit, &self.ledger) {
+            (Some(mut permit), _) => {
+                permit
+                    .parsed(&batch)
+                    .map_err(|refused| refused.error(&self.work.id))?;
+                Some(permit)
+            }
+            (None, Some(ledger)) => Some(
+                ledger
+                    .take(
+                        &self.work.id,
+                        batch.reckoned_bytes(),
+                        unflushed::adds_rows(&batch),
+                    )
+                    .map_err(|refused| refused.error(&self.work.id))?,
+            ),
+            (None, None) => None,
+        };
         // What is read of the tenant here is read on an async thread.
         self.partition().readable().await;
         // A request answered already is answered as it was: it costs
@@ -1894,6 +1953,16 @@ impl Tenant {
                 }
             }
         }
+        // The vectors the node makes are held twice beside the batch: as
+        // they are, and in the log.
+        if let Some(permit) = permit.as_mut() {
+            let made: usize = (wanted.iter())
+                .map(|(embedding, _)| embedding.dimensions as usize * 4 * 2)
+                .sum();
+            if let Err(refused) = permit.add(made, unflushed::adds_rows(&batch)) {
+                return Err(given_back(refused.error(&self.work.id)));
+            }
+        }
         let made = self.embedded(wanted).await;
         if waiting.is_some() {
             // Looked up again: the rows it corrected may have gone while its
@@ -1914,7 +1983,12 @@ impl Tenant {
         }
         let receipt = self
             .commits
-            .submit_holding(batch, made, coming.map(|coming| Box::new(coming) as _))
+            .submit_keeping(
+                batch,
+                made,
+                coming.map(|coming| Box::new(coming) as _),
+                permit.map(|permit| Arc::new(permit) as _),
+            )
             .await
             .map_err(|error| self.work.failed(error))?;
         // A delete by filter was let through as one write: every object
@@ -3218,6 +3292,7 @@ struct Open {
 
 #[derive(Debug)]
 struct Inner {
+    ledger: Option<Arc<Ledger>>,
     /// Where the files of every backup of this node wait to be copied.
     copying: vellev_storage::backups::Places,
     /// What pruning backups remembers of their records.
@@ -3736,6 +3811,7 @@ impl Node {
             replays_without_lots: Default::default(),
             flushing: Arc::default(),
             opens: Arc::default(),
+            ledger: settings.waiting_bytes.and_then(Ledger::new),
             unflushed: unflushed::Unflushed::new(
                 settings.unflushed_bytes,
                 settings.hard_line.clone(),
@@ -4087,6 +4163,17 @@ impl Node {
     #[doc(hidden)]
     pub fn merge_builds(&self) -> &Arc<MergeBuilds> {
         &self.0.merge_builds
+    }
+
+    /// The count of what writes waiting for their commit hold, unless
+    /// [`Settings::waiting_bytes`] sets no bound.
+    pub fn ledger(&self) -> Option<&Arc<Ledger>> {
+        self.0.ledger.as_ref()
+    }
+
+    /// See [`Settings::least_body_speed`].
+    pub fn least_body_speed(&self) -> usize {
+        self.0.settings.least_body_speed
     }
 
     /// Whether this node serves `tenant`: see [`Settings::served`].
@@ -5663,6 +5750,7 @@ impl Inner {
             embedders: self.embedders.clone(),
             backlog_rows: self.settings.backlog(),
             unflushed: self.unflushed.clone(),
+            ledger: self.ledger.clone(),
             capacity: self.settings.tenant_capacity,
             write_bytes: self.settings.write_bytes,
             used: Mutex::new(Instant::now()),

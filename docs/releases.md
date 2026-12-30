@@ -8,8 +8,19 @@ cannot see.
 
 ## What stops a release
 
-A release is checked by every gate a commit to main is, and by one more:
-no dependency may have an advisory in the RustSec database that
+A release is checked by every gate a commit to main is, and by two more.
+
+The benchmark's hard gate is run on the commit released, on 100,000 rows
+and on 1,000,000. If it fails, is cancelled or times out, no crate is
+published and no image is named by the version, though a tag's push still
+pushes the image `sha-<commit>`, which does not wait for the benchmark. A
+run of Publish by hand tests the branch or tag it was started from, which
+need not be a tagged commit. If the cause lay outside the commit, as an
+error from Docker Hub does, use "Re-run failed jobs". If the benchmark
+really failed, fix it and tag the commit that does; if any crate is already
+published at that version, bump the version too.
+
+No dependency may have an advisory in the RustSec database that
 `deny.toml` does not ignore. No per-commit gate is held to that, so that
 an advisory reported overnight does not turn unrelated work red; the
 nightly checks it instead, and opens an issue while it fails. An
@@ -17,10 +28,10 @@ advisory reported the morning of a release therefore stops it, until the
 dependency is moved off or the advisory is ignored in `deny.toml` with
 its reason, a date to look at it again, and the owner's OK.
 
-The check reads `deny.toml` as the tagged commit has it, so running the
-stopped release again changes nothing: tag the commit that carries the
-fix, a new version or the same one moved to it. Running Publish by hand
-from main instead publishes the crates but does not name the image.
+The check reads `deny.toml` as the tagged commit has it, so running a
+release an advisory stopped again changes nothing: tag the commit that
+carries the fix, a new version or the same one moved to it. Running Publish
+by hand from main instead publishes the crates but does not name the image.
 
 ## 0.2.0
 
@@ -45,6 +56,15 @@ is not noticed, and longer if the node's marks could not be put meanwhile.
 Migration `0014_database_mark.sql` adds a column. A node now needs the store
 to answer a listing before it starts. See `docs/runbook.md` and
 `docs/compatibility.md`.
+
+A write that changes nothing and names no request, one refused as it is
+committed for what the tenant holds among them, is now checked with the
+coordinator before it is answered (DW-1261). So it fails with 503 while
+Postgres cannot be reached, where a node still holding the tenant answered
+it before, and a tenant that has been removed is answered 404. Each group
+of such writes that commits nothing costs one read of the partition's row,
+asked again if it fails; the cost is not measured. A refusal the node makes
+before the commit, as for a backlog or a limit, is not checked.
 
 Bring clients up to this release before the nodes: see
 `model_unavailable` below.
@@ -770,6 +790,21 @@ whole (write beside it and rename), so that none is read half-written.
   once a restore is under way, allowance or none; should the restore fail,
   its segments are merged again.
   `vellev_merge_cap_short` and `vellev_segments_full_unclustered` are new.
+- **A node bounds what writes waiting for their commit hold**, by default a
+  sixteenth of its memory (`VELLEV_WAITING_WRITES_MB`, 0 for no bound). Busy
+  nodes and tenants get new 429s. 2 GiB nodes get new 413s too. By estimate,
+  on 2 GiB: rows of one number, 100 bytes of body each, from about 14 MiB;
+  `text[]` of one-letter texts from about 9 MiB; rows of 640 bytes of text
+  the node embeds at 768 dimensions from about 17,400. Smaller nodes get
+  more: long texts are counted about twice, so on 512 MiB, where the bound
+  is 32 MiB, a body over about 16 MiB of them is refused. A write with no
+  `Content-Length`, or of 256 KiB or less, never waits, so a busy node can
+  refuse it with 429 each time. So can a retry of a write already made,
+  until there is room. Over 256 KiB, send a `Content-Length`.
+- **A very slow upload can be refused**, with 408: the body of any request
+  but a query must arrive at 256 KiB a second once ten seconds have passed
+  (`VELLEV_LEAST_BODY_KIB_PER_SECOND`, 0 for no least speed). New:
+  `vellev_write_bodies_being_read_bytes`.
 - **A merge keeps its tenant.** A node over its memory budget no longer
   stops a merge to let its tenant go: a tenant whose merge has planned is
   kept, begins no further merge, and is let go once the merge ends, or

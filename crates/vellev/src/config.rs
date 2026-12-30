@@ -351,6 +351,21 @@ pub struct Config {
     /// where the cgroup has no limit. 0 for no bound.
     #[arg(long, env = "VELLEV_UNFLUSHED_MB")]
     pub unflushed_mb: Option<usize>,
+    /// About how many megabytes the writes waiting for their commit may
+    /// hold on the node, from before their bodies are read: past it a write
+    /// waits a while or is refused (429), and one larger than all of it is
+    /// refused (413). Unset, a sixteenth of the smaller of the cgroup's
+    /// `memory.max` and the machine's memory, or 128 MiB where neither can
+    /// be read. 0 for no bound.
+    #[arg(long, env = "VELLEV_WAITING_WRITES_MB")]
+    pub waiting_writes_mb: Option<usize>,
+    /// The least speed, in KiB a second, at which the body of any request
+    /// but a query must arrive while the node keeps a bound on waiting
+    /// writes: one that has taken longer than ten seconds and what has
+    /// arrived of it at this
+    /// speed is refused (408). 0 for no least speed.
+    #[arg(long, env = "VELLEV_LEAST_BODY_KIB_PER_SECOND", default_value_t = 256)]
+    pub least_body_kib_per_second: usize,
     /// The share, from 0 to 1, of vector searches that are run again,
     /// exactly, in the background, and the nearest ten each found compared:
     /// the recall of real queries, reported per tenant and collection (see
@@ -819,6 +834,20 @@ impl Config {
             Some(line) => tracing::info!(bytes = line.at, "the hard memory line is set"),
             None => tracing::info!("no hard memory line: it is off, or there is no memory.max"),
         }
+        match settings.waiting_bytes {
+            Some(bytes) => {
+                let source = match self.waiting_writes_mb {
+                    Some(_) => "as set",
+                    None => MemoryFiles::of_this_process().waiting_bytes().1,
+                };
+                tracing::info!(
+                    bytes,
+                    source,
+                    "the most writes waiting for their commit hold"
+                );
+            }
+            None => tracing::info!("no bound on the writes waiting for their commit"),
+        }
         Ok(Node::new(
             Arc::new(Bounded::new(Arc::new(coordinator), within)),
             blobs,
@@ -915,6 +944,12 @@ impl Config {
                 Some(megabytes) => Some(megabytes.saturating_mul(1024 * 1024)),
                 None => memory.unflushed_bytes(),
             },
+            waiting_bytes: Some(match self.waiting_writes_mb {
+                Some(megabytes) => megabytes.saturating_mul(1024 * 1024),
+                None => memory.waiting_bytes().0,
+            })
+            .filter(|bytes| *bytes > 0),
+            least_body_speed: self.least_body_kib_per_second.saturating_mul(1024),
             // Read before the line takes the files.
             tenant_capacity: memory.tenant_capacity(self.tenant_memory_percent),
             write_bytes: memory.write_bytes(),

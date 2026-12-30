@@ -25,3 +25,4 @@ mod problem;
 pub mod sampler;
 pub mod server;
 mod turns;
+mod weighed;
