@@ -60,6 +60,15 @@ use vellev_index::stop::Stop;
 /// How many times a commit whose outcome is unknown is tried. Repeating is
 /// safe because the coordinator accepts an identical commit twice.
 const COMMIT_ATTEMPTS: u32 = 3;
+/// The longest after the first try to put a head file that another is begun,
+/// half the lease if that is shorter (DW-1170). It is under the time a node
+/// waits for another it forwarded a write to, and under the time a stop
+/// leaves the requests it admitted.
+const PUT_AGAIN_WITHIN: Duration = Duration::from_secs(15);
+/// The wait before the second try to put a head file, doubled before each
+/// try after it, up to [`PUT_AGAIN_MOST`].
+const PUT_AGAIN_FIRST: Duration = Duration::from_millis(500);
+const PUT_AGAIN_MOST: Duration = Duration::from_secs(4);
 /// How many rows a flush copies from memory while commits wait.
 const COPIED_AT_ONCE: usize = 4_096;
 /// How many segments a restore from another store is copying at once.
@@ -6659,11 +6668,13 @@ impl Writer {
     /// a restore may wait behind a call of this, and the clocks may differ
     /// by, may delete files such a restore needs, and that is the caller's
     /// breach. The first of those is as long as a publish may take: the
-    /// head file's upload, one request to the store for a file of one part
-    /// and as many as its parts and three more for a larger one, plus its
-    /// copy to local disk, which is made once the store has it, plus three
-    /// tries to commit, each a quarter of the lease or as long as the
-    /// coordinator is given if that is less, and the waits between them.
+    /// time within which a failed put of the head file is tried again, 15
+    /// seconds or half the lease if that is shorter, then the upload, one
+    /// request to the store for a file of one part and as many as its parts
+    /// and three more for a larger one, plus its copy to local disk, which
+    /// is made once the store has it, plus three tries to commit, each a
+    /// quarter of the lease or as long as the coordinator is given if that
+    /// is less, and the waits between them.
     /// The second is the minute a call of this is given to find what to
     /// delete, in which it reads the clock: it may hold the building lock
     /// for longer, but deletes only what it found then. A reader of a
@@ -7064,21 +7075,56 @@ impl Writer {
         self.lease.ttl / (COMMIT_ATTEMPTS + 1)
     }
 
-    /// The most a publish of a head file of `bytes` takes: its upload and
-    /// its copy to local disk, then every try to commit and the waits
-    /// between them.
+    /// How long after the first try to put a head file another may begin.
+    fn put_again_within(&self) -> Duration {
+        PUT_AGAIN_WITHIN.min(self.lease.ttl / 2)
+    }
+
+    /// Put the head file under `key`, again while the store fails it, so
+    /// that a store that throttles for some seconds costs a write time and
+    /// not the writer (DW-1170). Every try puts the same bytes under the
+    /// same key, which no other writer has, so one that landed and reported
+    /// an error is only written over by the next. No try begins later than
+    /// [`Self::put_again_within`] after the first, and the last one's error
+    /// is given back.
+    async fn put_head(&self, key: &str, frame: Bytes) -> Result<()> {
+        let began = Instant::now();
+        let mut step = PUT_AGAIN_FIRST;
+        loop {
+            let error = match self.partition.blobs.put(key, frame.clone()).await {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            let wait = jittered(step);
+            if !worth_another_put(&error) || began.elapsed() + wait > self.put_again_within() {
+                return Err(error);
+            }
+            tracing::warn!(
+                partition = %self.lease.key,
+                %error,
+                "a head file was not put; trying again"
+            );
+            tokio::time::sleep(wait).await;
+            step = (step * 2).min(PUT_AGAIN_MOST);
+        }
+    }
+
+    /// The most a publish of a head file of `bytes` takes: the tries to put
+    /// it, the last one's upload and its copy to local disk, then every try
+    /// to commit and the waits between them.
     fn publish_within(&self, bytes: usize) -> Duration {
         let waits = (1..COMMIT_ATTEMPTS)
             .map(|tries| COMMIT_RETRY_DELAY * tries)
             .sum();
         let head = self.transfers.upload_within(bytes) + Disk::shared().answers_within(bytes);
-        head + self.commit_within() * COMMIT_ATTEMPTS + waits
+        self.put_again_within() + head + self.commit_within() * COMMIT_ATTEMPTS + waits
     }
 
     /// Upload the head file under `key` and commit it at `position`, with
     /// the restore it makes if it makes one, and the lineage it is
-    /// `adopting` if it takes a backup up. The upload is given up as the
-    /// store says, and each try to commit after [`Self::commit_within`];
+    /// `adopting` if it takes a backup up. The upload is tried as
+    /// [`Self::put_head`] says, each try given up as the store says, and
+    /// each try to commit after [`Self::commit_within`];
     /// one given up is as unknown as one whose answer was lost. Once the
     /// commit is made the turn has only what it does in memory left to do,
     /// and is allowed no longer for the upload and the tries to commit
@@ -7097,7 +7143,7 @@ impl Writer {
             position,
         } = filed;
         turn.allow(self.publish_within(frame.len()));
-        self.partition.blobs.put(key, frame).await?;
+        self.put_head(key, frame).await?;
         // The state this was built on, which nothing has changed since: the
         // writer is held from before it was read until this is applied.
         let (was_at, head) = self.partition.read(State::at);
@@ -7138,6 +7184,30 @@ impl Writer {
             }
         }
     }
+}
+
+/// Whether a put that failed with `error` is worth making again: the store
+/// failed it, and not by refusing whoever asked. A failure that cannot be
+/// told apart from one that passes is taken for one.
+fn worth_another_put(error: &StorageError) -> bool {
+    let StorageError::Blob { source, .. } = error else {
+        return false;
+    };
+    !matches!(
+        source.downcast_ref::<object_store::Error>(),
+        Some(
+            object_store::Error::PermissionDenied { .. }
+                | object_store::Error::Unauthenticated { .. }
+        )
+    )
+}
+
+/// A wait drawn at random from the upper half of `step`, so that writers
+/// refused together do not all come back together.
+fn jittered(step: Duration) -> Duration {
+    let half = step / 2;
+    let drawn = (uuid::Uuid::new_v4().as_u128() % 1_000) as u32;
+    half + half * drawn / 1_000
 }
 
 /// A head file as it is committed: its kind, and where, and what it holds.
@@ -8895,13 +8965,21 @@ mod tests {
 
     /// As [`writer`], over `blobs`, with its coordinator.
     async fn writer_on(blobs: Arc<dyn Blobs>) -> (Writer, Arc<MemoryCoordinator>) {
+        writer_leased(blobs, Duration::from_secs(30)).await
+    }
+
+    /// As [`writer_on`], under a lease of `ttl`.
+    async fn writer_leased(
+        blobs: Arc<dyn Blobs>,
+        ttl: Duration,
+    ) -> (Writer, Arc<MemoryCoordinator>) {
         let key = PartitionKey {
             tenant: TenantId::new("tenant-a").unwrap(),
             partition: vellev_core::Partition::DEFAULT,
         };
         let coordinator = Arc::new(MemoryCoordinator::default());
         coordinator.register(&key).await.unwrap();
-        let (holder, ttl) = (NodeId::generate("node"), Duration::from_secs(30));
+        let holder = NodeId::generate("node");
         let Acquired::Lease { lease, committed } =
             coordinator.acquire(&key, &holder, ttl).await.unwrap()
         else {
@@ -8909,6 +8987,134 @@ mod tests {
         };
         let writer = Writer::open(blobs, coordinator.clone(), lease, &committed).await;
         (writer.unwrap().merging_with(MERGING), coordinator)
+    }
+
+    /// Blobs that note when each put of a log file was asked for and, once
+    /// told to, fail it.
+    #[derive(Debug)]
+    struct FailingLogs {
+        inner: ObjectBlobs,
+        failing: AtomicBool,
+        asked: std::sync::Mutex<Vec<Instant>>,
+    }
+
+    impl FailingLogs {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: ObjectBlobs::new(Arc::new(InMemory::new())),
+                failing: AtomicBool::new(false),
+                asked: std::sync::Mutex::default(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Blobs for FailingLogs {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+            if key.contains("/log/") {
+                self.asked.lock().unwrap().push(Instant::now());
+                if self.failing.load(Ordering::SeqCst) {
+                    return Err(StorageError::Blob {
+                        key: key.to_string(),
+                        source: "throttled".into(),
+                    });
+                }
+            }
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> Result<Bytes> {
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// DW-1170: no try to put a log begins later than 15 seconds after the
+    /// first, or half the lease if that is shorter, and the tries go on
+    /// until near then.
+    #[test]
+    fn no_put_of_a_log_begins_later_than_half_the_lease_or_fifteen_seconds() {
+        paused().block_on(async {
+            for (lease, within) in [(60, 15), (10, 5)] {
+                let (lease, within) = (Duration::from_secs(lease), Duration::from_secs(within));
+                let blobs = FailingLogs::new();
+                let (writer, _) = writer_leased(blobs.clone(), lease).await;
+                blobs.failing.store(true, Ordering::SeqCst);
+                assert!(writer.commit(vec![create()]).await.is_err());
+
+                let asked = blobs.asked.lock().unwrap();
+                assert!(asked.len() > 1, "{} tries under {lease:?}", asked.len());
+                let last = asked[asked.len() - 1] - asked[0];
+                // A timer may fire up to a millisecond late.
+                assert!(
+                    last <= within + Duration::from_millis(1),
+                    "a put began {last:?} after the first, under {lease:?}"
+                );
+                // The longest wait between two tries is 4 seconds.
+                assert!(
+                    last >= within - Duration::from_secs(4),
+                    "given up {last:?} after the first, under {lease:?}"
+                );
+            }
+        });
+    }
+
+    /// DW-1170: a put refused for who asks is not tried again, and one that
+    /// failed in a way that cannot be told is.
+    #[test]
+    fn a_put_refused_for_who_asks_is_not_worth_another_and_an_unknown_failure_is() {
+        let failed = |source| StorageError::Blob {
+            key: "a.log".into(),
+            source,
+        };
+        let path = || "a.log".to_string();
+        let denied = object_store::Error::PermissionDenied {
+            path: path(),
+            source: "denied".into(),
+        };
+        let unsigned = object_store::Error::Unauthenticated {
+            path: path(),
+            source: "unsigned".into(),
+        };
+        assert!(!worth_another_put(&failed(Box::new(denied))));
+        assert!(!worth_another_put(&failed(Box::new(unsigned))));
+
+        let unclassified = object_store::Error::Generic {
+            store: "S3",
+            source: "slow down".into(),
+        };
+        assert!(worth_another_put(&failed(Box::new(unclassified))));
+        assert!(worth_another_put(&failed("no answer".into())));
+    }
+
+    /// DW-1170: a commit dropped while it waits to try its put again makes no
+    /// further try and commits nothing, and its writer is closed.
+    #[test]
+    fn a_commit_dropped_between_two_tries_commits_nothing_and_closes_the_writer() {
+        paused().block_on(async {
+            let blobs = FailingLogs::new();
+            let (writer, coordinator) = writer_on(blobs.clone()).await;
+            let before = coordinator.committed(&writer.lease.key).await.unwrap();
+            blobs.failing.store(true, Ordering::SeqCst);
+            // The first wait is at least a quarter of a second.
+            let early = Duration::from_millis(100);
+            let dropped = tokio::time::timeout(early, writer.commit(vec![create()])).await;
+            assert!(dropped.is_err(), "ended before it was dropped: {dropped:?}");
+            assert_eq!(blobs.asked.lock().unwrap().len(), 1);
+
+            blobs.failing.store(false, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(blobs.asked.lock().unwrap().len(), 1, "tried once dropped");
+            let after = coordinator.committed(&writer.lease.key).await.unwrap();
+            assert_eq!(after, before);
+            assert!(writer.is_closed());
+            let next = writer.commit(vec![create()]).await.unwrap_err();
+            assert!(matches!(next.root(), StorageError::Closed), "{next}");
+        });
     }
 
     #[tokio::test]

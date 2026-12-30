@@ -42,6 +42,17 @@ enum Fault {
     Fails,
     /// The next write fails, and then they go right again.
     FailsOnce,
+    /// Every write is refused for permission, which is not tried again.
+    Refused,
+    /// The next write is refused for permission, and then they go right
+    /// again.
+    RefusedOnce,
+    /// The next write lands and reports an error, and then they go right
+    /// again.
+    LandsThenFailsOnce,
+    /// Every write fails until then, as of a store that throttles for a
+    /// while, and goes right from then on.
+    FailsUntil(tokio::time::Instant),
     NeverAnswers,
     /// Each write waits for a permit from [`Store::gate`], then goes right.
     Gated,
@@ -83,6 +94,10 @@ struct Store {
     /// How many writes of a segment were asked for, right or wrong: as a
     /// flush comes to them once its vectors are up.
     segments_written: AtomicUsize,
+    /// How many writes of a log file were asked for, right or wrong.
+    logs_written: AtomicUsize,
+    /// Set for the write under way to report an error once it has landed.
+    failing_once_landed: AtomicBool,
     /// How many listings were asked for: cleaning up lists the tenant.
     listings: AtomicUsize,
     /// How many deletes were asked for.
@@ -112,12 +127,22 @@ impl Store {
         if key.ends_with(".segment") {
             self.segments_written.fetch_add(1, Ordering::SeqCst);
         }
+        if key.ends_with(".log") {
+            self.logs_written.fetch_add(1, Ordering::SeqCst);
+        }
         let fault = {
             let mut faulty = self.faulty.lock().unwrap();
             let fault = faulty
                 .filter(|(kind, _)| key.ends_with(&format!(".{kind}")))
                 .map(|(_, fault)| fault);
-            if let Some(Fault::FailsOnce | Fault::Panics | Fault::GatedFailsOnce) = fault {
+            if let Some(
+                Fault::FailsOnce
+                | Fault::RefusedOnce
+                | Fault::LandsThenFailsOnce
+                | Fault::Panics
+                | Fault::GatedFailsOnce,
+            ) = fault
+            {
                 *faulty = None;
             }
             fault
@@ -137,7 +162,24 @@ impl Store {
             self.gated.fetch_add(1, Ordering::SeqCst);
             self.gate.acquire().await.expect("gate open").forget();
         }
-        let failed = fault.is_some_and(|fault| !matches!(fault, Fault::Gated | Fault::Panics));
+        if let Some(Fault::Refused | Fault::RefusedOnce) = fault {
+            return Err(StorageError::Blob {
+                key: key.into(),
+                source: Box::new(object_store::Error::PermissionDenied {
+                    path: key.into(),
+                    source: "refused, as a test asks".into(),
+                }),
+            });
+        }
+        if let Some(Fault::LandsThenFailsOnce) = fault {
+            self.failing_once_landed.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        let failed = fault.is_some_and(|fault| match fault {
+            Fault::Gated | Fault::Panics => false,
+            Fault::FailsUntil(until) => tokio::time::Instant::now() < until,
+            _ => true,
+        });
         if self.failing.load(Ordering::SeqCst) || failed {
             return Err(StorageError::Blob {
                 key: key.into(),
@@ -152,7 +194,14 @@ impl Store {
 impl Blobs for Store {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.written(key).await?;
-        self.inner.put(key, bytes).await
+        self.inner.put(key, bytes).await?;
+        if self.failing_once_landed.swap(false, Ordering::SeqCst) {
+            return Err(StorageError::Blob {
+                key: key.into(),
+                source: "its answer was lost".into(),
+            });
+        }
+        Ok(())
     }
     /// Goes wrong as a write of the same file whole does.
     async fn put_parts(
@@ -235,6 +284,8 @@ impl Cluster {
                 gated: AtomicUsize::new(0),
                 merged_panics: AtomicBool::new(false),
                 segments_written: AtomicUsize::new(0),
+                logs_written: AtomicUsize::new(0),
+                failing_once_landed: AtomicBool::new(false),
                 listings: AtomicUsize::new(0),
                 deletes: AtomicUsize::new(0),
                 holding_a_delete: AtomicBool::new(false),
@@ -513,6 +564,122 @@ async fn a_tenant_is_written_by_one_node_until_it_lets_go_or_its_hold_runs_out()
     ));
     back.write(vec![note(5, "ant", None)]).await.unwrap();
     assert_eq!(back.read(count), 3);
+}
+
+/// A store that throttles for a few seconds costs a write time, not the
+/// tenant its writer (DW-1170).
+#[tokio::test]
+async fn a_log_put_that_fails_for_five_seconds_is_tried_until_it_lands() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    cluster.store.fault(Some(("log", Fault::FailsUntil(until))));
+    acme.write(vec![note(2, "hen", None)])
+        .await
+        .expect("acknowledged once the store takes the file");
+    assert!(tokio::time::Instant::now() >= until);
+    assert!(Arc::ptr_eq(
+        &acme,
+        &node.tenant(&tenant("acme")).await.unwrap()
+    ));
+    acme.write(vec![note(3, "owl", None)]).await.unwrap();
+    assert_eq!(acme.read(count), 3);
+}
+
+/// The put is tried again, the tries end within the lease, and the writer
+/// then closes (DW-1170).
+#[tokio::test]
+async fn a_log_put_that_keeps_failing_closes_the_writer_within_the_lease() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+
+    let before = cluster.store.logs_written.load(Ordering::SeqCst);
+    cluster.store.fault(Some(("log", Fault::Fails)));
+    let failed = tokio::time::timeout(LEASE, acme.write(vec![note(2, "hen", None)]))
+        .await
+        .expect("given up within the lease");
+    assert!(failed.is_err());
+    cluster.store.fault(None);
+    let tries = cluster.store.logs_written.load(Ordering::SeqCst) - before;
+    assert!(tries > 1, "{tries} tries");
+    let closed = acme.write(vec![note(2, "hen", None)]).await.unwrap_err();
+    assert!(
+        matches!(&closed, NodeError::Storage(error) if matches!(error.root(), StorageError::Closed)),
+        "{closed}"
+    );
+}
+
+/// A store that refuses whoever asks is not asked again (DW-1170).
+#[tokio::test]
+async fn a_log_put_refused_for_permission_is_not_tried_again() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+
+    let before = cluster.store.logs_written.load(Ordering::SeqCst);
+    cluster.store.fault(Some(("log", Fault::Refused)));
+    let failed = tokio::time::timeout(
+        Duration::from_secs(5),
+        acme.write(vec![note(2, "hen", None)]),
+    )
+    .await
+    .expect("given up at once");
+    assert!(failed.is_err());
+    cluster.store.fault(None);
+    assert_eq!(
+        cluster.store.logs_written.load(Ordering::SeqCst),
+        before + 1
+    );
+    let closed = acme.write(vec![note(2, "hen", None)]).await.unwrap_err();
+    assert!(
+        matches!(&closed, NodeError::Storage(error) if matches!(error.root(), StorageError::Closed)),
+        "{closed}"
+    );
+}
+
+/// The next try writes the same file over the one that landed (DW-1170).
+#[tokio::test]
+async fn a_log_put_that_landed_and_reported_an_error_is_acknowledged() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+
+    let before = cluster.store.logs_written.load(Ordering::SeqCst);
+    cluster
+        .store
+        .fault(Some(("log", Fault::LandsThenFailsOnce)));
+    acme.write(vec![note(2, "hen", None)])
+        .await
+        .expect("acknowledged by the try after the one that landed");
+    assert_eq!(
+        cluster.store.logs_written.load(Ordering::SeqCst),
+        before + 2
+    );
+    assert!(Arc::ptr_eq(
+        &acme,
+        &node.tenant(&tenant("acme")).await.unwrap()
+    ));
+    acme.write(vec![note(3, "owl", None)]).await.unwrap();
+    assert_eq!(acme.read(count), 3);
 }
 
 #[tokio::test]
@@ -899,7 +1066,7 @@ async fn a_writer_lost_to_a_failed_flush_is_replaced_on_the_next_call() {
         &node.tenant(&tenant("acme")).await.unwrap()
     ));
 
-    cluster.store.fault(Some(("manifest", Fault::Fails)));
+    cluster.store.fault(Some(("manifest", Fault::Refused)));
     assert!(acme.flush().await.is_err());
     cluster.store.fault(None);
 
@@ -1115,7 +1282,7 @@ async fn a_restore_asked_for_again_after_a_try_that_failed_is_made_on_the_tenant
     // The first try reads slowly and then fails as it commits, closing the
     // writer, while the second waits for it.
     *cluster.store.slow.lock().unwrap() = Some(Duration::from_millis(25));
-    cluster.store.fault(Some(("manifest", Fault::FailsOnce)));
+    cluster.store.fault(Some(("manifest", Fault::RefusedOnce)));
     let restoring = || {
         let (node, acme) = (node.clone(), acme.clone());
         tokio::spawn(async move { node.restore(&acme, point, request).await })
@@ -1213,7 +1380,7 @@ async fn a_restore_that_fails_as_it_commits_has_the_tenant_opened_afresh() {
         .unwrap();
     opened.write(vec![note(2, "hen", None)]).await.unwrap();
 
-    cluster.store.fault(Some(("manifest", Fault::Fails)));
+    cluster.store.fault(Some(("manifest", Fault::Refused)));
     assert!(node
         .restore(&acme, Point::Position(kept.position), RequestId::generate())
         .await
@@ -1286,7 +1453,7 @@ async fn a_merge_stopped_by_a_write_that_closed_the_writer_is_counted_as_the_lea
     let cluster = Cluster::new();
     let node = cluster.node();
     let (opened, _, request) = merged_by_a_request(&node, &tenant("acme")).await;
-    cluster.store.fault(Some(("log", Fault::Fails)));
+    cluster.store.fault(Some(("log", Fault::Refused)));
     assert!(opened.write(vec![note(7, "owl", None)]).await.is_err());
     cluster.store.fault(None);
     assert_eq!(node.merges().stopped, LEASE_LOST);
@@ -1301,7 +1468,7 @@ async fn a_merge_stopped_by_a_restore_that_closed_the_writer_is_counted_as_the_l
     let node = cluster.node();
     let acme = tenant("acme");
     let (_opened, kept, request) = merged_by_a_request(&node, &acme).await;
-    cluster.store.fault(Some(("manifest", Fault::Fails)));
+    cluster.store.fault(Some(("manifest", Fault::Refused)));
     assert!(node
         .restore(&acme, Point::Position(kept.position), RequestId::generate())
         .await
@@ -14025,7 +14192,7 @@ async fn a_failed_flush_raises_no_alarm_about_the_database() {
     let marking = Marking::new().await;
     let opened = marking.acme().await;
     let store = &marking.cluster.store;
-    store.fault(Some(("manifest", Fault::Fails)));
+    store.fault(Some(("manifest", Fault::Refused)));
     assert!(opened.flush().await.is_err());
     store.fault(None);
     marking.no_alarm().await;
@@ -14100,7 +14267,7 @@ async fn a_random_run_of_ordinary_failures_raises_no_alarm_about_the_database() 
                 3 => {
                     if let Ok(opened) = node.tenant(&acme).await {
                         let store = &marking.cluster.store;
-                        store.fault(Some(("manifest", Fault::Fails)));
+                        store.fault(Some(("manifest", Fault::Refused)));
                         let _ = opened.flush().await;
                         store.fault(None);
                     }
