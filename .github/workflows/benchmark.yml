@@ -114,6 +114,36 @@ jobs:
           # The gate is not held on synthetic data: only a run that did not
           # finish fails here.
           test -f "$RUNNER_TEMP/results/results.json"
+          # Both engines answered keyword searches under every case, and
+          # found something.
+          python3 - <<'PY'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "results", "results.json")))
+          for name, engine in d["engines"].items():
+              found = {p["case"]: p["results_per_query"] for p in engine["keyword"]}
+              assert len(found) == 4 and all(n > 0 for n in found.values()), (name, found)
+          PY
+      # Both engines end to end at 1024 dimensions (DW-638): the fixture says
+      # them, and the collections are made to match. The broad case alone, as
+      # vellev answers the others exactly at this size. The floor on each
+      # engine's default catches wrong rows or a wrong truth; it need not show
+      # that an index was searched.
+      - name: Harness at 1024 dimensions
+        run: |
+          python scripts/bench-fixture/synthetic.py "$RUNNER_TEMP/wide" --rows 5000 --queries 50 --dimensions 1024
+          taskset -c 3 target/release/vellev-bench \
+            --fixture "$RUNNER_TEMP/wide" --truth "$RUNNER_TEMP/wide/truth/truth.jsonl" \
+            --rows 5000 --out "$RUNNER_TEMP/results-wide" --data "$RUNNER_TEMP/engines-wide" \
+            --vellev-image vellev:bench --weaviate-image "$WEAVIATE_IMAGE" --postgres-image "$POSTGRES_IMAGE" \
+            --reps 1 --limits 10 --cases broad || true
+          python3 - <<'PY'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "results-wide", "results.json")))
+          assert d["dimensions"] == 1024, d["dimensions"]
+          for name, engine in d["engines"].items():
+              found = [p["recall_share"] for p in engine["points"] if "default" in p["label"]]
+              assert found and min(found) >= 0.9, (name, found)
+          PY
       # --matched-only and --disk-report end to end on the same fixture,
       # small (DW-638): fewer points are timed than a full run times, every
       # directory of the engine is reported, and nothing is lost from the
@@ -184,6 +214,7 @@ jobs:
           name: harness-synthetic
           path: |
             ${{ runner.temp }}/results
+            ${{ runner.temp }}/results-wide
             ${{ runner.temp }}/results-f5
             ${{ runner.temp }}/results-stageb
           retention-days: 90
@@ -308,6 +339,7 @@ jobs:
           sha256sum --check --strict wanted.sha256
           zstd -q -d --long=31 passages.jsonl.zst -o "$F/text/passages.jsonl"
           mv queries.jsonl warmup.jsonl "$F/text/"
+          mv manifest.json "$F/vectors/"
           # The archives were made on macOS and carry its AppleDouble
           # entries (._name, extended attributes): metadata, not shards.
           for part in $parts vectors-queries.tar.zst; do

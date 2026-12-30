@@ -533,8 +533,15 @@ when the same tenant's keeps being.
 
 The rows not yet flushed are bounded in bytes too, and writes are refused
 with 429 and a `retry-after` past that bound or near the memory limit
-(`vellev_writes_held_for_memory_total`). Deletes and changes to collections,
-which add no rows, are always taken. **This does not bound the node's
+(`vellev_writes_held_for_memory_total`; those refused as the whole node's
+memory was at its line are counted in
+`vellev_writes_held_at_memory_line_total` too). Two other refusals for rows
+held are counted apart: as many writes already wait for their vectors to be
+made as may (`vellev_writes_held_for_vectors_total`), and rows that cannot be
+flushed, their tenant's flushes failing or its hold out, holding as much as
+they may (`vellev_writes_held_for_unflushable_total`). Deletes and changes to collections,
+which add no rows, are refused for neither of these, nor at the memory line;
+the bound on waiting writes below can refuse them. **This does not bound the node's
 memory: large writes can still get it killed, even one sender at a time.**
 In tests on 2 GiB, 20
 requests of about 30 MiB at once killed the node, and so did one sender of
@@ -555,12 +562,45 @@ requests of about 30 MiB at once killed the node, and so did one sender of
   any of its vectors are made, with 413 `too_large`, however empty the node:
   nothing of it is stored, and sending it again changes nothing. Send it in
   smaller batches; the refusal's `limit` is the bound, in `held_bytes`, which
-  is what the node reckons the rows will take, not the request's length. A
-  retry of a write already taken gets its first answer. The importer makes a
-  refused page an object at a time, which is slow if every page is over the
-  bound: lower `--page` or `--batch-bytes` then. The client's `store_all` does not split
-  again, so lower its batch on a small container. One object over the bound
-  by itself needs a node with more memory.
+  is what the node reckons the rows will take, not the request's length.
+  One write holds a sixteenth of `memory.max` at the most (128 MiB of 2 GiB),
+  however high the bound is set, and is refused the same way past it, with
+  that as its `limit`: it is kept in one log, which a restart holds whole. A
+  write taken by a node with more memory may not open on a smaller one. This
+  refuses writes that earlier releases took. A retry of a write already
+  taken gets its first answer, once there is room for it under the bound on
+  waiting writes below: a 429 before that does not say whether the first try
+  was made. The importer makes a refused page an object at a time, which is
+  slow if every page is over the bound: lower `--page` or `--batch-bytes`
+  then. The client's `store_all` does not split again, so lower its batch on
+  a small container. One object over the bound by itself needs a node with
+  more memory.
+- `VELLEV_WAITING_WRITES_MB` bounds what writes waiting for their commit
+  hold on the node, from before their bodies are read until no part of the
+  commit's work holds them; unset, it is a sixteenth of the smaller of the
+  cgroup's `memory.max` and the machine's memory (128 MiB on 2 GiB), or
+  128 MiB where neither can be read, and 0 is no bound. The node logs the
+  figure and where it came from as it starts. A write is counted as the
+  largest of its body, what its rows would take and what it holds parsed,
+  and vectors the node makes are added. One tenant holds a quarter of the
+  bound at most, but a write over the quarter is taken while its tenant holds
+  nothing else. A write over 256 KiB and within the quarter that names a
+  `Content-Length` and finds no room on the node for its body waits up to
+  ten seconds for it, in a line of 256 at the most (not again at a node it
+  is sent on to). Every other write there is no room for is refused at once,
+  with 429 and a `retry-after`, as is one that needs more room once its body
+  is read and finds none. So a busy node can refuse a write of 256 KiB or
+  less, or one of no stated length, each time it is sent. Over 256 KiB, send
+  a `Content-Length`. An eighth of the bound more is kept for requests of
+  256 KiB or less that add no rows, so that a full node still takes deletes.
+  One write that holds more than the whole bound is refused with 413
+  `too_large`: send it in smaller batches.
+- The body of any request but a query must arrive at
+  `VELLEV_LEAST_BODY_KIB_PER_SECOND` (256) or more while the node keeps that
+  bound: one that has taken longer than ten seconds and what has arrived of
+  it at this speed is refused with 408, and nothing of it is made. 0 for no
+  least speed. `vellev_write_bodies_being_read_bytes` is what of the bound
+  is held for bodies still arriving.
 - While anonymous memory is at or past ten points under the hard line (75%
   of `memory.max` by default) writes are refused while what a flush could
   free is a sixteenth of the bound (16 MiB at 2 GiB) or more, and it is
@@ -576,7 +616,63 @@ requests of about 30 MiB at once killed the node, and so did one sender of
   kept. When the load stopped it took writes again within seconds, with room
   for only some thousands of rows (worked out, not measured). A tenant's rows
   are let go after 15 minutes with no read or write. Alert on
-  `vellev_writes_held_for_memory_total` rising.
+  `vellev_writes_held_for_memory_total` rising, and on
+  `vellev_writes_held_for_unflushable_total`, which says flushes are not going
+  through.
+
+One tenant's data is held to a share of the node besides:
+`VELLEV_TENANT_MEMORY_PERCENT` (25) of `memory.max`, its loaded and unflushed
+live rows together. This is judged by what the node reckons rows take, not by
+the process's measured memory. A write that would take it past is refused with
+507 `over_capacity` (`vellev_writes_over_capacity_total`), which sending again
+does not change: delete rows first, or give the node more memory. Neither
+this limit nor the one on one write refuses a write that only deletes (a
+tenant's backlog and rate limits, and the bound on waiting writes, still
+can). A write that both deletes and adds is judged by what it adds alone,
+with nothing taken off for what it deletes, so at the share it is refused
+whole, with 507 where nothing else would make room:
+send the deletes first, as a write of their own. A write that could not be made
+anyway, as one naming an object that is not there, is told so in place of 507 or
+413; refused with 429, it learns that once there is room. And a write that only
+changes rows there are, taking no more between them than those rows did, is
+taken a twelfth past the share: it is the write's total that is judged, not
+each row. Where it is too much only with writes of the tenant's still being made,
+it is 429 and worth sending again (`vellev_writes_held_for_own_writes_total`).
+So it is where only the vectors of rows not yet flushed keep it out and flushed
+vectors are read from local disk (the file store, or `VELLEV_CACHE_DIR`), as a
+flush then frees them: while flushes are failing it stays 429 until one goes
+through. A flush may free less than reckoned, so a 429 can be followed by a 507.
+With no local copy such a write is 507. 0 for the percentage turns this off, and there is
+no such line where the cgroup has no `memory.max`. A node serving tenants with large
+writes needs at least 4 GiB; one with less starts as ever and says so in its
+log.
+
+The share limits one tenant's size. It is no promise that a node can always be
+restarted. It was measured with one tenant, of one layout of segments, on a
+2 GiB node: two large tenants opening together are not measured, and that the
+same percentage holds on a larger node is assumed. A tenant already over its
+share is not helped by it: its node may need more memory to open it.
+
+Nor does the share count a read copy of the tenant. A node opening a tenant to
+write to it lets go of that copy first, so that the two are not in memory
+together, unless the copy is small and up to date (`docs/releases.md` has the
+limits). An open given up as stalled can still hold memory for a while, beside
+a copy loaded after it.
+
+A tenant more than a twelfth past its share, as one can be on upgrade, is
+refused every write that adds anything, one that makes a row smaller among
+them, as the old row stays until a merge leaves it out: delete rows first.
+Deletes, and writes that change nothing, are not refused for the share.
+
+Rows deleted or replaced stay in memory until a merge leaves them out. While
+they take a tenant more than a sixth past its share, its writes are 429 and
+they are merged away sooner (`vellev_writes_held_for_dead_rows_total`). A
+merge needs room for its build; where there is none the refusals go on, and
+deletes are still taken. A write is 507 for good here only where it is past
+that sixth by itself, none of the tenant's rows is still unflushed, and no
+merge this node may build could ever leave the dead out: give the node more
+memory (`vellev_writes_never_fitting_total`, with a warning naming the
+tenant).
 
 The client crate asks again after a 429, up to its `attempts` (4); a bulk
 load is to keep waiting and asking past that, which it does with
@@ -646,6 +742,16 @@ ctrl-c cuts what is open, waits at most `VELLEV_DRAIN_SECS` for it to end,
 and skips every other wait; the node still lets go of its tenants. A node
 answers `/health/live` as soon as it is up and `/health/ready` once it has reached Postgres; until then
 the API answers 503.
+
+When the stopping node refuses a write another node sent on to it, for a
+tenant it still holds, the node that sent it on waits up to 10 seconds for
+the tenant to be let go, then sends the write to whoever holds it or takes
+the tenant up itself. The refusal is passed back once the time is up; or at
+once if the node that waits is stopping too, if it has no room for the write to
+wait (64 MiB in all, each write counted as at least 64 KiB), or if it is a
+restore. A large write may be answered `uncertain` in place of waiting: a
+stopping node refuses it without reading all of it, and may close the
+connection before its refusal is read.
 
 ```sh
 call() { curl -sS -H 'authorization: Bearer dev-key' -H 'content-type: application/json' "$@"; }
@@ -723,7 +829,7 @@ each day to 35 days, and none after. Off unless set, so an upgrade deletes
 nothing today's 35 days keeps; a tenant's newest backup, and its newest
 holding data, are kept whatever the tiers say. `VELLEV_BACKUP_SHIPPING=true` (off unless set) also ships every commit of
 the tenants a node serves to the backup store as it is made, while every
-node registered runs protocol 2 or later; it never delays or fails a write,
+node registered runs protocol 4 or later; it never delays or fails a write,
 and `vellev_shipping_lag_seconds` says how far behind it is (see the
 runbook). The claim hold
 (`VELLEV_BACKUP_CLAIM_SECS`) must be shorter than `VELLEV_BACKUP_EVERY_SECS`:
@@ -1068,10 +1174,28 @@ dead connection passes to another node rather than waiting with it:
   no thread free for a step is given a quarter of its lease to get one,
   each step, before the wait counts against its writer; a writer held for
   longer than everything it waits on may take counts as stuck, and gives
-  the tenant up.
+  the tenant up. Once its commit is recorded, the work left is in memory,
+  and it has only the time that may take: 5 seconds, and more the more
+  rows the tenant holds and the larger the group of writes. A wait for
+  searches or other reads to finish, or for a thread, is still allowed
+  what it was before the commit was recorded.
 - A commit names the position and head it follows, and Postgres records
   it only on those, so of two writers of one tenant only the one that has
   seen everything committed can commit, whatever their leases say.
+- A write that commits nothing and names no request makes no commit to be
+  refused: a delete of an object that is not stored, an upsert of one as it
+  is stored, or a write refused for what the tenant holds as it is
+  committed (404, 409 or 400). Before
+  answering it the node asks Postgres whether its writer is still the
+  tenant's. Where it is not, or Postgres does not answer, the write is
+  answered `unavailable` (503) with nothing done: send it again. So while
+  Postgres cannot be reached such writes fail too, those that would be
+  refused among them. A tenant that has been removed is answered 404.
+  Such a write can also be taken into one commit with writes that change
+  something or name a request: if that commit fails, it is answered
+  `uncertain` as they are.
+  So may a write the node has taken in as it gives the tenant up, and has
+  not yet come to ask about.
 - A writer whose commit failed, or was given up, stops renewing its lease,
   as does one that holds writes up for longer than every bound on what it
   waits for; whatever was working on the tenant is stopped, and a write
@@ -1460,12 +1584,13 @@ What holds on a local model:
 - A text is cut to its first 51,200 characters before it goes to a local
   model. No model here reads more than 512 tokens of a text, so for
   most texts nothing a model would have read is lost. A text's vector
-  can differ from what the uncut text gave before where much of its
-  first 51,200 characters is what a tokenizer makes one token of or
-  none: words longer than a hundred characters, as long runs of hex or
-  base64 and URLs without a break are, which are one token each
-  whatever their length; and white space, control characters and
-  characters of no width, which are dropped.
+  can differ from what the uncut text gave before only where its first
+  51,200 characters, short of any word the cut splits, come to fewer than
+  512 tokens, as where much of them is what a tokenizer makes one token
+  of or none: unbroken runs of more than a hundred letters and digits,
+  such as long hex, which are one token each whatever their length; and
+  white space, control characters and characters of no width, which are
+  dropped.
 
 What holds on Bedrock and HTTP endpoints:
 
@@ -1703,6 +1828,13 @@ port never serves metrics. Unset, no metrics are served.
   again two seconds before it is due, answered from what is remembered
   meanwhile; nothing is answered from memory longer than ten seconds
   after the lookup that gave it.
+- `vellev_hand_over_waits_total{outcome}`: waits of a write for a node that
+  was stopping to let its tenant go: `let_go`, or given up as the time was
+  up (`timed_out`), too much waited already (`no_room`) or this node was
+  stopping too (`stopping`). A write whose caller leaves is not counted, and
+  one that waits for one node after another is counted for each.
+- `vellev_hand_over_waiting_bytes`: the bytes of the writes that wait so now,
+  each counted as at least 64 KiB.
 - `vellev_tenant_opens_total{kind}`: tenants opened as their `writer` or as
   a `copy` to read from.
 - `vellev_reads_in_flight` and `vellev_reads_waiting`: reads holding a
@@ -1788,6 +1920,16 @@ port never serves metrics. Unset, no metrics are served.
   `vellev_cache_disk_free_bytes` and `vellev_cache_disk_bytes` are the room
   and size of the file system it writes to, spills and all: alert on the
   room, as a full disk stops the cache writing.
+  `vellev_cache_copy_failures_total` counts the copies (and links of one
+  to a new name) the disk refused or did not answer in time; merges'
+  vectors as they are gathered or read back to go up are counted apart
+  (`vellev_merge_spill_failures_total`), a turn to write a copy that is
+  not had is left out, and files not copied for want of room are in
+  `vellev_cache_writes_skipped_total`.
+  `vellev_cache_vectors_held_total` counts the times a segment's vectors
+  were held as built or in memory, their copy taken away each time it was
+  fetched; and `vellev_cache_loading_wait_seconds` how long each wait for
+  a turn to read or write a whole large file took.
   None are reported on a node with no cache.
 - Recall of real searches, with `VELLEV_RECALL_SAMPLE` above 0 (see
   "Sampling recall" below; nothing here is reported without it):

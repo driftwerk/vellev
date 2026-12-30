@@ -14,13 +14,13 @@ use vellev_api::{
     Changes, Code, Collections, Consistency, Content, Counted, Counting,
     Described as CollectionDescribed, Failure, Found, Hybrid, IssuedKey, Keyword, Limits, Missing,
     Nearest, ObjectQuery, Objects, OnlyIf, Outcome, Page, RestorePoint, RestorePoints, RestoreTo,
-    RestoreWindow, Restored, Results, Shipped, Stored, TenantKey, TenantKeys, TenantPage, Tenants,
-    VectorFormat, Weighted, Written, AFTER, CONSISTENCY, REQUEST,
+    RestoreWindow, Restored, Results, Shipped, ShippingRestarted, Stored, TenantKey, TenantKeys,
+    TenantPage, Tenants, VectorFormat, Weighted, Written, AFTER, CONSISTENCY, REQUEST,
 };
 use vellev_core::{
     Collection, CollectionName, Object, ObjectId, Property, RequestId, TenantId, Version,
 };
-use vellev_node::{Freshness, Reader, ShippedPoint};
+use vellev_node::{Freshness, QueryEmbedding, Reader, ShippedPoint};
 use vellev_storage::coordinator::{Incarnation, LogPosition, Point, MAX_RESTORE_WINDOW};
 use vellev_storage::{off_the_runtime, Batch as Writes, Hybrid as HybridQuery, Keywords, Work};
 use vellev_storage::{
@@ -442,9 +442,16 @@ async fn write(
     })?;
     let node = app.node()?;
     let batch = Writes { request, mutations };
+    // What the body came to once parsed, before anything waits.
+    let mut permit = crate::weighed::taken();
+    if let Some(permit) = permit.as_mut() {
+        permit
+            .parsed(&batch)
+            .map_err(|refused| refused.error(tenant))?;
+    }
     node.refuse_unembeddable(tenant, &batch).await?;
     let held = node.tenant(tenant).await?;
-    match held.write(batch).await {
+    match held.write_holding(batch, permit).await {
         Ok(receipt) => Ok(Json(written(receipt))),
         Err(error) => {
             node.give_up_if_unable(&held, &error).await;
@@ -735,6 +742,33 @@ pub async fn backup_status(
     status.stalled = made.stalled;
     status.begins = made.begins.map(|position| position.0);
     Ok(Json(status))
+}
+
+/// Start the tenant's shipping again after the coordinator's database was
+/// restored to an earlier time and left it stalled. Nothing shipped is
+/// deleted or changed. The tenant is given a checkpoint past what was
+/// shipped, counted as a restore, so its collections' identities change and
+/// clients fetch them again; no restore is answered from what was shipped
+/// for the positions between the two histories. Refused as a conflict unless
+/// the run is stalled for a database restored. Made by the node that writes
+/// the tenant; a request named by `x-vellev-request` that failed part way is
+/// finished by asking again.
+#[utoipa::path(
+    post,
+    path = "/v1/tenants/{tenant}/backups/shipping-restart",
+    params(WriteHeaders, ("tenant" = TenantId, Path,)),
+    responses((status = OK, body = ShippingRestarted), (status = "4XX", body = Failure),
+        (status = "5XX", body = Failure)
+    )
+)]
+pub async fn restart_shipping(
+    Shared(app): Shared<App>,
+    Named(tenant): Named<TenantId>,
+    Requested(request): Requested,
+) -> Answer<ShippingRestarted> {
+    let request = request.unwrap_or_else(RequestId::generate);
+    let made = app.node()?.restart_shipping(&tenant, request).await?;
+    Ok(Json(ShippingRestarted::new(made.shared.0, made.base.0)))
 }
 
 /// A backup as the API describes it.
@@ -1163,7 +1197,16 @@ pub struct Deleting {
 }
 
 /// Deleting an object that is not stored changes nothing, unless the
-/// delete is conditional on a version.
+/// delete is conditional on a version. A write that commits nothing and
+/// names no request, one refused for what the tenant holds among them, makes
+/// no commit: the node first asks the coordinator whether its writer is
+/// still the tenant's, and answers `unavailable` (503), with nothing done,
+/// where it is not or the coordinator does not answer, as during an outage
+/// of it. A removed tenant is answered 404. Such a write can also be taken
+/// into one commit with writes that change something or name a request: if
+/// that commit fails, it is answered `uncertain` (503) as they are. So may a
+/// write the node has taken in as it gives the tenant up, and has not yet
+/// come to ask about.
 #[utoipa::path(
     delete,
     path = "/v1/tenants/{tenant}/collections/{collection}/objects/{id}",
@@ -1211,6 +1254,31 @@ fn fused(fused: Fused<'_>, vectors: Carry) -> Found {
     found
 }
 
+/// The reader to search with once a text was embedded with none held
+/// (DW-1214): what was let go may have been a copy, which a write of the
+/// tenant on this node could not have waited out while a model answered.
+/// Refused if the collection was made again meanwhile with another model,
+/// whose vectors the text's is not one of.
+async fn reader_again(
+    app: &App,
+    tenant: &TenantId,
+    fresh: Freshness,
+    collection: &CollectionName,
+    embedded: &QueryEmbedding,
+    stage: &mut metrics::InParts,
+) -> Result<Reader, ApiError> {
+    let again = app.node()?.reader_again(tenant, fresh, embedded);
+    let reader = stage.timed(again).await?;
+    if reader.query_embedding(collection)?.embedding != embedded.embedding {
+        return Err(ApiError::unavailable(format!(
+            "{collection} was given another embedding model while the text was embedded; \
+             ask again"
+        ))
+        .after(Duration::from_secs(1)));
+    }
+    Ok(reader)
+}
+
 /// The objects nearest a vector, or nearest what a text embeds to.
 #[utoipa::path(
     post,
@@ -1231,16 +1299,23 @@ pub async fn nearest(
     let limit = app.limit(asked.limit)?;
     let carry = Carry::asked(asked.vectors, asked.vector_format);
     let oversample = app.oversample(asked.oversample)?;
-    let reader = metrics::timed(Stage::Reader, app.node()?.reader(&tenant, fresh)).await?;
-    let vector = match (asked.vector, &asked.text) {
-        (Some(vector), None) => vector,
-        (None, Some(text)) => metrics::timed(Stage::Embed, reader.query_vector(&collection, text))
-            .await?
-            .ok_or_else(|| {
-                ApiError::invalid(format!(
-                    "{collection} has no vector for that text; send a vector"
-                ))
-            })?,
+    let mut waited = metrics::InParts::of(Stage::Reader);
+    let reader = waited.timed(app.node()?.reader(&tenant, fresh)).await?;
+    let (reader, vector) = match (asked.vector, &asked.text) {
+        (Some(vector), None) => (reader, vector),
+        (None, Some(text)) => {
+            let embedded = reader.query_embedding(&collection)?;
+            drop(reader);
+            let vector = metrics::timed(Stage::Embed, embedded.vector(text))
+                .await?
+                .ok_or_else(|| {
+                    ApiError::invalid(format!(
+                        "{collection} has no vector for that text; send a vector"
+                    ))
+                })?;
+            let again = reader_again(&app, &tenant, fresh, &collection, &embedded, &mut waited);
+            (again.await?, vector)
+        }
         _ => return Err(ApiError::invalid("send either a vector or a text")),
     };
     let sampling = app.sampler().cloned();
@@ -1355,34 +1430,40 @@ pub async fn hybrid(
     let candidates = app.candidates(asked.candidates)?;
     let oversample = app.hybrid_oversample(asked.oversample, limit)?;
     let alpha = asked.alpha.unwrap_or(DEFAULT_ALPHA);
-    let reader = metrics::timed(Stage::Reader, app.node()?.reader(&tenant, fresh)).await?;
+    let mut waited = metrics::InParts::of(Stage::Reader);
+    let reader = waited.timed(app.node()?.reader(&tenant, fresh)).await?;
     let weighs_meaning = alpha > 0.0 && alpha <= 1.0;
     // Why the words alone decide, if the text could not be embedded: as
     // the search would have been refused had it not fallen back.
-    let (vector, degraded_by) = match asked.vector {
-        Some(vector) => (Some(vector), None),
-        None if !weighs_meaning => (None, None),
-        None => match metrics::timed(Stage::Embed, reader.query_vector(&collection, &asked.text))
-            .await
-        {
-            Ok(vector) => (vector, None),
-            Err(vellev_node::NodeError::Embed(error)) => {
-                // A fault that stands was said where it was met, once for
-                // as long as it stands; one that may pass is said here.
-                let refused = match error.lasting() {
-                    Some(_) => {
-                        tracing::debug!(%error, "searching by words alone");
-                        Code::ModelUnavailable
-                    }
-                    None => {
-                        tracing::warn!(%error, "searching by words alone");
-                        Code::Unavailable
-                    }
-                };
-                (None, Some(refused))
-            }
-            Err(error) => return Err(error.into()),
-        },
+    let (reader, vector, degraded_by) = match asked.vector {
+        Some(vector) => (reader, Some(vector), None),
+        None if !weighs_meaning => (reader, None, None),
+        None => {
+            let embedded = reader.query_embedding(&collection)?;
+            drop(reader);
+            let made = metrics::timed(Stage::Embed, embedded.vector(&asked.text)).await;
+            let (vector, degraded_by) = match made {
+                Ok(vector) => (vector, None),
+                Err(vellev_node::NodeError::Embed(error)) => {
+                    // A fault that stands was said where it was met, once for
+                    // as long as it stands; one that may pass is said here.
+                    let refused = match error.lasting() {
+                        Some(_) => {
+                            tracing::debug!(%error, "searching by words alone");
+                            Code::ModelUnavailable
+                        }
+                        None => {
+                            tracing::warn!(%error, "searching by words alone");
+                            Code::Unavailable
+                        }
+                    };
+                    (None, Some(refused))
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let again = reader_again(&app, &tenant, fresh, &collection, &embedded, &mut waited);
+            (again.await?, vector, degraded_by)
+        }
     };
     let sampling = app.sampler().cloned();
     let (named, own_oversample) = (collection.clone(), asked.oversample.is_some());
