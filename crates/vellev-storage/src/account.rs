@@ -692,13 +692,6 @@ impl Drop for Entered {
     }
 }
 
-impl<F> Accounted<F> {
-    /// The account it books to, if it books.
-    pub fn account(&self) -> Option<Arc<Account>> {
-        self.account.clone()
-    }
-}
-
 /// See [`Account::of`].
 pub struct Accounted<F> {
     future: ManuallyDrop<Pin<Box<F>>>,

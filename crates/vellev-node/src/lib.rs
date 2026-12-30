@@ -4079,9 +4079,10 @@ impl Node {
     /// What the last sweep found this node holding, as it began: each tenant
     /// as the memory budget counts it, from its rows' sizes, put right by
     /// what its load took. The loads under way, abandoned merges and what is
-    /// kept of backup records, which the budget is also held to, are not in it. Read without holding any
-    /// tenant, so that reading it, as /metrics does, never keeps a tenant
-    /// from being let go. All zero until the first sweep.
+    /// kept of backup records, which the budget is also held to, are not in
+    /// it. Read without holding any tenant, so that reading it, as /metrics
+    /// does, never keeps a tenant from being let go. All zero until the first
+    /// sweep.
     pub fn census(&self) -> Census {
         *self.0.census.lock().expect("census lock")
     }
