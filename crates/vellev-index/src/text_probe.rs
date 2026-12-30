@@ -35,6 +35,12 @@ static HELD: Mutex<Vec<Compact>> = Mutex::new(Vec::new());
 /// How many of a small block's numbers a direct build holds at once.
 const SMALL: usize = 16 * 1024;
 
+/// A part ends before the word that would take it past this many postings,
+const PART_POSTINGS: usize = 1 << 20;
+/// or past this many bytes of reserved arrays, as asked for, not as the
+/// allocator rounds them. A word larger than either has a part to itself.
+const PART_BYTES: usize = 8 << 20;
+
 pub fn set(way: Way) {
     WAY.store(way as u8, Ordering::SeqCst);
 }
@@ -70,6 +76,15 @@ pub fn held() -> usize {
     HELD.lock().expect("held lock").len()
 }
 
+/// How many parts the compact indexes held aside are in. Allocates nothing.
+pub fn held_parts() -> usize {
+    let held = HELD.lock().expect("held lock");
+    held.iter()
+        .flat_map(|compact| &compact.fields)
+        .map(|(_, field)| field.parts.len())
+        .sum()
+}
+
 /// Free the compact indexes held aside.
 pub fn drop_held() {
     let mut held = HELD.lock().expect("held lock");
@@ -82,10 +97,11 @@ pub fn take_held() -> Vec<Compact> {
     std::mem::take(&mut *HELD.lock().expect("held lock"))
 }
 
-/// One property's words in order, each with the rows holding it, in arrays
-/// made at their exact sizes.
+/// A run of one property's words in order, each with the rows holding it, in
+/// arrays made at their exact sizes. Its offsets and places count from its own
+/// start.
 #[derive(Debug, PartialEq)]
-struct CompactField {
+struct CompactPart {
     words: String,
     /// Where each word begins in `words`, and the end of the last.
     word_at: Vec<u32>,
@@ -101,23 +117,22 @@ struct CompactField {
     blocks: Vec<Block>,
 }
 
-impl CompactField {
-    /// Room for `words` words of `bytes` of text and `postings` postings.
-    fn with_room(words: usize, bytes: usize, postings: usize, blocks: usize) -> Self {
-        let mut field = Self {
-            words: String::with_capacity(bytes),
-            word_at: Vec::with_capacity(words + 1),
-            starts: Vec::with_capacity(words + 1),
-            holders: Vec::with_capacity(postings),
-            frequencies: Vec::with_capacity(postings),
-            over: Vec::new(),
-            blocks_at: Vec::with_capacity(words + 1),
-            blocks: Vec::with_capacity(blocks),
+impl CompactPart {
+    fn with_room(room: Room) -> Self {
+        let mut part = Self {
+            words: String::with_capacity(room.bytes),
+            word_at: Vec::with_capacity(room.words + 1),
+            starts: Vec::with_capacity(room.words + 1),
+            holders: Vec::with_capacity(room.postings),
+            frequencies: Vec::with_capacity(room.postings),
+            over: Vec::with_capacity(room.over),
+            blocks_at: Vec::with_capacity(room.words + 1),
+            blocks: Vec::with_capacity(room.blocks),
         };
-        field.word_at.push(0);
-        field.starts.push(0);
-        field.blocks_at.push(0);
-        field
+        part.word_at.push(0);
+        part.starts.push(0);
+        part.blocks_at.push(0);
+        part
     }
 
     fn len(&self) -> usize {
@@ -167,6 +182,90 @@ impl CompactField {
     }
 }
 
+/// What a part, or one word of it, needs room for.
+#[derive(Debug, Clone, Copy, Default)]
+struct Room {
+    words: usize,
+    bytes: usize,
+    postings: usize,
+    blocks: usize,
+    over: usize,
+}
+
+impl Room {
+    /// The bytes of the arrays a part of this much reserves.
+    fn reserved(&self) -> usize {
+        self.bytes
+            + 3 * std::mem::size_of::<u32>() * (self.words + 1)
+            + (std::mem::size_of::<u32>() + 1) * self.postings
+            + std::mem::size_of::<Block>() * self.blocks
+            + std::mem::size_of::<(u32, u32)>() * self.over
+    }
+
+    fn plus(self, other: Self) -> Self {
+        Self {
+            words: self.words + other.words,
+            bytes: self.bytes + other.bytes,
+            postings: self.postings + other.postings,
+            blocks: self.blocks + other.blocks,
+            over: self.over + other.over,
+        }
+    }
+}
+
+/// The room each part needs, from each word's, in word order. A property with
+/// no words has one empty part.
+fn cuts(words: impl Iterator<Item = Room>) -> Vec<Room> {
+    let mut parts = Vec::new();
+    let mut part = Room::default();
+    for word in words {
+        let with = part.plus(word);
+        if part.words > 0 && (with.postings > PART_POSTINGS || with.reserved() > PART_BYTES) {
+            parts.push(part);
+            part = word;
+        } else {
+            part = with;
+        }
+    }
+    parts.push(part);
+    parts
+}
+
+/// One property's words in order, in one or more parts.
+#[derive(Debug, PartialEq)]
+struct CompactField {
+    parts: Vec<CompactPart>,
+}
+
+impl CompactField {
+    /// How many words.
+    fn len(&self) -> usize {
+        self.parts.iter().map(CompactPart::len).sum()
+    }
+
+    /// Every word's part and place in it, in word order.
+    fn words(&self) -> impl Iterator<Item = (&CompactPart, usize)> {
+        self.parts
+            .iter()
+            .flat_map(|part| (0..part.len()).map(move |word| (part, word)))
+    }
+
+    /// The part holding `token`, found by the parts' first words, and its
+    /// place there.
+    fn find(&self, token: &str) -> Option<(&CompactPart, usize)> {
+        let after = self
+            .parts
+            .partition_point(|part| part.len() > 0 && part.word(0) <= token);
+        let part = &self.parts[after.checked_sub(1)?];
+        part.find(token).map(|word| (part, word))
+    }
+
+    fn bytes(&self) -> usize {
+        heap::vec_bytes::<CompactPart>(self.parts.capacity())
+            + self.parts.iter().map(CompactPart::bytes).sum::<usize>()
+    }
+}
+
 /// One collection's text of one segment, compact, by property in name order.
 #[derive(Debug, PartialEq)]
 pub struct Compact {
@@ -180,6 +279,14 @@ fn grown(len: usize) -> usize {
 }
 
 impl Compact {
+    /// How many parts each property is in.
+    pub fn parts(&self) -> Vec<usize> {
+        self.fields
+            .iter()
+            .map(|(_, field)| field.parts.len())
+            .collect()
+    }
+
     pub fn bytes(&self) -> usize {
         self.fields.iter().map(|(_, field)| field.bytes()).sum()
     }
@@ -191,16 +298,15 @@ impl Compact {
         let (Some((_, field)), Some(kept)) = (found, text.fields.get(property)) else {
             return Vec::new();
         };
-        let Some(word) = field.find(token) else {
+        let Some((part, word)) = field.find(token) else {
             return Vec::new();
         };
-        field
-            .range(word)
+        part.range(word)
             .map(|at| {
-                let holder = field.holders[at] as usize;
+                let holder = part.holders[at] as usize;
                 Posting {
                     row: kept.rows[holder],
-                    frequency: field.frequency(at),
+                    frequency: part.frequency(at),
                     length: kept.lengths[holder],
                 }
             })
@@ -220,17 +326,17 @@ impl Compact {
                     && of.lengths == left.lengths
                     && of.postings.len() == field.len()
                     && of.postings.iter().all(|(token, postings)| {
-                        let Some(word) = field.find(token) else {
+                        let Some((part, word)) = field.find(token) else {
                             return false;
                         };
-                        let blocks = field.blocks_at[word] as usize
-                            ..field.blocks_at[word + 1] as usize;
-                        field.holders[field.range(word)] == postings.holders[..]
-                            && field
+                        let blocks =
+                            part.blocks_at[word] as usize..part.blocks_at[word + 1] as usize;
+                        part.holders[part.range(word)] == postings.holders[..]
+                            && part
                                 .range(word)
-                                .map(|at| field.frequency(at))
+                                .map(|at| part.frequency(at))
                                 .eq(postings.frequencies.iter().copied())
-                            && field.blocks[blocks] == postings.blocks[..]
+                            && part.blocks[blocks] == postings.blocks[..]
                     })
             })
     }
@@ -250,11 +356,11 @@ impl Compact {
             let mut postings = field.rows.capacity() * 4 + field.lengths.capacity() * 4;
             shape.per_row = vec![0u32; field.rows.len()];
             shape.row_bytes = vec![0u32; field.rows.len()];
-            for word in 0..of.len() {
-                let token = of.word(word);
+            for (part, word) in of.words() {
+                let token = part.word(word);
                 shape.vocabulary.add(token);
                 shape.token_bytes += token.len();
-                let holders = &of.holders[of.range(word)];
+                let holders = &part.holders[part.range(word)];
                 shape.holders += holders.len();
                 for holder in holders {
                     if let Some(count) = shape.per_row.get_mut(*holder as usize) {
@@ -292,27 +398,41 @@ pub fn convert(text: &mut TextIndex, every: usize, tokens: &mut [usize]) {
     for (name, field) in &mut text.fields {
         let mut words: Vec<_> = std::mem::take(&mut field.postings).into_iter().collect();
         words.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let bytes = words.iter().map(|(word, _)| word.len()).sum();
-        let postings = words.iter().map(|(_, of)| of.holders.len()).sum();
-        let blocks = words.iter().map(|(_, of)| of.blocks.len()).sum();
-        let mut made = CompactField::with_room(words.len(), bytes, postings, blocks);
-        for (word, of) in words {
-            made.words.push_str(&word);
-            made.word_at.push(made.words.len() as u32);
-            for frequency in &of.frequencies {
-                let small = u8::try_from(*frequency).unwrap_or(u8::MAX);
-                if small == u8::MAX {
-                    made.over.push((made.frequencies.len() as u32, *frequency));
-                }
-                made.frequencies.push(small);
+        let rooms = cuts(words.iter().map(|(word, of)| {
+            Room {
+                words: 1,
+                bytes: word.len(),
+                postings: of.holders.len(),
+                blocks: of.blocks.len(),
+                over: of
+                    .frequencies
+                    .iter()
+                    .filter(|frequency| **frequency >= u32::from(u8::MAX))
+                    .count(),
             }
-            made.holders.extend_from_slice(&of.holders);
-            made.starts.push(made.holders.len() as u32);
-            made.blocks.extend_from_slice(&of.blocks);
-            made.blocks_at.push(made.blocks.len() as u32);
+        }));
+        let mut parts = Vec::with_capacity(rooms.len());
+        let mut words = words.into_iter();
+        for room in rooms {
+            let mut made = CompactPart::with_room(room);
+            for (word, of) in words.by_ref().take(room.words) {
+                made.words.push_str(&word);
+                made.word_at.push(made.words.len() as u32);
+                for frequency in &of.frequencies {
+                    let small = u8::try_from(*frequency).unwrap_or(u8::MAX);
+                    if small == u8::MAX {
+                        made.over.push((made.frequencies.len() as u32, *frequency));
+                    }
+                    made.frequencies.push(small);
+                }
+                made.holders.extend_from_slice(&of.holders);
+                made.starts.push(made.holders.len() as u32);
+                made.blocks.extend_from_slice(&of.blocks);
+                made.blocks_at.push(made.blocks.len() as u32);
+            }
+            parts.push(made);
         }
-        made.over.shrink_to_fit();
-        fields.push((name.clone(), made));
+        fields.push((name.clone(), CompactField { parts }));
     }
     Compact { fields }.keep(text, every, tokens);
 }
@@ -326,6 +446,8 @@ struct Gathered {
     numbers: HashMap<String, u32>,
     /// How many rows hold each word, by its number.
     counts: Vec<u32>,
+    /// How many rows hold a word 255 times or more, by its number.
+    often: HashMap<u32, usize>,
     /// Row after row: how many words, then each word's number and how often.
     small: Vec<Vec<u32>>,
     token_bytes: usize,
@@ -379,6 +501,9 @@ impl Builder {
                     field.token_bytes += bytes;
                 }
                 field.counts[number as usize] += 1;
+                if frequency >= u32::from(u8::MAX) {
+                    *field.often.entry(number).or_default() += 1;
+                }
                 field.holders += 1;
                 field.tokenized_bytes += std::mem::size_of::<(String, u32)>() + bytes;
                 block.push(number);
@@ -399,6 +524,7 @@ impl Builder {
                 lengths,
                 numbers,
                 counts,
+                often,
                 small,
                 token_bytes,
                 holders,
@@ -406,23 +532,38 @@ impl Builder {
             } = gathered;
             let mut words: Vec<(String, u32)> = numbers.into_iter().collect();
             words.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            let blocks = counts
+            let rooms = cuts(words.iter().map(|(word, number)| {
+                let count = counts[*number as usize] as usize;
+                Room {
+                    words: 1,
+                    bytes: word.len(),
+                    postings: count,
+                    blocks: count.div_ceil(BLOCK),
+                    over: often.get(number).copied().unwrap_or(0),
+                }
+            }));
+            // All at once: the rows fill them in any order of words.
+            let mut parts: Vec<CompactPart> = rooms
                 .iter()
-                .map(|count| (*count as usize).div_ceil(BLOCK))
-                .sum();
-            let mut made = CompactField::with_room(words.len(), token_bytes, holders, blocks);
-            // Where each word's next posting goes, by its number.
-            let mut next = vec![0u32; words.len()];
-            let mut start = 0;
-            for (word, number) in words {
-                made.words.push_str(&word);
-                made.word_at.push(made.words.len() as u32);
-                next[number as usize] = start;
-                start += counts[number as usize];
-                made.starts.push(start);
+                .map(|room| CompactPart::with_room(*room))
+                .collect();
+            // Where each word's next posting goes, by its number: the part
+            // and the place in it.
+            let mut next = vec![(0u32, 0u32); words.len()];
+            let mut words = words.into_iter();
+            for (at, (part, room)) in parts.iter_mut().zip(&rooms).enumerate() {
+                let mut start = 0;
+                for (word, number) in words.by_ref().take(room.words) {
+                    part.words.push_str(&word);
+                    part.word_at.push(part.words.len() as u32);
+                    next[number as usize] = (at as u32, start);
+                    start += counts[number as usize];
+                    part.starts.push(start);
+                }
+                part.holders.resize(room.postings, 0);
+                part.frequencies.resize(room.postings, 0);
             }
-            made.holders.resize(holders, 0);
-            made.frequencies.resize(holders, 0);
+            drop(words);
             let mut holder = 0;
             for block in small {
                 let mut at = 0;
@@ -430,36 +571,38 @@ impl Builder {
                     let held = block[at] as usize;
                     at += 1;
                     for pair in block[at..at + 2 * held].chunks_exact(2) {
-                        let place = next[pair[0] as usize] as usize;
-                        next[pair[0] as usize] += 1;
-                        made.holders[place] = holder;
+                        let (part, place) = next[pair[0] as usize];
+                        next[pair[0] as usize].1 += 1;
+                        let part = &mut parts[part as usize];
+                        part.holders[place as usize] = holder;
                         let small = u8::try_from(pair[1]).unwrap_or(u8::MAX);
-                        made.frequencies[place] = small;
+                        part.frequencies[place as usize] = small;
                         if small == u8::MAX {
-                            made.over.push((place as u32, pair[1]));
+                            part.over.push((place, pair[1]));
                         }
                     }
                     at += 2 * held;
                     holder += 1;
                 }
             }
-            made.over.sort_unstable();
-            made.over.shrink_to_fit();
-            for word in 0..made.len() {
-                let range = made.range(word);
-                for first in range.clone().step_by(BLOCK) {
-                    let mut bound = Block {
-                        max_frequency: 0,
-                        min_length: u32::MAX,
-                    };
-                    for place in first..range.end.min(first + BLOCK) {
-                        bound.max_frequency = bound.max_frequency.max(made.frequency(place));
-                        let length = lengths[made.holders[place] as usize];
-                        bound.min_length = bound.min_length.min(length);
+            for made in &mut parts {
+                made.over.sort_unstable();
+                for word in 0..made.len() {
+                    let range = made.range(word);
+                    for first in range.clone().step_by(BLOCK) {
+                        let mut bound = Block {
+                            max_frequency: 0,
+                            min_length: u32::MAX,
+                        };
+                        for place in first..range.end.min(first + BLOCK) {
+                            bound.max_frequency = bound.max_frequency.max(made.frequency(place));
+                            let length = lengths[made.holders[place] as usize];
+                            bound.min_length = bound.min_length.min(length);
+                        }
+                        made.blocks.push(bound);
                     }
-                    made.blocks.push(bound);
+                    made.blocks_at.push(made.blocks.len() as u32);
                 }
-                made.blocks_at.push(made.blocks.len() as u32);
             }
             text.fields.insert(
                 name.clone(),
@@ -472,7 +615,7 @@ impl Builder {
                     tokenized_bytes,
                 },
             );
-            fields.push((name, made));
+            fields.push((name, CompactField { parts }));
         }
         Compact { fields }.keep(&text, every, tokens);
         text

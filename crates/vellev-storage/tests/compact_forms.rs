@@ -2,19 +2,30 @@
 //! text compactly qualifies, converting today's index or building directly,
 //! and how large a resting node each could bear. All figures are MiB.
 //!
-//! A CHECK WAS REMOVED AFTER IT FAILED, on Kingsley's decision: the run
-//! before this one had also to find today's median reload peak near that of
-//! run 52407949105, and failed it. These rules, the independent reviewer's,
-//! were fixed after that run and before this one. It is one run, and nothing
-//! from run 52412791855 is used.
+//! WHAT CHANGED SINCE RUN 52701793255 (head c0e50d7e): the compact forms are
+//! held in parts, as points 5 and 7 of design draft 3 have them. A part ends
+//! before the word that would take it past 1,048,576 postings or 8 MiB of
+//! reserved arrays. Convert reserves a part's arrays only when its turn comes,
+//! each word's old postings freed as copied. Direct cuts the same parts, so
+//! that rule 5 can still ask both ways for the same finished form; it
+//! reserves them all at once, as it did its one. The one-segment rule below is
+//! now judged, and the parts are counted and printed. Rules 1 to 5, the
+//! limits, the rounds and the layouts are as they were.
 //!
-//! The run counts only if every round completes, all built-in checks hold,
-//! and today's arm rests (median) within 1 of 304.0 at 5 segments and 332.3
-//! at 11. Anything else does not count: no verdict, and no further run
-//! without a new decision. Today's peak is printed, with no range.
-//! The checks in the merges at the end are among them, though no figure there
-//! is judged. They run after the verdicts are printed, so a verdict stands
-//! only if the whole test then passes.
+//! Kingsley allowed this run on 30 December. It runs ONCE, and is not repeated
+//! for a better result.
+//!
+//! Run 52701793255 was itself made with a check removed, after the run before
+//! it failed it (today's median reload peak near that of run 52407949105), on
+//! Kingsley's decision; it stays removed.
+//!
+//! The run counts only if the job runs to its end within its time, every round
+//! completes, all built-in checks hold, and today's arm rests (median) within
+//! 1 of 304.0 at 5 segments and 332.3 at 11. Anything else does not count: no
+//! verdict, and no further run without a new decision. Today's peak is
+//! printed, with no range. The checks in the merges at the end are among them,
+//! though no figure there is judged. They run after the verdicts are printed,
+//! so a verdict stands only if the whole test then passes.
 //!
 //! Each layout is reloaded in 18 rounds: all six orders of the three forms,
 //! three times each.
@@ -41,6 +52,12 @@
 //!
 //! One real merge of a whole customer for each way is measured against its
 //! estimate. Reported only: it picks no way.
+//!
+//! One segment of a whole customer, today's merge reloaded twice each way:
+//! Convert is not taken if the higher of its two peaks is over the lower of
+//! today's two, whatever it says above. Judged only if the run counts.
+//!
+//! Only Convert's figures replace any of run 52701793255's.
 
 mod common;
 
@@ -245,6 +262,11 @@ fn compared(
         assert_eq!(compact.len(), 1, "one compact index a build");
         let compact = compact.remove(0);
         matched &= compact.same_as(&kept, &today);
+        println!(
+            "parts way={way:?} rows={} parts_by_property={:?}",
+            rows.len(),
+            compact.parts()
+        );
         // Looked up as a reader would.
         for property in properties {
             for token in words {
@@ -614,6 +636,7 @@ async fn reload(store: &Store, way: Way, segments: usize, held_at_once: usize) -
         .collect();
     let tokens = follower.partition().replayed().tokenized_at_once;
     let compact = probe::held();
+    let parts = probe::held_parts();
     drop(follower);
     probe::drop_held();
     let left = now().saturating_sub(before);
@@ -625,7 +648,7 @@ async fn reload(store: &Store, way: Way, segments: usize, held_at_once: usize) -
         .collect();
     println!(
         "reload way={way:?} peak_mib={:.1} rest_mib={:.1} seconds={seconds:.2} \
-         tokens_held={tokens} left_mib={:.1} highest_by_rows_decoded={}",
+         tokens_held={tokens} parts={parts} left_mib={:.1} highest_by_rows_decoded={}",
         mib(peak),
         mib(rest),
         mib(left),
@@ -800,10 +823,27 @@ async fn test_one() {
     // And that one segment reloaded.
     let store = merged_today.expect("today's merge");
     reload(&store, Way::Today, 1, TOKENIZED_AT_ONCE).await;
+    let (mut today_low, mut convert_high) = (f64::MAX, f64::MIN);
     for way in WAYS {
         for _ in 0..2 {
             let of = reload(&store, way, 1, TOKENIZED_AT_ONCE).await;
             println!("one segment {way:?} reload_peak_mib={:.1}", of.peak);
+            match way {
+                Way::Today => today_low = today_low.min(of.peak),
+                Way::Convert => convert_high = convert_high.max(of.peak),
+                Way::Direct | Way::Off => {}
+            }
         }
     }
+    let verdict = if !counts {
+        "not judged: the run does not count"
+    } else if convert_high <= today_low {
+        "holds"
+    } else {
+        "fails: Convert is not taken"
+    };
+    println!(
+        "verdict one_segment Convert: {verdict} (convert_high={convert_high:.3} \
+         today_low={today_low:.3})"
+    );
 }
