@@ -12,6 +12,9 @@
 //! and today's arm rests (median) within 1 of 304.0 at 5 segments and 332.3
 //! at 11. Anything else does not count: no verdict, and no further run
 //! without a new decision. Today's peak is printed, with no range.
+//! The checks in the merges at the end are among them, though no figure there
+//! is judged. They run after the verdicts are printed, so a verdict stands
+//! only if the whole test then passes.
 //!
 //! Each layout is reloaded in 18 rounds: all six orders of the three forms,
 //! three times each.
