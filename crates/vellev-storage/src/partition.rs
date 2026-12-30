@@ -1985,7 +1985,10 @@ impl Partition {
         if !held.is_empty() {
             let asked = catalog.clone();
             let wanted: HashSet<_> = manifest.segments.iter().map(|m| m.key.clone()).collect();
-            (held, lacking) = blocking(move || {
+            // What is held is part of what the state is freed with, also where
+            // this is given up (DW-1214).
+            let whole = self.state.whole();
+            let (looked, _whole) = blocking_held(whole, move || {
                 let lacking = held
                     .iter()
                     .filter(|(key, loaded)| wanted.contains(*key) && loaded.to_index_again(&asked))
@@ -1994,6 +1997,7 @@ impl Partition {
                 (held, lacking)
             })
             .await?;
+            (held, lacking) = looked;
         }
         for meta in &manifest.segments {
             if !lacking.contains(&meta.key) {
@@ -2008,12 +2012,14 @@ impl Partition {
                 .ok_or_else(|| StorageError::Background("no slot to decode in".to_string()))?;
             let (key, catalog) = (meta.key.clone(), catalog.clone());
             let (threads, working) = (threads.clone(), decodes.clone());
-            let (indexed, took) = blocking(move || {
+            let whole = self.state.whole();
+            let (indexed, _whole) = blocking_held(whole, move || {
                 let _slot = slot;
                 working.held_here();
                 threads.run(move || loaded.indexed_again(&key, &catalog))
             })
-            .await??;
+            .await?;
+            let (indexed, took) = indexed?;
             again += took;
             held.insert(meta.key.clone(), indexed);
         }
