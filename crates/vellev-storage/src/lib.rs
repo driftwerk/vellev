@@ -48,7 +48,7 @@ pub use answers::KEPT_FOR as ANSWERS_KEPT_FOR;
 pub use blobs::{Disk, Local, Transfers};
 pub use error::{Capped, Lacking, Over, Refusal, Refused, Result, StorageError};
 pub use exact::ExactScan;
-pub use group::{GroupCommitter, GROUP_MOST};
+pub use group::{GroupCommitter, Kept, GROUP_MOST};
 pub use hybrid::{
     default_oversample, Fused, Hybrid, VectorLeg, DEFAULT_ALPHA, DEFAULT_CANDIDATES,
     HYBRID_DEFAULT_RESCORE,

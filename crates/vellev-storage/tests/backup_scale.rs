@@ -33,6 +33,9 @@ impl Held for Always {
     async fn held(&self) -> vellev_storage::Result<bool> {
         Ok(true)
     }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
     fn still(&self) -> bool {
         true
     }
@@ -284,7 +287,7 @@ async fn what_a_pass_costs() {
 
         let (before, at) = (metered.calls(), Instant::now());
         backups
-            .prune(owner, retention.clone(), &Always)
+            .prune(&cleaned(), owner, retention.clone(), &Always)
             .await
             .unwrap();
         prune += metered.calls().since(before);
@@ -356,7 +359,7 @@ async fn later_passes(
             backups.complete(copied, &Always).await.unwrap();
             let (before, at) = (metered.calls(), Instant::now());
             backups
-                .prune(owner, retention.clone(), &Always)
+                .prune(&cleaned(), owner, retention.clone(), &Always)
                 .await
                 .unwrap();
             let calls = metered.calls().since(before);

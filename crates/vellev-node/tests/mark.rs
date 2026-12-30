@@ -3,6 +3,8 @@
 //! round is never started here: rounds are run by hand, so that each gate is
 //! proved apart from the timer.
 
+#[path = "../../vellev-storage/tests/counting/mod.rs"]
+mod counting;
 mod database;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use counting::Counting;
 use database::{run as run_on, Database, Slot};
 use futures::stream::BoxStream;
 use object_store::memory::InMemory;
@@ -1340,12 +1343,17 @@ fn not_covered_naming<T: std::fmt::Debug>(refused: Result<T, NodeError>, named: 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn shipping_is_started_again_after_a_restored_database_leaves_the_store_ahead() {
-    started_again_and_restored_twice(false).await;
+    started_again_and_restored_twice(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn shipping_is_started_again_after_writes_to_a_restored_database_fork_the_run() {
-    started_again_and_restored_twice(true).await;
+    started_again_and_restored_twice(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn shipping_is_started_again_after_a_step_cut_before_the_re_base_is_asked_again() {
+    started_again_and_restored_twice(false, true).await;
 }
 
 /// DW-1214. The step opens the tenant to be written, so while a copy of it on
@@ -1584,7 +1592,9 @@ impl Parted {
 /// DW-1139: the operator's step starts shipping again: nothing shipped is
 /// deleted or changed, and no restore answers for the positions between the
 /// histories. Then the database is restored a second time, to before both.
-async fn started_again_and_restored_twice(forked: bool) {
+/// With `cut`, the step is first cut before the run is based again, and then
+/// asked again under the same id.
+async fn started_again_and_restored_twice(forked: bool, cut: bool) {
     let Some(parted) = parted(forked).await else {
         return;
     };
@@ -1596,9 +1606,16 @@ async fn started_again_and_restored_twice(forked: bool) {
     let current = parted.written().await;
     let before = held(&parted.backups).await;
     let request = RequestId::generate();
+    let cut_at = match cut {
+        true => Some(parted.cut(request).await),
+        false => None,
+    };
     let made = parted.step(request).await.unwrap();
     assert_eq!(made.shared, restored_to);
     assert!(made.base > parted.newest, "{made:?}");
+    if let Some(cut_at) = cut_at {
+        assert_eq!(made.base, cut_at, "the cut step is finished");
+    }
     // Asked again, its answer lost: the same, and nothing more committed.
     let at = committed(parted.coordinator.as_ref()).await;
     assert_eq!(parted.step(request).await.unwrap(), made);
@@ -3034,4 +3051,72 @@ async fn a_run_based_again_inside_a_break_stalls_and_the_step_starts_it_past() {
         .restored(ShippedPoint::Position(again.base))
         .await
         .unwrap();
+}
+
+/// The same database restored under an open writer as in
+/// `a_strong_read_is_not_answered_from_a_history_that_parted`, with the
+/// writer's own position past what is committed: the case that needs the
+/// holder besides the committed state. It is asked for in the one call that
+/// reads the committed state, and not by a second one (DW-1190).
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_strong_read_past_the_committed_position_asks_the_coordinator_once() {
+    let Some(database) = Database::new().await else {
+        return;
+    };
+    let store = Store::new();
+    let (coordinator, pool) = database.coordinator().await;
+    let node = node_over(coordinator, store.clone(), |_| {});
+    sound(&[&node]).await;
+    made(&node, "acme").await;
+    node.shutdown().await;
+    pool.close().await;
+    database.back_up().await;
+
+    let (coordinator, _pool) = database.coordinator().await;
+    let counting = Arc::new(Counting::over(coordinator));
+    // No copy's poller reads the committed state while the read is counted.
+    let a = node_over(counting.clone(), store.clone(), |settings| {
+        settings.follow_every = Duration::from_secs(60 * 60);
+    });
+    let open = a.tenant(&id("acme")).await.unwrap();
+    open.write(vec![note(2)]).await.unwrap();
+    open.write(vec![note(5)]).await.unwrap();
+    database.restore().await;
+
+    let (coordinator, _pool) = database.coordinator().await;
+    let b = node_over(coordinator.clone(), store, |_| {});
+    let other = b.tenant(&id("acme")).await.unwrap();
+    other.write(vec![note(3), note(4), note(6)]).await.unwrap();
+    let committed = coordinator.committed(&key("acme")).await.unwrap().unwrap();
+    assert_eq!(committed.generation, open.writer().lease().generation);
+    assert!(committed.log_position < open.read(State::position));
+
+    let before = (
+        counting.committed_calls(),
+        counting.holder_calls(),
+        counting.held_calls(),
+    );
+    let read = a.reader(&id("acme"), Freshness::Strong).await.unwrap();
+    assert_eq!(read.read(count), 4, "not answered from the writer");
+    let after = (
+        counting.committed_calls(),
+        counting.holder_calls(),
+        counting.held_calls(),
+    );
+    let (committed, holder, held) = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+    // What DW-1190 promises of the writer's path: its one read of the
+    // committed state and the holder together, and no read of the holder
+    // beside it.
+    assert_eq!(held, 1, "committed_held calls made by the read");
+    assert_eq!(holder, 0, "holder calls made by the read");
+    // The writer is refused (another node holds the lease), and the read goes
+    // on to a copy, which reads the committed state twice for itself: once to
+    // open the copy (`Inner::following`) and once to catch it up
+    // (`Inner::caught_up`). A copy's poller reads it too, every `follow_every`
+    // (a second by default), which could add one by chance: it is set to an
+    // hour above, so that the count is the read's own.
+    assert_eq!(
+        committed, 2,
+        "committed calls made by the read: opening the copy and catching it up"
+    );
 }

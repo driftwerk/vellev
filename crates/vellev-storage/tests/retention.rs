@@ -28,6 +28,9 @@ impl Held for Always {
     async fn held(&self) -> vellev_storage::Result<bool> {
         Ok(true)
     }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
     fn still(&self) -> bool {
         true
     }
@@ -572,6 +575,70 @@ async fn a_floor_that_starts_lower_than_an_earlier_plan_did_is_stopped() {
     plan(&store, &kept(HOUR * 40), &mut resume).await.unwrap();
     let less = plan(&store, &kept(HOUR * 3), &mut resume).await.unwrap();
     assert!(matches!(less, Outcome::Plan(_)), "{less:?}");
+}
+
+/// `plan()` compares starts, not floors. In the histories written here a
+/// checkpoint replays nothing, so its floor and start are equal and the test
+/// above cannot tell the two apart. Here the floor's link is rewritten, which
+/// a shipper never does, to replay the three logs before it: the floor stays,
+/// the start drops by three, and the plan must stop.
+#[tokio::test]
+async fn a_floor_that_replays_from_below_the_start_an_earlier_plan_found_is_stopped() {
+    let run = history(60, 10).await;
+    let records = Records::default();
+    let store = ReadOnly::new(run.backup.clone());
+    let keep = HOUR * 20;
+    let (floor, start, _) = model(&run, keep).await;
+    assert_eq!(start, floor, "a writer's checkpoint replays nothing");
+    // Three logs lie just before it, so there is something to replay.
+    const BELOW: u64 = 3;
+    let mut replay = Vec::new();
+    for position in floor.0 - BELOW..floor.0 {
+        let found = header(&run, position).await.expect("a link");
+        assert_eq!(found.head, Head::Log, "position {position}");
+        replay.push(found.key);
+    }
+
+    let mut resume = Resume::default();
+    let asked = ask(&run, &records, keep, Limits::default());
+    match plan(&store, &asked, &mut resume).await.unwrap() {
+        Outcome::Plan(found) => {
+            assert_eq!(found.floor, floor, "{found:?}");
+            assert_eq!(found.start, floor, "{found:?}");
+        }
+        other => panic!("the first plan is not stopped: {other:?}"),
+    }
+
+    // The floor's manifest, made to replay the three logs before it, and its
+    // link made to sum that frame.
+    let key = run.timeline.link(floor);
+    let mut link = link::decode(&key, &run.backup.get(&key).await.unwrap()).unwrap();
+    let frame = link.frame.clone().expect("a checkpoint's frame is inline");
+    let format::Head::Manifest(mut manifest) =
+        format::decode_head(&link.header.key, &frame).unwrap()
+    else {
+        panic!("a checkpoint is a manifest");
+    };
+    manifest.replay = replay;
+    manifest.replay_after = LogPosition(floor.0 - BELOW - 1);
+    let crafted = format::encode(Kind::Manifest, &manifest).unwrap();
+    link.header.sum = Sum::of(&crafted);
+    link.header.size = crafted.len() as u64;
+    run.backup
+        .put(&key, link::encode(&link.header, Some(&crafted)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        replay_start(&manifest),
+        LogPosition(floor.0 - BELOW),
+        "the crafted checkpoint starts below itself"
+    );
+
+    // The same floor, now starting lower than the first plan did.
+    assert_eq!(
+        plan(&store, &asked, &mut resume).await.unwrap(),
+        Outcome::Stopped(Stopped::LogKeptRaised)
+    );
 }
 
 #[tokio::test]

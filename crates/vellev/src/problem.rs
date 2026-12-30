@@ -324,12 +324,13 @@ impl From<NodeError> for ApiError {
             NodeError::Limited { wait, .. }
             | NodeError::Backlogged { wait, .. }
             | NodeError::Full { wait, .. }
+            | NodeError::WaitingFull { wait, .. }
             | NodeError::OwnWrites { wait, .. } => Self {
                 retry_after: Some(wait),
                 ..Self::new(Code::Limited, error.to_string())
             },
             NodeError::OverCapacity { .. } => Self::new(Code::OverCapacity, error.to_string()),
-            NodeError::TooLarge { limit, .. } => {
+            NodeError::TooLarge { limit, .. } | NodeError::WriteTooLarge { limit, .. } => {
                 let message = error.to_string();
                 let mut error = Self::new(Code::TooLarge, message);
                 error.problem.limit = Some(Limit::new(Bounded::HeldBytes, limit as u64));

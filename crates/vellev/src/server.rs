@@ -41,6 +41,7 @@ use crate::memory::MemoryFiles;
 use crate::metrics::{self, Metrics, Sources, Stage};
 use crate::problem::ApiError;
 use crate::turns::{Turn, Turns};
+use crate::weighed::{weighed, Waited};
 
 /// The most candidates per result a search may ask to have scored exactly.
 const MAX_OVERSAMPLE: u32 = 1_024;
@@ -143,7 +144,7 @@ pub struct App {
 
 /// Marks a request one node sent on to another, which goes no further, and
 /// carries the protocol the sender speaks.
-const FORWARDED: &str = "x-vellev-forwarded";
+pub(crate) const FORWARDED: &str = "x-vellev-forwarded";
 /// How long a node waits for the node it sent a request on to, and for a
 /// connection to it. Shorter than a client's usual patience, so that the
 /// client hears `unavailable` and asks again rather than giving up.
@@ -183,6 +184,11 @@ impl App {
                 Err(ApiError::unavailable(busy).after(READ_AGAIN_AFTER))
             }
         }
+    }
+
+    /// The most bytes a request's body may be.
+    pub(crate) fn body_limit(&self) -> usize {
+        self.limits.body
     }
 
     pub fn new(keys: Arc<[String]>, limits: Limits) -> Self {
@@ -915,7 +921,7 @@ fn dotted(path: &str) -> bool {
 
 /// Whether a request to the route `matched` only reads, and so is answered
 /// by whichever node it reaches: every GET and HEAD, and the queries.
-fn reads(method: &Method, matched: Option<&str>) -> bool {
+pub(crate) fn reads(method: &Method, matched: Option<&str>) -> bool {
     matches!(*method, Method::GET | Method::HEAD)
         || (*method == Method::POST && matched.is_some_and(|route| QUERIES.contains(&route)))
 }
@@ -937,6 +943,13 @@ fn hop_by_hop(name: &HeaderName) -> bool {
         || name.as_str() == "proxy-connection"
 }
 
+/// The tenant a request's path names, as the router read it.
+pub(crate) async fn tenant_named(parts: &mut Parts, app: &App) -> Option<TenantId> {
+    let named = RawPathParams::from_request_parts(parts, app).await.ok()?;
+    let (_, tenant) = named.iter().find(|(name, _)| *name == "tenant")?;
+    TenantId::new(tenant).ok()
+}
+
 /// Refuse a request for a tenant this node does not serve, whatever the
 /// route: a read or a write of its data, its keys, backups and restores,
 /// making it and dropping it. The node checks again wherever a tenant is
@@ -955,16 +968,7 @@ async fn served(
     };
     // The tenant as the router read it, which is what the handler is given.
     let (mut parts, body) = request.into_parts();
-    let named = RawPathParams::from_request_parts(&mut parts, &app)
-        .await
-        .ok()
-        .and_then(|params| {
-            params
-                .iter()
-                .find(|(name, _)| *name == "tenant")
-                .and_then(|(_, tenant)| TenantId::new(tenant).ok())
-        });
-    match named {
+    match tenant_named(&mut parts, &app).await {
         Some(tenant) if !node.serves(&tenant) => Err(NodeError::NotServedHere { tenant }.into()),
         _ => Ok(next.run(Request::from_parts(parts, body)).await),
     }
@@ -980,7 +984,12 @@ async fn forwarded(
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let came = tokio::time::Instant::now();
+    // What it waited for its permit is gone from the time it has.
+    let waited = request
+        .extensions()
+        .get::<Waited>()
+        .map_or(Duration::ZERO, |waited| waited.0);
+    let came = tokio::time::Instant::now() - waited;
     let matched = request.extensions().get::<MatchedPath>();
     let embedded = matched.is_some_and(|route| EMBEDDED.contains(&route.as_str()));
     if embedded && !request.headers().contains_key(FORWARDED) {
@@ -1037,7 +1046,7 @@ async fn forwarded(
     };
     let (parts, body) = request.into_parts();
     let body = buffered(&app, body).await?;
-    let (mut holder, mut within) = (holder, timeout);
+    let (mut holder, mut within) = (holder, timeout.saturating_sub(waited));
     loop {
         // Sent again only when the holder answered, in full, that it had
         // refused it: every other end may follow a write that was made, and
@@ -1282,6 +1291,7 @@ pub fn router(app: App) -> Router {
         .merge(
             keyed
                 .route_layer(from_fn_with_state(app.clone(), forwarded))
+                .route_layer(from_fn_with_state(app.clone(), weighed))
                 .route_layer(from_fn_with_state(app.clone(), served))
                 .route_layer(from_fn_with_state(app.clone(), authorized))
                 .route_layer(from_fn_with_state(app.clone(), admitting))
