@@ -1666,6 +1666,7 @@ async fn started_again_and_restored_twice(forked: bool, cut: bool) {
     assert!(made.base > parted.newest, "{made:?}");
     if let Some(cut_at) = cut_at {
         assert_eq!(made.base, cut_at, "the cut step is finished");
+        assert_eq!(committed(parted.coordinator.as_ref()).await, cut_at);
     }
     // Asked again, its answer lost: the same, and nothing more committed.
     let at = committed(parted.coordinator.as_ref()).await;
