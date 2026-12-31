@@ -141,6 +141,28 @@ giving up can hold reads off for another 60 s. A read that waits twice, as
 a text search can, may be counted twice in
 `vellev_reads_waited_for_writer_total`.
 
+On a node with a bound on unflushed rows a read copy now loads in parts,
+keeping no log it has applied, so that a long backlog is not held twice as
+it loads. The first pass over a backlog keeps at most about a quarter of the
+bound; a backlog larger than that may be read twice in full, the second time
+from the disk cache where it has room. A writer also waits for what a failed
+load of a copy still holds, however small: the exemption for a small copy
+does not apply to it. A read or write of the disk cache still under way as
+the load fails is not waited for, and can hold that file's bytes until the
+disk answers.
+
+Reads of a tenant that are waiting on the load of its read copy, when that
+load fails in storage, now all get its error, where before the next in line
+loaded again. A fault of the object store, or of the coordinator as the load
+asks it, or a local disk that does not answer, answers every one of them
+`503 unavailable` with no `Retry-After`,
+which the Rust client retries. Other faults, such as a file that is missing
+or corrupt, answer every one of them `500`, which it does not retry. A read
+asking afterwards loads afresh. A write can get such an error too, from a
+load already under way: on a node that has met a model it cannot run, a
+write that may need a vector made, to a tenant no node holds, reads the
+tenant first.
+
 A node that is killed while it builds those lots leaves what it stored, which
 is deleted only after a later commit. So that a node killed again and again
 does not go on adding to it, lots are switched off for a tenant once three
