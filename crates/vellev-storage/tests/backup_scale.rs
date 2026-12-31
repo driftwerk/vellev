@@ -3,7 +3,8 @@
 //! tenant it backs up, on made-up data and a store in memory, each call of
 //! which can be made to take as long as one to object storage would.
 //!
-//! A measurement, not a rule: it is ignored, and prints. Run it with
+//! A measurement: it is ignored by default, and prints. What it holds to is
+//! that a pass after a node's first reads few records (DW-1005). Run it with
 //!
 //! ```text
 //! SCALE_TENANTS=10 SCALE_RECORDS=3360 SCALE_DELAY_MS=30 \
@@ -19,15 +20,20 @@
 mod common;
 
 use common::*;
+use md5::{Digest, Md5};
 use std::time::Instant;
 use vellev_storage::backups::{Backup, Backups, Held, Owner, Retention, Taken};
 use vellev_storage::coordinator::ClusterId;
+use vellev_storage::summaries::Summaries;
 
 struct Always;
 
 #[async_trait]
 impl Held for Always {
     async fn held(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
         Ok(true)
     }
     fn still(&self) -> bool {
@@ -74,6 +80,9 @@ struct Metered {
     inner: Arc<dyn Blobs>,
     each: Mutex<Duration>,
     calls: Mutex<Calls>,
+    /// The MD5 of each file put whole, which its listing says as its ETag,
+    /// as S3 does.
+    etags: Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl Metered {
@@ -94,6 +103,8 @@ impl Blobs for Metered {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.calls.lock().unwrap().puts += 1;
         self.slow(1).await;
+        let etag = format!("\"{:x}\"", Md5::digest(&bytes));
+        self.etags.lock().unwrap().insert(key.to_string(), etag);
         self.inner.put(key, bytes).await
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
@@ -102,7 +113,10 @@ impl Blobs for Metered {
         self.inner.get(key).await
     }
     async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
-        let listed = self.inner.list(prefix).await?;
+        let mut listed = self.inner.list(prefix).await?;
+        for file in &mut listed {
+            file.etag = self.etags.lock().unwrap().get(&file.key).cloned();
+        }
         let pages = listed.len().div_ceil(1_000).max(1);
         {
             let mut calls = self.calls.lock().unwrap();
@@ -202,6 +216,7 @@ async fn what_a_pass_costs() {
         inner: Arc::new(ObjectBlobs::new(Arc::new(InMemory::new()))),
         each: Mutex::new(Duration::ZERO),
         calls: Mutex::default(),
+        etags: Mutex::default(),
     });
     let store: Arc<dyn Blobs> = metered.clone();
     let mut clusters = Vec::new();
@@ -272,7 +287,7 @@ async fn what_a_pass_costs() {
 
         let (before, at) = (metered.calls(), Instant::now());
         backups
-            .prune(owner, retention.clone(), &Always)
+            .prune(&cleaned(), owner, retention.clone(), &Always)
             .await
             .unwrap();
         prune += metered.calls().since(before);
@@ -309,6 +324,61 @@ async fn what_a_pass_costs() {
         whole.as_secs_f64(),
         whole.as_secs_f64() / tenants as f64
     );
+    later_passes(&metered, &clusters, retention).await;
+}
+
+/// DW-1005: what the passes after a node's first read, of one node and of
+/// two taking turns.
+async fn later_passes(
+    metered: &Arc<Metered>,
+    clusters: &[(Cluster, Owner, chrono::DateTime<Utc>)],
+    retention: Retention,
+) {
+    let store: Arc<dyn Blobs> = metered.clone();
+    let mut most = 0;
+    for (nodes, name) in [(1, "one node"), (2, "two nodes taking turns")] {
+        let (cluster, owner, now) = &clusters[0];
+        let clock = Arc::new(ManualClock::starting_at(*now));
+        let caches: Vec<Summaries> = (0..nodes).map(|_| Summaries::default()).collect();
+        for turn in 0..3 * nodes {
+            clock.advance(Duration::from_secs(15 * 60));
+            let backups = Backups::new(store.clone())
+                .timed_by(clock.clone())
+                .remembering_in(caches[turn % nodes].clone());
+            let copied = backups
+                .copy(
+                    &cluster.blobs,
+                    cluster.coordinator.as_ref(),
+                    owner,
+                    std::slice::from_ref(&cluster.key),
+                    &Always,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            backups.complete(copied, &Always).await.unwrap();
+            let (before, at) = (metered.calls(), Instant::now());
+            backups
+                .prune(&cleaned(), owner, retention.clone(), &Always)
+                .await
+                .unwrap();
+            let calls = metered.calls().since(before);
+            println!(
+                "{name}, turn {}: prune read {} records in {} listings / {} pages, {:.3} s",
+                turn + 1,
+                calls.gets,
+                calls.lists,
+                calls.pages,
+                at.elapsed().as_secs_f64()
+            );
+            // Each node's first turn reads everything.
+            if turn >= nodes {
+                most = most.max(calls.gets);
+            }
+        }
+        println!("{name}: a node remembers {} bytes", caches[0].bytes());
+    }
+    assert!(most <= 6, "a later pass read {most} records");
 }
 
 impl std::ops::Add for Calls {

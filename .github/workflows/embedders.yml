@@ -4,8 +4,9 @@ name: Embedders
 # server gives? Memories are stored by one and searched by the other, and a
 # stored vector is compared with a query's directly. Runs the same public
 # text (the SQuAD recall fixture, CC BY-SA 4.0, see
-# scripts/recall-fixture/ATTRIBUTION.md) through both and fails when the
-# cosines or the nearest neighbours differ by more than the limits in
+# scripts/recall-fixture/ATTRIBUTION.md) through both, and texts over 512
+# tokens made from it and generated, and fails when the cosines or the
+# nearest neighbours differ by more than the limits in
 # crates/vellev-embed/examples/compare_embedders.rs. No memory content.
 on:
   pull_request:
@@ -13,10 +14,13 @@ on:
       - 'crates/vellev-embed/**'
       - 'crates/vellev-core/src/schema.rs'
       - '.github/workflows/embedders.yml'
+      # A fastembed, tokenizers or ONNX Runtime update changes the local
+      # vectors and may change nothing else.
+      - 'Cargo.lock'
   workflow_dispatch:
     inputs:
       documents:
-        description: Documents to embed with each (every 100th of the fixture's 118,609)
+        description: Documents to embed with each (every 100th of the fixture's 118,609; at least 1036, which the long texts are made of)
         type: number
         default: 1186
       queries:
@@ -36,7 +40,7 @@ env:
   CARGO_INCREMENTAL: 0
   FIXTURE: fixture-recall-squad2-bge-base-v1
   # The server the benchmark's models are served by, pinned.
-  TEI_IMAGE: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8
+  TEI_IMAGE: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8@sha256:8de25e75ce39617f17f2f6c77d60a4f75b65e779ed5005420eb1400072a15c1c
 
 jobs:
   compare:
@@ -66,7 +70,6 @@ jobs:
             test "$(docker inspect -f '{{.State.Running}}' tei)" = true || break
             sleep 3
           done
-          docker logs tei
           echo "TEI did not become ready" >&2
           exit 1
       - run: cargo build --release --locked -p vellev-embed --example compare_embedders
@@ -81,5 +84,7 @@ jobs:
             "$RUNNER_TEMP/models"
       - if: always()
         run: cat "$RUNNER_TEMP/embedders.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - if: failure()
+        run: docker logs tei || true
       - if: always()
         run: docker rm -f tei || true

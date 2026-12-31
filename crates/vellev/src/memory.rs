@@ -22,6 +22,8 @@ pub struct MemoryFiles {
     /// Its cgroup's (v2) directory, holding `memory.current` and the rest,
     /// if it has one.
     cgroup: Option<PathBuf>,
+    /// The machine's memory, as `/proc/meminfo`.
+    meminfo: PathBuf,
 }
 
 /// What the process and its cgroup hold now, as far as their files say.
@@ -64,6 +66,16 @@ const HARD_LINE_SETTLES_FOR: Duration = Duration::from_secs(10);
 /// a flush needs up to twice as much again while it builds, and the node's
 /// own code and a local model take much of the rest.
 const UNFLUSHED_SHARE: u64 = 8;
+/// One write holds at most one part in this many of the cgroup's limit: 128
+/// MiB of 2 GiB, 256 MiB of 4 GiB.
+const WRITE_SHARE: u64 = 16;
+/// The share of the node's memory that writes waiting for their commit may
+/// hold, unless set.
+const WAITING_SHARE: u64 = 16;
+/// What they may hold where the node's memory cannot be read.
+const WAITING_UNREAD: u64 = 128 << 20;
+/// The least memory for a node serving customers with large writes.
+const FOR_LARGE_WRITES: u64 = 4 << 30;
 
 impl MemoryFiles {
     /// The unflushed rows a node holds at most where nobody said: none where
@@ -71,6 +83,46 @@ impl MemoryFiles {
     pub fn unflushed_bytes(&self) -> Option<usize> {
         let max = self.read().max?;
         Some(usize::try_from(max / UNFLUSHED_SHARE).unwrap_or(usize::MAX))
+    }
+
+    /// The most writes waiting for their commit hold where nobody said, and
+    /// what that was worked out from.
+    pub fn waiting_bytes(&self) -> (usize, &'static str) {
+        let meminfo = std::fs::read_to_string(&self.meminfo).ok();
+        let total = meminfo.and_then(|meminfo| status_kib(&meminfo, "MemTotal:"));
+        let total = total.map(|kib| kib.saturating_mul(1024));
+        let (bytes, source) = match (self.read().max, total) {
+            (Some(max), Some(total)) if total < max => {
+                (total / WAITING_SHARE, "the machine's memory")
+            }
+            (Some(max), _) => (max / WAITING_SHARE, "the cgroup's memory.max"),
+            (None, Some(total)) => (total / WAITING_SHARE, "the machine's memory"),
+            (None, None) => (WAITING_UNREAD, "no memory to read"),
+        };
+        (usize::try_from(bytes).unwrap_or(usize::MAX), source)
+    }
+
+    /// The most one write may hold: none where the cgroup has no limit of
+    /// its own.
+    pub fn write_bytes(&self) -> Option<usize> {
+        let max = self.read().max?;
+        Some(usize::try_from(max / WRITE_SHARE).unwrap_or(usize::MAX))
+    }
+
+    /// The most one tenant's data may take, at `percent` of the cgroup's
+    /// limit: none at 0, or where the cgroup has no limit of its own. Says
+    /// so, once as the node starts, where the limit is too small for large
+    /// writes.
+    pub fn tenant_capacity(&self, percent: u8) -> Option<usize> {
+        let max = self.read().max?;
+        if max < FOR_LARGE_WRITES {
+            tracing::warn!(
+                memory_max = max,
+                "this node has less than the 4 GiB a customer with large writes needs"
+            );
+        }
+        let share = max / 100 * u64::from(percent) + max % 100 * u64::from(percent) / 100;
+        (percent > 0).then(|| usize::try_from(share).unwrap_or(usize::MAX))
     }
 
     /// The hard line on anonymous memory at `percent` of the cgroup's limit:
@@ -115,14 +167,21 @@ impl MemoryFiles {
             .and_then(|named| cgroup_dir(Path::new("/sys/fs/cgroup"), &named));
         Self {
             status: PathBuf::from("/proc/self/status"),
+            meminfo: PathBuf::from("/proc/meminfo"),
             cgroup,
         }
     }
 
     /// The files at these paths: a process's status, and its cgroup's
-    /// directory if it has one.
+    /// directory if it has one. The machine's memory is the file `meminfo`
+    /// beside the status.
     pub fn at(status: PathBuf, cgroup: Option<PathBuf>) -> Self {
-        Self { status, cgroup }
+        let meminfo = status.with_file_name("meminfo");
+        Self {
+            status,
+            cgroup,
+            meminfo,
+        }
     }
 
     /// What the files say now.
@@ -278,6 +337,32 @@ mod tests {
         (dir, files)
     }
 
+    /// One write holds a sixteenth at the most. A restart builds a write's
+    /// log whole: with one of 243 MiB to replay, a 2 GiB node was killed on
+    /// 5 of 6 first starts, so one that large is refused there.
+    #[test]
+    fn one_write_holds_a_sixteenth_of_the_cgroups_limit_at_the_most() {
+        let most = |max: &str| files(max, None).1.write_bytes();
+        assert_eq!(most("2147483648\n"), Some(128 << 20));
+        assert_eq!(most("4294967296\n"), Some(256 << 20));
+        assert_eq!(most("max\n"), None);
+    }
+
+    /// A tenant's capacity is the share asked of the cgroup's limit: none at
+    /// 0, or with no limit.
+    #[test]
+    fn a_tenants_capacity_is_a_share_of_the_cgroups_limit() {
+        let of = |max: &str, percent| files(max, None).1.tenant_capacity(percent);
+        let percent = crate::config::DEFAULT_TENANT_MEMORY_PERCENT;
+        let share = 2_147_483_648 * usize::from(percent) / 100;
+        assert_eq!(of("2147483648\n", percent), Some(share));
+        // The default itself: 512 MiB of live data on a node of 2 GiB.
+        assert_eq!(of("2147483648\n", percent), Some(512 << 20));
+        assert_eq!(of("1000000\n", 99), Some(990_000));
+        assert_eq!(of("2147483648\n", 0), None);
+        assert_eq!(of("max\n", percent), None);
+    }
+
     /// The hard line is the share asked of the cgroup's limit, acting again
     /// at once on a climb of a fiftieth of the limit, and measured by the cgroup's
     /// anonymous memory, or the process's where it says none.
@@ -306,5 +391,23 @@ mod tests {
             vec![("high", 3), ("max", 4), ("oom", 1), ("oom_kill", 2)]
         );
         assert_eq!(keyed("anon 5\n", &KINDS), vec![("anon", 5)]);
+    }
+
+    #[test]
+    fn waiting_writes_are_bounded_by_the_smaller_of_the_cgroup_and_the_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let meminfo = dir.path().join("meminfo");
+        let max = dir.path().join("memory.max");
+        let files = MemoryFiles::at(dir.path().join("status"), Some(dir.path().into()));
+        // Neither can be read.
+        assert_eq!(files.waiting_bytes().0, 128 << 20);
+        std::fs::write(&meminfo, "MemTotal:        4194304 kB\n").unwrap();
+        assert_eq!(files.waiting_bytes().0, 256 << 20);
+        std::fs::write(&max, "2147483648\n").unwrap();
+        assert_eq!(files.waiting_bytes().0, 128 << 20);
+        std::fs::write(&max, "8589934592\n").unwrap();
+        assert_eq!(files.waiting_bytes().0, 256 << 20);
+        std::fs::remove_file(&meminfo).unwrap();
+        assert_eq!(files.waiting_bytes().0, 512 << 20);
     }
 }

@@ -14,8 +14,27 @@
 //! Two limits, said plainly. `Point::At` takes commit times to rise with
 //! position, as the shipper keeps them (a run whose time went back is
 //! stalled), and finds the last by halving; where they do not it may give
-//! an earlier commit than the last at or before the moment. `Latest` proves
-//! the chain of headers and the checkpoint's manifest, not that each
+//! an earlier commit than the last at or before the moment. **Times are not
+//! checked across a break** (DW-1139): a run's first link is never compared
+//! in time with older links, and the clock of a database restored to an
+//! earlier time can be behind the commits it lost. A moment after the commit
+//! at a break's `after` that the halving settles at or below `after` is
+//! therefore refused (DW-1285), not answered with the shared history. So is
+//! a moment at or before that commit if the first link at or above the
+//! break's `before` (the new history's base) is dated at or before it and the
+//! halving settles at or below `after`: which history the moment is in cannot
+//! be told, and a clear refusal is safer than the older state. Where the
+//! halving settles above `after` the moment may be answered from the new
+//! history, as the right answer. With a clock far behind, the moments from
+//! the base's time up to the commit at `after` that settle at or below it
+//! can then be asked for only by position, which the refusal names. A link
+//! missing at `after` refuses likewise. Limits: commits the restored database
+//! took before shipping started again have no link, so a moment between such
+//! a commit and the base can still be given the shared history (the store
+//! cannot show it); a moment before the oldest link may find nothing and is
+//! then refused without naming a position; and a base link that cannot be
+//! read fails a restore by moment from before the break, loudly. `Latest`
+//! proves the chain of headers and the checkpoint's manifest, not that each
 //! checkpoint file is there and whole: that is found as each is read, which
 //! fails the restore and goes on to no older point.
 //!
@@ -34,6 +53,7 @@ use futures::StreamExt;
 use sha2::{Digest, Sha256};
 
 use crate::blobs::{Blobs, Listed};
+use crate::breaks::{self, Break};
 use crate::chain;
 use crate::coordinator::{LogPosition, ManifestRef};
 use crate::format::{decode_head, Head as Stored, Manifest};
@@ -85,7 +105,10 @@ pub struct Assembled {
 }
 
 /// The positions the timeline has links for, oldest first.
-async fn positions(store: &Arc<dyn Blobs>, timeline: &Timeline) -> Result<Vec<LogPosition>> {
+pub(crate) async fn positions(
+    store: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+) -> Result<Vec<LogPosition>> {
     let prefix = format!("{}links/", timeline.prefix());
     let mut positions: Vec<LogPosition> = store
         .list(&prefix)
@@ -131,6 +154,64 @@ pub(crate) async fn frame_of(
     }
 }
 
+/// The last position at or below `newest`'s share that no break has.
+fn covered_below(breaks: &[Break], newest: Break) -> LogPosition {
+    let mut position = newest.after;
+    while let Some(found) = breaks.iter().find(|found| found.has(position)) {
+        position = found.after;
+    }
+    position
+}
+
+/// Refuse `point` where a break of the timeline has it (DW-1139), before
+/// anything else is made of it: the link a break's history starts again
+/// with declares a gap of its own, which is not what is to be said.
+async fn unbroken(
+    store: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    positions: &[LogPosition],
+    breaks: &[Break],
+    point: Point,
+) -> Result<()> {
+    for found in breaks {
+        match point {
+            Point::Position(wanted) if found.has(wanted) => {
+                return Err(found.refusal(&format!("position {}", wanted.0), breaks, positions))
+            }
+            // Which history was current cannot be told between the commit
+            // both share and the first shipped from where shipping started
+            // again.
+            Point::At(moment) => {
+                let made = |position: LogPosition| async move {
+                    let link = link_at(store, timeline, position).await?;
+                    Ok::<_, StorageError>(link.header.committed_at)
+                };
+                // No link is at `after` where nothing is shared, which is
+                // position 0, or where one has gone from the store: no moment
+                // is then known to be before the histories parted.
+                if positions.binary_search(&found.after).is_ok()
+                    && moment <= made(found.after).await?
+                {
+                    continue;
+                }
+                // Not the link at `before` itself: a step cut before its link
+                // was shipped, and another made past it, leaves none there
+                // for ever.
+                let from = positions.partition_point(|position| *position < found.before);
+                let before_again = match positions.get(from) {
+                    Some(&first) => moment < made(first).await?,
+                    None => true,
+                };
+                if before_again {
+                    return Err(found.refusal("that moment", breaks, positions));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Resolve `point` among `positions`, which are not empty.
 async fn resolved(
     store: &Arc<dyn Blobs>,
@@ -174,7 +255,9 @@ async fn resolved(
             }
             match low {
                 0 => Err(StorageError::NotShipped {
-                    reason: "nothing was shipped as early as that".into(),
+                    reason: "that moment is before the commit of the oldest link shipped; a \
+                             position can be asked for instead"
+                        .into(),
                 }),
                 low => {
                     // Commits were lost between this one and the next, and
@@ -224,8 +307,66 @@ pub async fn assemble(
             reason: "no link was shipped of this tenant".into(),
         });
     };
+    let breaks = breaks::read(store, timeline).await?;
+    unbroken(store, timeline, &positions, &breaks, point).await?;
+    let mut candidates = positions.as_slice();
+    if let (Point::Latest, Some(newest)) = (point, breaks.last()) {
+        // Never below where shipping started again: that would give an
+        // older state as the latest without saying so.
+        let from = positions.partition_point(|position| *position < newest.before);
+        candidates = &positions[from..];
+        if candidates.is_empty() {
+            let earlier = match covered_below(&breaks, *newest).0 {
+                0 => "no earlier position can be asked for".to_string(),
+                position => format!("position {position} can be asked for"),
+            };
+            return Err(StorageError::NotShipped {
+                reason: format!(
+                    "the latest is not covered yet: nothing is shipped from position {} on, \
+                     where shipping started again after the database was restored; {earlier}",
+                    newest.before.0,
+                ),
+            });
+        }
+    }
     let mut broken = None;
-    for target in resolved(store, timeline, &positions, point).await? {
+    for target in resolved(store, timeline, candidates, point).await? {
+        if let Some(found) = breaks.iter().find(|found| found.has(target)) {
+            return Err(found.refusal(&format!("position {}", target.0), &breaks, &positions));
+        }
+        // Times are not checked across a break, and the clock of a database
+        // restored to an earlier time can be behind the commits it lost: the
+        // new history's links can then be older than the lost ones, and the
+        // halving above lands at or below the break for a moment that is
+        // after the commit at its `after`. And a clock so far behind that the
+        // new base is older than the last shared commit puts a moment between
+        // them: the search, taking times to rise, settles on a shared commit
+        // before the moment while a commit of the new history is at or
+        // before it too. Either way that is an older state than the moment
+        // asked for, and it is refused, not given.
+        if let Point::At(moment) = point {
+            for found in &breaks {
+                if target > found.after {
+                    continue;
+                }
+                // `unbroken` has refused, for every break, a moment after the
+                // commit at `after` (or with no link there to say) unless the
+                // first link at or above `before` is dated at or before it. So
+                // a moment that is here and was not at or before the commit at
+                // `after` has `newer <= moment` already, and the one check
+                // below holds for both: do not drop the check in `unbroken`.
+                let from = positions.partition_point(|position| *position < found.before);
+                let newer = match positions.get(from) {
+                    Some(&first) => {
+                        Some(link_at(store, timeline, first).await?.header.committed_at)
+                    }
+                    None => None,
+                };
+                if newer.is_some_and(|at| at <= moment) {
+                    return Err(found.refusal("that moment", &breaks, &positions));
+                }
+            }
+        }
         match assembled(store, timeline, &positions, target, newest_shipped).await {
             Ok(assembled) => return Ok(assembled),
             // Only the newest, by `Latest`, is looked past.

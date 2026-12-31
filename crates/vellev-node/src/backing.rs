@@ -109,8 +109,8 @@ use vellev_core::{CollectionName, RequestId, TenantId};
 use vellev_storage::backups::{Backup, Backups, Choices, Held, Owner, Retention};
 use vellev_storage::blobs::{unanswered, Blobs, Created, Listed};
 use vellev_storage::coordinator::{
-    Adoption, BackupAges, Coordinator, CoordinatorError, Generation, Identity, LogPosition,
-    ManifestRef, PartitionKey, Restored, MAX_BACKUP_HOLD,
+    Adoption, BackupAges, Coordinator, CoordinatorError, Identity, Lease, LogPosition, ManifestRef,
+    PartitionKey, Restored, MAX_BACKUP_HOLD,
 };
 use vellev_storage::link::Timeline;
 use vellev_storage::restore_shipped::assemble;
@@ -699,8 +699,8 @@ impl Node {
                         .restored_from(&backups, &opened, &backup, asked, asking, &claim)
                         .await;
                     if restored.is_err() {
-                        let generation = opened.generation();
-                        node.0.adopting_no_more(tenant, asked, generation).await;
+                        let lease = opened.lease();
+                        node.0.adopting_no_more(tenant, asked, &lease).await;
                     }
                     // A restore is no backup: a tenant put back as a backup
                     // took it, its own or one it has taken up, is as due one
@@ -773,10 +773,8 @@ impl Node {
         // The tenant the backup is to make it is noted just before the
         // commit that makes it, under the lease the node holds then.
         if let Asked::ToAdopt { with_keys } = asked {
-            let generation = opened.generation();
-            let noting = self
-                .0
-                .adopting(backup, taken.position, with_keys, generation);
+            let lease = opened.lease();
+            let noting = self.0.adopting(backup, taken.position, with_keys, &lease);
             claim.during(noting).await?;
         }
         claim.still()?;
@@ -917,7 +915,9 @@ impl Inner {
         let inner = self.settings.backups.clone().ok_or(NodeError::NoBackups)?;
         let store = through(Arc::new(Within::new(inner, within)));
         let backups = Backups::new(store).timed_by(self.settings.clock.clone());
-        Ok(backups.copying_in(self.copying.clone()))
+        Ok(backups
+            .copying_in(self.copying.clone())
+            .remembering_in(self.summaries.clone()))
     }
 
     /// Which tenant `tenant` is now, and as the backups this cluster takes
@@ -972,18 +972,17 @@ impl Inner {
     }
 
     /// Have the tenant `backup` is of become that tenant with the commit
-    /// that restores its partition from `position`, by the lease this node
-    /// holds on it now, at `generation`, and with no other: its lineage,
+    /// that restores its partition from `position`, by `lease`, which this
+    /// node holds on it now, and with no other: its lineage,
     /// its restore window and, `with_keys`, its keys.
     async fn adopting(
         &self,
         backup: &Backup,
         position: LogPosition,
         with_keys: bool,
-        generation: Generation,
+        lease: &Lease,
     ) -> Result<()> {
         let tenant = &backup.tenant;
-        let key = key(tenant);
         let at = position.next().ok_or_else(|| StorageError::Corrupt {
             key: backup.id.to_string(),
             reason: format!("backup {} is at the last position there is", backup.id),
@@ -994,9 +993,7 @@ impl Inner {
             keys: backup.keys.iter().filter(|_| with_keys).cloned().collect(),
             restore_window: backup.restore_window,
         };
-        let noted = self
-            .coordinator
-            .adopt_on_commit(&key, generation, &adoption);
+        let noted = self.coordinator.adopt_on_commit(lease, &adoption);
         if noted.await? {
             return Ok(());
         }
@@ -1004,16 +1001,15 @@ impl Inner {
         Err(NodeError::Lost(tenant.clone()))
     }
 
-    /// Give up the adoption `asked` for, if one was, noted or not, by the
-    /// lease at `generation`: its restore failed. One noted since by
+    /// Give up the adoption `asked` for, if one was, noted or not, by
+    /// `lease`: its restore failed. One noted since by
     /// another lease, which took the tenant over meanwhile, is that
     /// lease's to make.
-    async fn adopting_no_more(&self, tenant: &TenantId, asked: Asked, generation: Generation) {
+    async fn adopting_no_more(&self, tenant: &TenantId, asked: Asked, lease: &Lease) {
         if asked == Asked::ItsOwn {
             return;
         }
-        let key = key(tenant);
-        let given_up = self.coordinator.adopt_no_more(&key, generation);
+        let given_up = self.coordinator.adopt_no_more(lease);
         if let Err(error) = given_up.await {
             tracing::warn!(%tenant, %error, "an adoption given up was left noted");
         }
@@ -1063,6 +1059,7 @@ impl Inner {
         let backups = self.backups()?;
         let due = Some(self.settings.backup_every);
         let mut after: Option<PartitionKey> = None;
+        let mut seen = std::collections::HashSet::new();
         loop {
             let page = self.coordinator.partitions(after.as_ref(), PAGE).await?;
             for key in &page {
@@ -1073,6 +1070,7 @@ impl Inner {
                 if !self.settings.served.serves(&key.tenant) {
                     continue;
                 }
+                seen.insert(key.tenant.clone());
                 // A partition that never committed holds nothing to back
                 // up, and is passed over without taking its tenant's lock.
                 match self.coordinator.committed(key).await {
@@ -1098,9 +1096,12 @@ impl Inner {
             }
             match page.last() {
                 Some(last) if page.len() == PAGE => after = Some(last.clone()),
-                _ => return Ok(()),
+                _ => break,
             }
         }
+        // What is remembered of a tenant no longer here is of no use.
+        self.summaries.retain(|tenant| seen.contains(tenant));
+        Ok(())
     }
 
     /// A new claim on `tenant`, taken as [`Coordinator::claim_backup`]
@@ -1186,7 +1187,7 @@ impl Inner {
             [] => Retention::Age(self.settings.backups_kept),
             tiers => Retention::Tiers(tiers.to_vec()),
         };
-        let pruning = backups.prune(&owner, retention, &*claim);
+        let pruning = backups.prune(&self.blobs, &owner, retention, &*claim);
         let pruned = match self.database_sound().await {
             Ok(()) => claim.during(async { Ok(pruning.await?) }).await,
             Err(refused) => Err(refused),
@@ -1239,7 +1240,20 @@ impl Inner {
             .ok_or_else(|| NodeError::Empty(tenant.clone()))?;
         // Not the claim's to stop once begun: a complete record written is
         // a backup made, whatever happens to the claim after.
-        let backup = backups.complete(copied, &*claim).await.map_err(claimed)?;
+        let copy = copied.backup().clone();
+        let backup = match backups.complete(copied, &*claim).await.map_err(claimed) {
+            Ok(backup) => backup,
+            Err(error) => {
+                // A tenant removed takes its claim with it: that is what is
+                // to be said of it, not that the claim was lost. Where it
+                // cannot be told, the claim lost is what is said.
+                let lost = matches!(error, NodeError::ClaimLost(_));
+                if lost && matches!(self.unchanged(&owner, &copy).await, Ok(false)) {
+                    return Err(NodeError::UnknownTenant(tenant));
+                }
+                return Err(error);
+            }
+        };
         if !self.unchanged(&owner, &backup).await? {
             backups.forget(&backup).await?;
             tracing::info!(%tenant, backup = %backup.id, "a backup of a tenant removed meanwhile was forgotten");
@@ -1385,6 +1399,12 @@ impl Drop for Awaited<'_> {
 
 #[async_trait::async_trait]
 impl Blobs for Within {
+    fn keeps_local(&self) -> bool {
+        self.inner.keeps_local()
+    }
+    async fn local(&self, key: &str) -> vellev_storage::Result<Option<vellev_storage::Local>> {
+        self.inner.local(key).await
+    }
     fn spilled_up_in_parts_of(&self) -> Option<usize> {
         self.inner.spilled_up_in_parts_of()
     }
@@ -1449,6 +1469,9 @@ impl Blobs for Within {
             }
         }
     }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.bounded(key, self.inner.size(key)).await
+    }
     /// The file's parts, each within its bound, put together: see above.
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         use futures::TryStreamExt;
@@ -1506,6 +1529,12 @@ struct Deleting {
 
 #[async_trait::async_trait]
 impl Blobs for Deleting {
+    fn keeps_local(&self) -> bool {
+        self.inner.keeps_local()
+    }
+    async fn local(&self, key: &str) -> vellev_storage::Result<Option<vellev_storage::Local>> {
+        self.inner.local(key).await
+    }
     fn spilled_up_in_parts_of(&self) -> Option<usize> {
         self.inner.spilled_up_in_parts_of()
     }
@@ -1530,6 +1559,9 @@ impl Blobs for Deleting {
         parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
     ) -> vellev_storage::Result<()> {
         self.inner.put_parts(key, parts).await
+    }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.inner.size(key).await
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         self.inner.get(key).await
@@ -1617,6 +1649,9 @@ impl Blobs for Pruning {
         parts: BoxStream<'_, vellev_storage::Result<Bytes>>,
     ) -> vellev_storage::Result<()> {
         self.inner.put_parts(key, parts).await
+    }
+    async fn size(&self, key: &str) -> vellev_storage::Result<Option<u64>> {
+        self.inner.size(key).await
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
         self.inner.get(key).await
@@ -1960,17 +1995,48 @@ impl Drop for Claim {
 impl Held for Claim {
     /// Renew the claim now, waiting for the answer no longer than it is
     /// held, then say whether it still is, by its clock after the answer.
+    /// A no is the answer, whatever the deadline reads next: a renewal
+    /// answered before it may be applied after, and move it on again.
     async fn held(&self) -> vellev_storage::Result<bool> {
         let asked = self.of.clock.now();
         let until = *self.deadline.borrow();
         let renewal = tokio::time::timeout(until.saturating_sub(asked), self.of.renewal());
         match renewal.await {
             Ok(Ok(true)) => extended(&self.deadline, self.of.held_until(asked)),
-            Ok(Ok(false)) => lost(&self.deadline, self.of.clock.now()),
+            Ok(Ok(false)) => {
+                lost(&self.deadline, self.of.clock.now());
+                return Ok(false);
+            }
             Ok(Err(error)) => return Err(error.into()),
             Err(_) => {}
         }
         Ok(self.still().is_ok())
+    }
+
+    /// Renew the claim now: only the coordinator saying it is still this
+    /// node's confirms it. One that does not answer for as long as the
+    /// claim is held confirms nothing, whatever a renewal under way says
+    /// meanwhile, and nor is a claim past its deadline asked about.
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        if Claim::still(self).is_err() {
+            return Ok(false);
+        }
+        let asked = self.of.clock.now();
+        let until = *self.deadline.borrow();
+        let renewal = tokio::time::timeout(until.saturating_sub(asked), self.of.renewal());
+        match renewal.await {
+            Ok(Ok(true)) => extended(&self.deadline, self.of.held_until(asked)),
+            // A no is the answer, whatever the deadline reads next: a
+            // renewal answered before it may be applied after, and move it
+            // on again.
+            Ok(Ok(false)) => {
+                lost(&self.deadline, self.of.clock.now());
+                return Ok(false);
+            }
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => return Ok(false),
+        }
+        Ok(Claim::still(self).is_ok())
     }
 
     fn still(&self) -> bool {
@@ -2533,6 +2599,47 @@ mod tests {
         fn now(&self) -> Duration {
             Duration::ZERO
         }
+    }
+
+    /// A clock standing still that, read once the claim has been found
+    /// lost, first moves the deadline on again: as a renewal answered
+    /// before that does when it is applied after.
+    #[derive(Debug, Default)]
+    struct Late {
+        deadline: std::sync::OnceLock<Arc<watch::Sender<Duration>>>,
+    }
+
+    impl ClaimClock for Late {
+        fn now(&self) -> Duration {
+            let found_lost = self.deadline.get().filter(|held| held.borrow().is_zero());
+            if let Some(deadline) = found_lost {
+                extended(deadline, Duration::from_secs(40));
+            }
+            Duration::ZERO
+        }
+    }
+
+    /// DW-1244: the coordinator's no to a confirmation stays a no, though a
+    /// renewal from before it moves the deadline on as it is being read.
+    /// The coordinator here has given the claim to no one.
+    #[tokio::test]
+    async fn a_claim_the_coordinator_will_not_confirm_is_not_confirmed_by_a_late_renewal() {
+        let (mut claim, _releasing) = claim_to(Right::BackUp);
+        let late = Arc::new(Late::default());
+        late.deadline.set(claim.deadline.clone()).unwrap();
+        claim.of.clock = late;
+        assert!(!claim.confirmed().await.unwrap(), "a no came back as a yes");
+    }
+
+    /// DW-1244: nor does such a renewal make a yes of the no asked for
+    /// before files are deleted.
+    #[tokio::test]
+    async fn a_claim_the_coordinator_says_is_gone_is_not_held_by_a_late_renewal() {
+        let (mut claim, _releasing) = claim_to(Right::BackUp);
+        let late = Arc::new(Late::default());
+        late.deadline.set(claim.deadline.clone()).unwrap();
+        claim.of.clock = late;
+        assert!(!claim.held().await.unwrap(), "a no came back as a yes");
     }
 
     /// A claim to `right` on a tenant, taken as if at time zero, and the

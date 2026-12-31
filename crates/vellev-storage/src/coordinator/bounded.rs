@@ -10,9 +10,9 @@ use crate::failures::{CoordinatorFault, CoordinatorOp, Failures};
 
 use super::{
     Acquired, Adoption, BackupAges, Cleaned, ClusterId, Commit, Committed, Coordinator,
-    CoordinatorError, Era, Forgotten, Generation, Identity, Incarnation, KeyHash, Lease,
-    LogPosition, ManifestRef, OlderNode, PartitionKey, Point, PurgeClaim, Purges, Removed,
-    RestorePoint, Restored, Result, ShipBase, Shipping, TenantKey, Unshipped, Versions,
+    CoordinatorError, Era, Forgotten, Identity, Incarnation, KeyHash, Lease, LogPosition,
+    ManifestRef, OlderNode, PartitionKey, Point, PurgeClaim, Purges, Removed, RestorePoint,
+    Restored, Result, ShipBase, Shipping, TenantKey, Unshipped, Versions,
 };
 
 /// A coordinator whose every call is given up once it has gone unanswered
@@ -113,6 +113,14 @@ impl Coordinator for Bounded {
 
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>> {
         self.bounded(CoordinatorOp::Read, self.inner.committed(key))
+            .await
+    }
+
+    async fn committed_held(
+        &self,
+        key: &PartitionKey,
+    ) -> Result<Option<(Committed, Option<NodeId>)>> {
+        self.bounded(CoordinatorOp::Read, self.inner.committed_held(key))
             .await
     }
 
@@ -375,25 +383,17 @@ impl Coordinator for Bounded {
             .await
     }
 
-    async fn adopt_on_commit(
-        &self,
-        key: &PartitionKey,
-        generation: Generation,
-        adoption: &Adoption,
-    ) -> Result<bool> {
+    async fn adopt_on_commit(&self, lease: &Lease, adoption: &Adoption) -> Result<bool> {
         self.bounded(
             CoordinatorOp::Other,
-            self.inner.adopt_on_commit(key, generation, adoption),
+            self.inner.adopt_on_commit(lease, adoption),
         )
         .await
     }
 
-    async fn adopt_no_more(&self, key: &PartitionKey, generation: Generation) -> Result<()> {
-        self.bounded(
-            CoordinatorOp::Other,
-            self.inner.adopt_no_more(key, generation),
-        )
-        .await
+    async fn adopt_no_more(&self, lease: &Lease) -> Result<()> {
+        self.bounded(CoordinatorOp::Other, self.inner.adopt_no_more(lease))
+            .await
     }
 
     async fn claim_backup(

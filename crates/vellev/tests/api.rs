@@ -1,5 +1,6 @@
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
@@ -7,6 +8,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use vellev_api::REQUEST;
 use vellev_core::{NodeId, Partition, TenantId};
+use vellev_storage::blobs::ObjectBlobs;
 use vellev_storage::coordinator::{Generation, PartitionKey};
 
 /// An object as answered, without its version, which every object has
@@ -673,6 +675,27 @@ async fn a_tenant_written_by_a_node_that_cannot_be_reached_is_read_here_but_not_
     assert_eq!(second.put(&object(1), fox).await.0, StatusCode::OK);
 }
 
+/// DW-1261. A node whose tenant another has taken does not answer a delete
+/// of an object written since as though nothing were there.
+#[tokio::test]
+async fn a_node_overtaken_answers_unavailable_to_a_delete_that_changes_nothing_it_holds() {
+    let cluster = Cluster::new();
+    let first = cluster.serve_advertising("").await;
+    let second = cluster.serve_advertising("").await;
+    first.with_notes(supplied()).await;
+    // Past the first node's lease, as the coordinator counts it.
+    cluster.pass(Duration::from_secs(3_600));
+    let fox = json!({ "properties": { "title": "a red fox", "n": 1 }, "vector": [1.0, 0.0] });
+    assert_eq!(second.put(&object(1), fox).await.0, StatusCode::OK);
+
+    let (status, body) = first.delete(&object(1)).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    );
+    assert_eq!(second.get(&object(1)).await.0, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn the_description_covers_every_route_that_needs_a_key() {
     let served = Served::new().await;
@@ -697,8 +720,15 @@ async fn the_description_covers_every_route_that_needs_a_key() {
                 .map(move |method| (method.to_uppercase(), path.clone()))
         })
         .collect();
-    // 28: the backup status is one operation more (DW-668).
-    assert_eq!(operations.len(), 28, "{operations:?}");
+    // 29: starting shipping again is one operation more (DW-1139), and only
+    // an admin's.
+    let restart = "/v1/tenants/{tenant}/backups/shipping-restart";
+    assert!(
+        operations.contains(&("POST".to_string(), restart.to_string())),
+        "{operations:?}"
+    );
+    assert!(vellev::server::ADMIN_ONLY.contains(&restart));
+    assert_eq!(operations.len(), 29, "{operations:?}");
 
     served.with_notes(supplied()).await;
     for (method, path) in &operations {
@@ -818,6 +848,109 @@ async fn embedding_server(
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (url, calls)
+}
+
+/// DW-1214. A text search whose text is being embedded holds no copy, so a
+/// write of the tenant on the same node does not wait for the model.
+#[tokio::test]
+async fn a_text_search_being_embedded_holds_no_copy_against_a_write() {
+    use axum::extract::State;
+    use std::sync::Arc;
+    use tokio::sync::watch;
+
+    // Whether a text that begins "held" is answered, and how many wait.
+    let holding = Arc::new((watch::Sender::new(true), watch::Sender::new(0usize)));
+    let embed = |State(holding): State<Arc<(watch::Sender<bool>, watch::Sender<usize>)>>,
+                 axum::Json(body): axum::Json<Value>| async move {
+        let texts = body["inputs"].as_array().unwrap();
+        if texts
+            .iter()
+            .any(|text| text.as_str().unwrap().starts_with("held"))
+        {
+            holding.1.send_modify(|waiting| *waiting += 1);
+            let mut held = holding.0.subscribe();
+            held.wait_for(|held| !*held).await.unwrap();
+        }
+        axum::Json(json!(vec![[3, 1]; texts.len()]))
+    };
+    let router = axum::Router::new()
+        .route("/embed", axum::routing::post(embed))
+        .with_state(holding.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let cluster = Cluster::new();
+    let urls = std::slice::from_ref(&url);
+    let first = cluster.serve_embedding_through(urls).await;
+    first.ok(Method::PUT, "/v1/tenants/acme", None).await;
+    let embedding = json!({
+        "provider": "http",
+        "url": format!("{url}/"),
+        "model": "stand-in",
+        "dimensions": 2,
+        "properties": ["title"],
+    });
+    first.with_notes(embedding).await;
+    let fox = json!({ "properties": { "title": "fox", "n": 1 } });
+    first.ok(Method::PUT, &object(1), Some(fox)).await;
+    first.node.shutdown().await;
+
+    // A node that holds nothing, so that the search is read from a copy.
+    let second = cluster
+        .serve_embedding_adjusted(urls, |told| vellev_node::Settings {
+            copy_let_go_within: std::time::Duration::from_secs(2),
+            copy_waited_for_from: Some(0),
+            ..told
+        })
+        .await;
+    let nearest = format!("{NOTES}/nearest");
+    let asked = json!({ "text": "held fox", "limit": 1 });
+    let searched = second.ok(Method::POST, &nearest, Some(asked));
+    let written = async {
+        let mut waiting = holding.1.subscribe();
+        waiting.wait_for(|waiting| *waiting > 0).await.unwrap();
+        let hen = json!({ "properties": { "title": "hen", "n": 2 }, "vector": [1.0, 1.0] });
+        let written = second.put(&object(2), hen).await;
+        holding.0.send_replace(false);
+        written
+    };
+    let (found, (status, body)) = tokio::join!(searched, written);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(ids(&found), [id(1)]);
+}
+
+/// DW-1214. A write whose open is given up for a copy still held is answered
+/// at once, not opened for a second time by its handler: two such waits are
+/// longer than a client gives a try.
+#[tokio::test]
+async fn a_write_given_up_for_a_held_copy_is_not_opened_for_twice() {
+    let cluster = Cluster::new();
+    let first = cluster.serve().await;
+    first.with_notes(supplied()).await;
+    let fox = json!({ "properties": { "title": "fox", "n": 1 }, "vector": [1.0, 0.0] });
+    first.ok(Method::PUT, &object(1), Some(fox)).await;
+    first.node.shutdown().await;
+
+    let second = cluster
+        .serve_embedding_adjusted(&[], |told| vellev_node::Settings {
+            warm: None,
+            copy_let_go_within: Duration::from_millis(500),
+            copy_waited_for_from: Some(0),
+            ..told
+        })
+        .await;
+    let acme = TenantId::new("acme").unwrap();
+    let held = second
+        .node
+        .reader(&acme, vellev_node::Freshness::Eventual)
+        .await
+        .unwrap();
+    let hen = json!({ "properties": { "title": "hen", "n": 2 }, "vector": [1.0, 1.0] });
+    let (status, body) = second.put(&object(2), hen).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(second.node.opens_given_up_for_a_copy(), 1);
+    drop(held);
 }
 
 #[tokio::test]
@@ -3084,4 +3217,362 @@ fn acme() -> PartitionKey {
         tenant: TenantId::new("acme").unwrap(),
         partition: Partition::DEFAULT,
     }
+}
+
+/// Writes a row of 1,024 dimensions to `served` until one is not taken, and
+/// answers with its status, when to ask again, and its code.
+async fn written_until_refused(served: &Served) -> (StatusCode, Option<String>, String) {
+    served.ok(Method::PUT, "/v1/tenants/acme", None).await;
+    let mut schema = notes(supplied());
+    schema["embedding"]["dimensions"] = json!(1024);
+    served.ok(Method::PUT, NOTES, Some(schema)).await;
+    let row = json!({ "properties": { "title": "a note", "n": 1 }, "vector": vec![1.0; 1024] });
+    for n in 0..1000 {
+        let asked = served.http.put(format!("{}{}", served.url, object(n)));
+        let answer = asked.bearer_auth(KEY).json(&row).send().await.unwrap();
+        let status = answer.status();
+        if status.is_success() {
+            continue;
+        }
+        let again = answer.headers().get("retry-after").cloned();
+        let again = again.map(|again| again.to_str().unwrap().to_string());
+        let body: Value = answer.json().await.unwrap();
+        return (status, again, code(&body).to_string());
+    }
+    panic!("never refused");
+}
+
+/// Over HTTP (DW-1052): a write past its tenant's share is 507 and says
+/// nothing of asking again; one that only unflushed rows keep out is 429, and
+/// says when.
+#[tokio::test]
+async fn a_write_past_the_share_is_507_and_one_waiting_on_a_flush_429_with_when() {
+    let share = |bytes| {
+        move |settings: vellev_node::Settings| vellev_node::Settings {
+            tenant_capacity: Some(bytes),
+            ..settings
+        }
+    };
+    let served = Cluster::new().serve_unstarted_with(share(1)).await;
+    let refused = written_until_refused(&served).await;
+    let over = (
+        StatusCode::INSUFFICIENT_STORAGE,
+        None,
+        "over_capacity".into(),
+    );
+    assert_eq!(refused, over);
+    served.stop().await;
+
+    // Flushed vectors are read from local disk, so a flush frees them.
+    let directory = tempfile::tempdir().unwrap();
+    let local = object_store::local::LocalFileSystem::new_with_prefix(directory.path());
+    let blobs = ObjectBlobs::on_disk(Arc::new(local.unwrap()), directory.path());
+    let cluster = Cluster::new().through(Arc::new(blobs));
+    let served = cluster.serve_unstarted_with(share(100 * 1024)).await;
+    let refused = written_until_refused(&served).await;
+    let wait = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Some("1".into()),
+        "limited".into(),
+    );
+    assert_eq!(refused, wait);
+    served.stop().await;
+}
+
+/// A node that bounds its waiting writes at 1 MiB.
+async fn bounding_waiting_writes() -> Served {
+    Cluster::new()
+        .serve_unstarted_with(|settings| vellev_node::Settings {
+            waiting_bytes: Some(1 << 20),
+            ..settings
+        })
+        .await
+}
+
+/// Begin a write by hand, its body to follow as `framed` says.
+async fn begun(node: &Served, framed: &str) -> tokio::net::TcpStream {
+    begun_at(node, "POST /v1/tenants/acme/changes", framed).await
+}
+
+/// As [`begun`], of the request `line` names.
+async fn begun_at(node: &Served, line: &str, framed: &str) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let address = node.url.trim_start_matches("http://");
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "{line} HTTP/1.1\r\nhost: {address}\r\n\
+         authorization: Bearer {KEY}\r\ncontent-type: application/json\r\n\
+         connection: close\r\n{framed}\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+async fn send_chunk(stream: &mut tokio::net::TcpStream, bytes: usize) {
+    use tokio::io::AsyncWriteExt;
+    let chunk = format!("{bytes:x}\r\n{}\r\n", " ".repeat(bytes));
+    stream.write_all(chunk.as_bytes()).await.unwrap();
+}
+
+async fn answer_line(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut answer = [0; 12];
+    tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut answer))
+        .await
+        .expect("an answer")
+        .unwrap();
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// Wait until `tenant` holds `bytes` of the bound.
+async fn comes_to_hold(node: &Served, tenant: &str, bytes: usize) {
+    let tenant = TenantId::new(tenant).unwrap();
+    let ledger = node.node.ledger().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while ledger.held_by(&tenant) != bytes {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} held, not {bytes}", ledger.held_by(&tenant)));
+}
+
+#[tokio::test]
+async fn a_body_slower_than_the_least_speed_is_cut_off_and_its_permit_given_back() {
+    use tokio::io::AsyncWriteExt;
+    let node = bounding_waiting_writes().await;
+    let mut stream = begun(&node, "content-length: 4096").await;
+    stream.write_all(b"{").await.unwrap();
+    comes_to_hold(&node, "acme", 4096).await;
+    assert_eq!(answer_line(&mut stream).await, "HTTP/1.1 408");
+    comes_to_hold(&node, "acme", 0).await;
+}
+
+#[tokio::test]
+async fn a_body_of_no_stated_length_is_charged_as_it_arrives() {
+    let node = bounding_waiting_writes().await;
+    let mut stream = begun(&node, "transfer-encoding: chunked").await;
+    comes_to_hold(&node, "acme", 0).await;
+    send_chunk(&mut stream, 1000).await;
+    comes_to_hold(&node, "acme", 64 * 1024).await;
+    drop(stream);
+    comes_to_hold(&node, "acme", 0).await;
+}
+
+#[tokio::test]
+async fn a_body_of_no_stated_length_with_no_room_is_refused_at_once() {
+    let node = bounding_waiting_writes().await;
+    let ledger = node.node.ledger().unwrap();
+    let tenant = |name: &str| TenantId::new(name).unwrap();
+    // The count, and then the reserve, filled by four tenants.
+    let full: Vec<_> = [256, 32]
+        .into_iter()
+        .flat_map(|kib| {
+            ["a", "b", "c", "d"].map(|name| ledger.take(&tenant(name), kib * 1024, false).unwrap())
+        })
+        .collect();
+    assert_eq!(ledger.held(), (1 << 20, 128 * 1024));
+    let mut stream = begun(&node, "transfer-encoding: chunked").await;
+    send_chunk(&mut stream, 1000).await;
+    assert_eq!(answer_line(&mut stream).await, "HTTP/1.1 429");
+    assert_eq!(ledger.held_by(&tenant("acme")), 0);
+    drop(full);
+}
+
+#[tokio::test]
+async fn a_stated_length_over_the_body_limit_is_refused_with_none_of_it_sent() {
+    let node = bounding_waiting_writes().await;
+    let framed = format!("content-length: {}", MAX_BODY + 1);
+    let mut stream = begun(&node, &framed).await;
+    assert_eq!(answer_line(&mut stream).await, "HTTP/1.1 413");
+    assert_eq!(node.node.ledger().unwrap().held(), (0, 0));
+}
+
+#[tokio::test]
+async fn a_body_is_counted_under_the_tenant_the_router_reads() {
+    use tokio::io::AsyncWriteExt;
+    let node = bounding_waiting_writes().await;
+    let line = "POST /v1/tenants/%61cme/changes";
+    let mut stream = begun_at(&node, line, "content-length: 4096").await;
+    stream.write_all(b"{").await.unwrap();
+    comes_to_hold(&node, "acme", 4096).await;
+    drop(stream);
+    comes_to_hold(&node, "acme", 0).await;
+}
+
+/// A delete reads no body of its own, but a node that sends one on holds
+/// what came with it.
+#[tokio::test]
+async fn a_delete_with_a_body_is_counted_where_it_is_sent_on() {
+    use tokio::io::AsyncWriteExt;
+    let cluster = Cluster::new();
+    let holder = cluster.serve().await;
+    holder.with_notes(supplied()).await;
+    let sender = cluster
+        .serve_unstarted_with(|settings| vellev_node::Settings {
+            waiting_bytes: Some(1 << 20),
+            ..settings
+        })
+        .await;
+    let line = format!("DELETE {}", object(1));
+    let mut stream = begun_at(&sender, &line, "content-length: 4096").await;
+    stream.write_all(b"{").await.unwrap();
+    comes_to_hold(&sender, "acme", 4096).await;
+    drop(stream);
+    comes_to_hold(&sender, "acme", 0).await;
+}
+
+/// Permits of four tenants that fill the count, and not its reserve.
+fn filled(node: &Served) -> Vec<vellev_node::Permit> {
+    let ledger = node.node.ledger().unwrap();
+    ["a", "b", "c", "d"]
+        .map(|name| {
+            let tenant = TenantId::new(name).unwrap();
+            ledger.take(&tenant, 256 * 1024, true).unwrap()
+        })
+        .into()
+}
+
+#[tokio::test]
+async fn a_delete_gets_in_on_a_full_node_by_its_own_route_and_in_a_batch() {
+    let node = bounding_waiting_writes().await;
+    node.with_notes(supplied()).await;
+    let full = filled(&node);
+    node.ok(Method::DELETE, &object(1), None).await;
+    let batch = json!({ "changes": [{ "op": "delete", "collection": "notes", "id": id(2) }] });
+    node.ok(Method::POST, "/v1/tenants/acme/changes", Some(batch))
+        .await;
+    drop(full);
+    assert_eq!(node.node.ledger().unwrap().held(), (0, 0));
+}
+
+#[tokio::test]
+async fn a_write_refused_for_memory_costs_nothing_of_the_rate_limit() {
+    let node = Cluster::new()
+        .serve_unstarted_with(|settings| vellev_node::Settings {
+            waiting_bytes: Some(1 << 20),
+            writes_per_second: Some(5.0),
+            ..settings
+        })
+        .await;
+    node.with_notes(supplied()).await;
+    let full = filled(&node);
+    let fox = json!({ "properties": { "title": "a red fox", "n": 1 }, "vector": [1.0, 0.0] });
+    for _ in 0..30 {
+        let (status, body) = node.put(&object(1), fox.clone()).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    }
+    drop(full);
+    let (status, body) = node.put(&object(1), fox).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_write_sent_on_is_held_by_the_sender_until_it_is_answered() {
+    let cluster = Cluster::new();
+    // The tenant's holder is reached at an address that answers nothing
+    // until it is let go.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", silent.local_addr().unwrap());
+    let holder = cluster
+        .unstarted_with(&[], Some(&address), &[], |settings| settings)
+        .await;
+    let acme = TenantId::new("acme").unwrap();
+    holder.node.create_tenant(&acme).await.unwrap();
+    holder.node.tenant(&acme).await.unwrap();
+    let sender = cluster
+        .serve_unstarted_with(|settings| vellev_node::Settings {
+            waiting_bytes: Some(1 << 20),
+            ..settings
+        })
+        .await;
+    let fox = json!({ "properties": { "title": "a red fox" }, "vector": [1.0, 0.0] });
+    let path = object(1);
+    let (answered, ()) = tokio::join!(sender.put(&path, fox), async {
+        let (connection, _) = silent.accept().await.unwrap();
+        comes_to_hold(&sender, "acme", 1024).await;
+        drop(connection);
+    });
+    assert!(answered.0.is_server_error(), "{answered:?}");
+    comes_to_hold(&sender, "acme", 0).await;
+}
+
+#[tokio::test]
+async fn a_body_that_is_refused_as_bad_leaves_nothing_held() {
+    let node = bounding_waiting_writes().await;
+    node.with_notes(supplied()).await;
+    let (status, body) = node.put(&object(1), json!({ "properties": 3 })).await;
+    assert!(status.is_client_error(), "{status}: {body}");
+    comes_to_hold(&node, "acme", 0).await;
+}
+
+#[tokio::test]
+async fn vectors_to_be_made_are_charged_by_their_size_and_not_their_texts() {
+    use std::sync::Arc;
+    use tokio::sync::watch;
+    const DIMENSIONS: usize = 1024;
+
+    // Whether the model is still to answer, and whether it has been asked.
+    let holding = Arc::new((watch::Sender::new(true), watch::Sender::new(false)));
+    let embed = {
+        let holding = holding.clone();
+        move |axum::Json(body): axum::Json<Value>| {
+            let holding = holding.clone();
+            async move {
+                holding.1.send_replace(true);
+                let mut held = holding.0.subscribe();
+                held.wait_for(|held| !*held).await.unwrap();
+                let texts = body["inputs"].as_array().unwrap().len();
+                axum::Json(json!(vec![vec![0.5; DIMENSIONS]; texts]))
+            }
+        }
+    };
+    let router = axum::Router::new().route("/embed", axum::routing::post(embed));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let node = Cluster::new()
+        .serve_embedding_adjusted(std::slice::from_ref(&url), |settings| {
+            vellev_node::Settings {
+                waiting_bytes: Some(64 << 20),
+                ..settings
+            }
+        })
+        .await;
+    node.ok(Method::PUT, "/v1/tenants/acme", None).await;
+    node.with_notes(json!({
+        "provider": "http",
+        "url": format!("{url}/"),
+        "model": "stand-in",
+        "dimensions": DIMENSIONS,
+        "properties": ["title"],
+    }))
+    .await;
+
+    let changes: Vec<Value> = [1, 100, 300]
+        .iter()
+        .enumerate()
+        .map(|(n, length)| {
+            json!({ "op": "upsert", "collection": "notes", "id": id(n as u64 + 1),
+                    "properties": { "title": "x".repeat(*length), "n": n } })
+        })
+        .collect();
+    let written = node.ok(
+        Method::POST,
+        "/v1/tenants/acme/changes",
+        Some(json!({ "changes": changes })),
+    );
+    let looked = async {
+        let mut asked = holding.1.subscribe();
+        asked.wait_for(|asked| *asked).await.unwrap();
+        let tenant = TenantId::new("acme").unwrap();
+        let held = node.node.ledger().unwrap().held_by(&tenant);
+        holding.0.send_replace(false);
+        held
+    };
+    let (_, held) = tokio::join!(written, looked);
+    // Three vectors, each held twice, and a little for the batch itself.
+    let vectors = 3 * DIMENSIONS * 8;
+    assert!(held >= vectors && held < vectors + 8192, "{held}");
+    comes_to_hold(&node, "acme", 0).await;
 }

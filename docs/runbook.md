@@ -223,6 +223,29 @@ the infra repo, which owns the alerts, and the numbers they stand on:
 - **Failing.** `increase(vellev_backup_failures_total[1h]) > 0` is a
   warning, not a page: `claim` is the coordinator, `backup` is the backup
   store or a tenant's own, `prune` leaves old backups and costs only space.
+- **Reading every record.** Pruning remembers what it needs of each backup
+  record and reads only the new ones (DW-1005), for a record whose ETag is
+  the MD5 of its bytes. A node's first pass over a tenant reads them all, so
+  reads stop growing with the number kept from its second turn, and a restart
+  or a new node starts again. `vellev_backup_records_unproven_total` growing
+  with every pass means the backup store's ETags are not MD5s (a bucket
+  encrypted with SSE-KMS or SSE-C, where SSE-S3 normally keeps MD5 ETags; a
+  store on local disk; a record put in parts): passes then read every
+  record, as before, and nothing is at risk. Watch
+  `vellev_backup_summaries_unfit_total`: growing, it means there is no room,
+  as what is kept between passes takes at most 64 MiB, and at most a
+  sixteenth of the memory budget, or that the node went over its memory
+  budget, which drops everything remembered, of every tenant, so that passes
+  read in full again. The limit does not cover a pass while it runs, which
+  holds what it knows of all of one tenant's records.
+  `vellev_backup_prune_held_back_total` counts passes that deleted
+  nothing because a record listed was gone when read (whether or not there
+  was anything to delete), or, with something to delete, one read otherwise
+  or the records changed under them; once in a while is harmless, every pass
+  is not. A remembered record damaged where it lies, its listing unchanged,
+  is no longer reported by later passes (the files it listed stay kept): it
+  is found when something reads it, as a node does after a restart, a pass
+  that reads it again before deleting, or a listing of the backups.
 - **Slow.** `vellev_backup_pass_longest_recent_seconds` over half of
   `VELLEV_BACKUP_EVERY_SECS` means tenants are no longer backed up as often
   as that: the pass is behind, and backups it makes late are made later
@@ -261,7 +284,7 @@ beside it.
 With `VELLEV_BACKUP_SHIPPING=true` (off unless set; needs
 `VELLEV_BACKUP_STORE`), each node ships every commit of the tenants it
 serves to the backup store as it is made. It does so only while every node
-registered speaks protocol 2 or later, and logs that it is not while one
+registered speaks protocol 4 or later, and logs that it is not while one
 does not. Shipping never delays or fails a write: a backup store that does
 not answer shows as lag and as `vellev_shipping_failures_total`, and the
 writes go on.
@@ -306,9 +329,9 @@ deletes nothing, begins no run, and does not turn shipping on or off.
 | --- | --- | --- |
 | `ok` | Shipped, or nothing waits, or what waits has waited under three sweeps (6 seconds at the default `ship_every` of 2). | Nothing. |
 | `behind` | A commit has waited three sweeps or more. | A few under write load are normal. If it stays, look at `vellev_shipping_failures_total` and the backup store. |
-| `stalled` | The run stopped and `stalled` says why. It never skips a commit, and ships nothing more until it is looked into. | Page. See the reason; do not clear it by restoring over the tenant. |
+| `stalled` | The run stopped and `stalled` says why. It never skips a commit, and ships nothing more until it is looked into. | Page. See the reason. After the coordinator's database was restored, see "Starting shipping again after the database was restored"; otherwise do not clear it by restoring over the tenant. |
 | `bootstrapping` | Committed, and the run has yet to begin: it begins at a checkpoint, and waits for the tenant to be flushed. | If it stays for an hour, no node holds the tenant: it begins when one does. |
-| `paused` | A node of a release before protocol 3 is registered, and nothing is shipped while one is. What was shipped stays. | Finish the roll. |
+| `paused` | A node of a release before protocol 4 is registered, and the node asked ships nothing while one is; old nodes still running go on shipping. A node that crashed stays registered for up to a day, and a restored database can bring back the rows of nodes long gone. What was shipped stays. | Finish the roll. Where no old node runs, check that none does and wait: its row goes within a day. |
 | `off` | The node asked does not ship: shipping is not on, or there is no backup store. | Nothing, unless it is meant to ship. |
 
 `committed` is the position of the tenant's last commit, `shipped` the
@@ -527,6 +550,54 @@ hold a slot for ever.
 - Not guarded: that a backup pass is running on the node. The plan takes no
   claim, so it can read beside one; it reads only.
 
+## What a backup clean-up deletes (DW-1244)
+
+A file in the backup store goes once no backup record lists it **and** the
+tenant's own store has not got it either. A point restore names old files by
+the keys they had, so a later backup can list one again and reuse its copy;
+a delete sent before then, by a node that had since lost or given up its
+claim, could take it. So a pass that has something no record lists lists the
+tenant's store first, and deletes no file if that listing fails or ends part
+way (the run logs "backed up; pruning failed" and counts
+`vellev_backup_failures_total{stage="prune"}`), nor forgets any record.
+While it keeps failing, a pass that has such a file prunes nothing at all.
+Copies therefore stay for as long as the tenant's store keeps the files, which
+is past the restore window and its grace, and go on the first pass after.
+
+A backup also confirms its claim with the coordinator just before it writes
+its complete record. One that cannot, the coordinator failing, not answering
+or saying another node has the claim, fails and is not recorded.
+
+Three things this does not close:
+
+- **Until every node runs a release with this, an older node can still
+  delete a newer node's file.** The same holds for as long as an older
+  release runs after a rollback.
+- **A node paused between that confirmation and the write.** The record is
+  then written whatever happened meanwhile. Harm takes a pause that outlasts
+  the pending record (24 hours from when the backup was taken, its copying
+  included) and the restore window and its grace, so that another node's
+  clean-up has taken a file this backup reuses and the tenant's store has
+  deleted it too; a pause before the node's last look at its own clock does
+  this only if that clock stopped with it, as a frozen virtual machine's may.
+  The looks made just after the record is written may forget such a backup,
+  but cannot be relied on: if the node stops, or the coordinator or a store
+  fails them, or it has by then found its claim lost, the backup may stay
+  recorded and lack the file. This is read from the code, not reproduced.
+- **A tenant's store that does not have what it should.** A node pointed at
+  an empty or wrong bucket, or a store that has lost the files, lists
+  nothing, and every copy no record lists is deleted, as before this release.
+  With the store on local disk, a listing can also skip a file whose details
+  cannot be read, and a missing folder lists as empty rather than failing.
+  Files undeleted in the tenant's store after a pass listed it without them
+  can lose a copy to a delete sent before.
+
+Also, a backup can still be left short if the tenant's store has already lost
+a segment's `.index` file and nothing else. A point restore still succeeds and
+names the file; a backup after it reuses the copy the backup store has, if it
+has one, which a delete sent before the restore can still take. With no copy
+left, that backup fails instead.
+
 ## What a backup pass costs (DW-667)
 
 Measured on made-up data with `crates/vellev-storage/tests/backup_scale.rs`
@@ -544,11 +615,32 @@ files, one of them new; 50 tenants for the in-memory run, 2 for the others.
 
 **Calls for one tenant, at `R` kept:** copy and complete are 2 file
 listings, 3 puts and 1 delete whatever `R` is; the mend is 1 listing of
-the files; prune is 1 listing of the records and **one get for every
-record kept (`R` + 1)**, which are read to decide which to forget, at 8 at
-a time, and 1 delete. A listing is a call for each 1,000 keys. So prune is
-what grows, linearly in `R`, and the files listed grow as `R` does too
-(about one new file per backup).
+the files; prune lists the records, reads those it does not remember, 8 at
+a time, and, only when it has something to delete, reads again the records
+it always keeps (the newest, and the newest holding data: 1 to 3 gets) and
+lists the records a second time, then deletes. Since DW-1244, a pass that
+has a file no record lists also lists the tenant's own store, once, whether
+or not anything then goes, which for a tenant written to is most passes. The
+listing is held in memory whole while the pass goes through it, outside the
+memory budget, so this grows with the tenant's files, its log among them: an
+estimate, from the sizes of what is held and not measured, is 250 to 400 bytes
+a file at the peak, 0.3 to 0.4 GB for a million files, and 250 to 300 bytes
+more for each file no record lists. Neither
+the time nor the memory is in the figures below: they are measured with a
+tenant's store that is empty and not counted. A listing is a call for each
+1,000 keys. Which records it remembers (DW-1005, "Reading every record"
+above) sets what a pass costs:
+
+- **A node's first turn at a tenant reads every record kept** (`R` + 1
+  gets). So does every turn where the backup store's ETags are not the MD5
+  of the record, or the tenant does not fit in what a node may keep.
+- **A later turn reads only the records it does not know**: one on a single
+  node, about one for each node where nodes take turns. The listings still
+  grow with `R`.
+
+**The first turn**, and every turn where nothing is remembered (measured
+before records were remembered, so without the second listing and the reads
+again, which add about 0.2 s at 3,360 and 30 ms):
 
 | `R` kept | what it is | calls (gets) | 0 ms (memory) | 30 ms a call | 100 ms a call |
 |---|---|---|---|---|---|
@@ -562,7 +654,28 @@ is small beside the store's. The model that fits the rows is
 `time = delay x (R / 8 + pages + 8)`, with `pages` the listing pages
 (4 at 3,360), and it is within 5% of each measured.
 
-**How many tenants a node backs up in a pass**, if it is to take no more
+**A later turn**, prune alone at 30 ms a call, one tenant:
+
+| `R` kept | gets | nothing to delete | something to delete |
+|---|---|---|---|
+| 96 | 1 to 2 | 0.09 s | not measured |
+| 3,360 | 2 to 3 | 0.29 s (2 listings, 8 pages) | 0.51 s (3 listings, 12 pages) |
+
+The listings are of the records, of the files, and the records again; a node
+that has just looked again at the files (the mend) uses that listing.
+
+**How much is remembered.** A node keeps at most 64 MiB, and at most a
+sixteenth of its memory budget, over all its tenants. With 30 files listed
+by each record and one of them new from each to the next, a tenant takes
+about 2.5 MB at 3,360 kept, so **about 25 such tenants fit in 64 MiB**, and
+about 80 KB at 96 kept, so about 800. Records that share fewer files take
+more. Tenants beyond what fits are read whole every turn, as in the first
+table. The limit is on what is kept between passes: while a pass over a
+tenant runs, what it knows of all that tenant's records is held, whatever
+its size, and is not counted.
+
+**How many tenants a node backs up in a pass** on first turns, or where
+nothing is remembered, if it is to take no more
 than half of `VELLEV_BACKUP_EVERY_SECS` (the point at which the pass logs a
 warning, 450 s of 900), at 30 ms a call: 650 tenants at `R` = 96, 310 at
 288, 100 at 1,000 and **32 at 3,360**. At 100 ms a call: 10 at 3,360. The
@@ -582,8 +695,8 @@ made every 15 minutes, a tenant has 3,360 backups, and a node cannot
 back up more than about 30 tenants in a pass well inside the interval.
 `VELLEV_BACKUP_TIERS` is the lever: `86400:0,604800:3600,3024000:86400`
 (every backup for a day, hourly to a week, daily to 35 days) keeps about
-270, so about 300 tenants a node, and thins what is read on every pass,
-not only what is stored. Watch `vellev_backup_pass_longest_recent_seconds` against the
+270, so about 300 tenants a node on first turns, and thins what is listed
+and remembered on every later one, not only what is stored. Watch `vellev_backup_pass_longest_recent_seconds` against the
 interval, and see "Alerting on backups".
 
 Not in these numbers: the coordinator's calls for each tenant (a claim, a
@@ -644,9 +757,183 @@ keep node clocks on NTP, and watch for clock steps on database failover.
   hazard: a delete landing late can take a file the restored head names.
   Upgrade every node before asking for a restore, and ask for none while
   the deploy runs.
+- **During a rolling deploy** of the DW-1244 release, an older node's backup
+  clean-up can still delete a file a newer node's backup has reused (see
+  "What a backup clean-up deletes"), and an older node does not confirm its
+  claim before recording a backup. Ask for no point restore until every node
+  runs this release.
 - **Rollback** to a release before DW-680 reads everything this release
   wrote: a restored tenant's files differ only in their names. It brings
   the old hazard back for as long as the older release runs.
+
+### Starting shipping again after the database was restored (DW-1139)
+
+The run shows `stalled` with a reason that begins `T8:` (the backup store is
+ahead) or `fork:` (writes passed the old links before a shipper looked).
+
+It begins `break:` where a run came to a position an earlier step left
+uncovered: the database was restored once more. Nothing is shipped from there.
+Step 1 is for it too: what was shipped past that break may still be there to
+take back.
+
+It can also read `the commit at position N names no head of it made on the
+commit before`: a shipper caught by the database restore noted as shipped a
+position of the lost history, and new writes then passed it. The step
+refuses this one: see "If the step is refused".
+
+**Do this promptly, within the restore window** (14 days by default). What
+says where the histories parted is forgotten as the window passes. And
+while a run is stalled its files and commit rows are kept, so storage
+grows.
+
+**For a run that has shipped nothing the window is a hard limit,** whatever
+its reason, `T8:` and `break:` among them. Commit rows older than the window
+are forgotten below the run's base, and step 2 tells where the histories
+parted from those rows. Rows from the base up are kept, so a shipped commit
+both histories share at or above the base is still found. If the last one
+they share is below the base, step 2 is refused for good once its row is
+gone. A run that has shipped keeps no older row up to the last one it
+shipped, and is then started again only if what it shipped settles it (see
+"If the step is refused").
+
+1. **First, take back what you want of the history the database lost.**
+   `vellev backup restore --shipped-latest`, while the run is still stalled,
+   puts the newest state shipped before the database restore back as a new
+   commit. It replaces the current state, writes made since the database
+   restore included. After step 2 those links are kept and nothing restores
+   them.
+
+   **It is your choice.** If you do not want what was lost, or not at the
+   price of those writes, go straight to step 2.
+
+   If you do want it and step 1 is refused, do not go on to step 2 yet:
+
+   - `the latest is not covered yet`: read the end of the refusal.
+     `position N can be asked for` names an older state still there: restore
+     it first (`--shipped-position N`) if you want it, as step 2 may record a
+     break that refuses it for good. `no earlier position can be asked for`
+     means there is nothing to take back. Either way, then go on.
+   - a refusal that passes: ask again. A `503` usually passes by itself. If it
+     says to stop or upgrade a node, or to run `renew-era`, do that first, then
+     ask again. For `renew-era`, follow "What to do" under "A database restored
+     to an earlier time (DW-997)". Two `409`s pass too, `is being backed up or
+     restored from a backup already` and `is being restored already, as another
+     request asked`. If the same refusal keeps coming for an hour, tell the
+     maintainers, with the refusal;
+   - any other: tell the maintainers, with the refusal.
+
+   The restore window above keeps running while you ask again or wait for the
+   maintainers.
+2. **Straight after step 1,** run `vellev backup --node <url> --key <admin
+   key> --tenant <tenant> shipping-restart`
+   (`POST /v1/tenants/{tenant}/backups/shipping-restart`). It deletes and
+   changes nothing shipped. It answers `shared`, the last position the two
+   histories share (0 where they share none), and `base`, where shipping
+   starts again. Do not leave a day between the two: rows are forgotten, and
+   after step 1 a checkpoint may be what follows the last commit shipped, from
+   which the parting cannot be told once that commit's row is gone.
+3. **Expect every client of the tenant to fetch everything again:** the step
+   commits a restore, so collections' identities change.
+4. See `backups status` go back to `ok`. Until the link at `base` is
+   shipped, `--shipped-latest` is refused as not covered yet; the end of the
+   refusal says which earlier position can be asked for, if any: `shared`, or
+   a lower one where an earlier break covers `shared`.
+
+From then on the positions between `shared` and `base` are refused as not
+covered. So is a moment after the commit at `shared` and before the first
+commit shipped at `base` or past it; until one is shipped, that is every
+moment after the commit at `shared`. Where `shared` is 0, it is every moment
+before that first commit. `shared` and earlier, and `base` and later,
+restore as before, unless an earlier break covers them. If the restored
+database's clock was behind, some moments up to the time of the latest lost
+commit are refused too, even at or before the commit at `shared`, because
+which history they are in cannot be told: the refusal names what can be
+restored, and `--shipped-position` is the way to ask then.
+
+A step that failed part way is finished by asking over the API again with
+the same `x-vellev-request`, **within a day**: after that the id is forgotten
+and asking starts a new step. The command draws a new request id each time,
+so running it again does not finish the first step: it starts another,
+which may commit another restore. The same id starts another step too where
+the run has stalled since, or where something has come past the first one's
+commit; where the run is sound it is answered with where the run is based,
+if a step based it there, and otherwise refused as not stalled.
+
+**Do not ask again while the tenant is moving between nodes.** A step that
+was under way on the node the tenant left can still start the run, and a step
+already asked of the node that has it now then starts the run a second time.
+What was shipped between their two bases is then refused as not covered,
+though nothing is wrong with it and nothing is deleted. Before asking again,
+look at `backups status`: a run that is no longer `stalled` needs no other
+step.
+
+**A success answer just after a database restore does not prove that backup is
+running:** until the stall is noticed, an old request asked again is still
+answered with success. Check `backups status` after the tenant's next writes.
+
+#### If the step is refused
+
+These refusals pass:
+
+- the node asked does not ship, or a node of an older release is registered:
+  finish the deploy (see `paused` above) and ask again;
+- commit rows were trimmed while they were read: ask once more;
+- the run was not based at the position named: ask again;
+- no run of shipping has begun: it begins when a node holds the tenant and
+  flushes it (see `bootstrapping` above);
+- the request id was used for another restore: ask under a new one;
+- the backup store does not answer: ask again once it does;
+- the run is not stalled: just after a database restore the stall may not
+  have been noticed yet, so look at `backups status` now, and again after the
+  tenant's next writes. If it says `stalled` then, ask again. If `shipped` is
+  above `committed`, read it once more: if the second `committed` is still
+  below the first `shipped`, backup is not sound though nothing says
+  `stalled`, and asking again does not help. Keep taking ordinary backups of
+  the tenant and tell the maintainers. Otherwise there is nothing to do.
+
+So does a `503` for the coordinator or a store not answering, another node
+holding the tenant, a lost lease, a node stopping or restarting, a copy of
+the tenant still in use on the node, the tenant still being opened, or an
+opening given up because it got no further: ask again.
+A `503` saying `openings given up hold the memory this one needs` means that
+work left over from openings the node gave up on leaves no room to open this
+tenant there. It can clear as that work ends, or as other tenants' failing
+flushes go through; nothing guarantees either. `vellev_opens_abandoned_bytes`
+shows what the work holds. If it does not clear, ask another node that serves
+the tenant, if there is one. Otherwise check that the store takes uploads, then
+restart the node once. If it logs `vellev stopped` and does not exit, kill it.
+Do not restart it again and again: once three starts within 24 hours have been
+killed, or stopped, part way through replaying the same backlog, the next
+replays it with no bound on memory.
+A `500` gives no reason in its answer: it is in the node's log. A damaged
+link, break or log is answered so.
+
+**These are permanent:** asking again is answered the same.
+
+- the run is stalled for another reason than `T8:`, `fork:` or `break:`, the
+  `names no head of it` one among them;
+- the link and the commit at a fork name one head (damage), or the run
+  stalled at or below a position it says is shipped;
+- no link is shipped, or the link at what is shipped is missing or damaged;
+- the commit rows needed are trimmed and what was shipped does not settle it:
+  nothing is said to be shipped, the commit after it is a checkpoint, or that
+  commit's row or log is missing;
+- the commit said to be shipped is not of the database's history, or no
+  commit row names any link up to it;
+- a break record or the log after what is shipped is corrupt.
+
+For these there is no supported way to restart continuous backup of this
+tenant yet:
+
+- **Take an ordinary backup now** (`vellev backup ... take`), and see that
+  backups are taken as often as the tenant's recovery point needs: scheduled
+  ones are every `VELLEV_BACKUP_EVERY_SECS`, a day by default. Continuous
+  backup stays off for it.
+- **Tell the maintainers,** with the stall's reason and the refusal.
+- Do not edit the shipping rows, and delete or change nothing shipped.
+
+**Before shipped history is ever cleared by retention, retention must be
+checked against breaks:** nothing is to switch it on until then.
 
 ## Collection identities, restores and the coordinator's database
 
@@ -677,19 +964,133 @@ collection's id, which a restore keeps.
 - **Restoring the coordinator's database from a backup of itself** gives
   back its counters as they were: its restore counts, its incarnations,
   and the cluster id. Identities said before it would be said again for
-  content that differs. So, in this order:
-  1. stop every node, or keep them from serving;
-  2. restore the database;
+  content that differs, and so would the generations it gave out. **After
+  every restore of the database, and every failover that lost commits,
+  follow the five steps, even when no alarm shows (after a failover without
+  step 2: see below them):** a node does not notice every restore (see
+  below). Restarting the nodes alone drops the copies they hold,
+  but the restored database would still give out identities it gave out
+  before. `renew-era` changes the era, which every identity starts with, so
+  they are new. It does not reset the generations, which may repeat. From
+  pull request #329 a lease is matched by its holder as well as its
+  generation for that reason; before it, by generation alone. In this order:
+  1. stop every node. Keeping one from serving is not enough, on any build:
+     a node that has held a lease since before the dump still matches the
+     restored row, by holder and by generation, and may go on renewing it;
+  2. restore the database (skip this after a failover, or if it is already
+     restored);
   3. run `vellev coordinator renew-era --database-url ...` once (the
      era is not the cluster id, which is written into the backups and
      where they lie, and is never changed);
   4. start the nodes. A node that was running through the restore keeps
-     the era it had until its next round finds the new one and it exits,
-     within about 10 seconds.
+     the era it had until its next round finds the new one and it exits.
+     On a build with the marks (see below), its 10-second round ends it,
+     within about 10 seconds, only if it can list the mark store and write
+     to the database (a round raises the mark with an update, so a database
+     that answers reads and refuses writes leaves the node serving): if it
+     cannot, it logs a warning ("could not mark the coordinator's
+     database") and keeps serving, with the old era.
+     The warning means the node may still be on the old era; no warning does
+     not mean it restarted. Check that the process started after
+     `renew-era` ran (its start time, or a later "vellev listening" in its
+     log), and restart it by hand if not;
+  5. revoke again the keys revoked since the dump, first, as they work until
+     you do. The audit log says which tenants had a key revoked, but not
+     which key: ask whoever revoked it. If that cannot be told, issue the
+     tenant a new key, have its clients moved to it, and revoke all its older
+     ones. Keys issued since the dump are gone: issue new ones to the clients
+     that used them. Then open every tenant: one removed since the dump may not open
+     (see below). Do step 4 of "What to do" below. Last, remove again the
+     tenants removed since the dump. **Removing a tenant deletes every file in
+     the store under its name**, so remove one again only when both of these
+     hold. First, the audit log (the README's "Audit log") shows it was
+     removed after the dump, when and by whom: `DELETE` on
+     `/v1/tenants/{tenant}` with the outcome `ok`. Second, its owner confirms
+     that it should still be removed and that no tenant of that name was made after that. The log
+     cannot confirm this alone: each event is only in the log of the node that
+     received the request, so read the logs of every node that ran since the
+     dump, those since replaced and the runs before this restart included,
+     and take finding nothing as no proof. A tenant is made by `PUT` on the
+     same route, or by `POST` on `/v1/tenants/{tenant}/restore`: if there is
+     such a line after the removal, whatever its outcome, do not remove the
+     tenant. The newer tenant's files are under the same name, and would go
+     too. If either of the two conditions is not met, leave the tenant.
 
-  A node notices most restores that skip step 3: see below.
+  After a failover, or if the database is already restored, do not restore
+  it again: stop every node, skip step 2, then do steps 3 to 5.
+
+  A node notices most restores that skip step 3 only from the release that
+  has the marks: see below. Before it, `renew-era` is the only protection.
+
+  **The store is ahead of a restored database.** The tenants' files are in
+  the store, which the restore of the database does not touch. A tenant
+  comes back as the database says it was at the dump: what was written
+  after it is lost, an update after it is reverted, a delete after it is
+  undone, and the files those writes made stay in the store. Two cases may
+  not open, for missing files: a tenant removed after the dump (its files
+  are purged from 10 minutes after the removal by default, and its files and
+  backups from 15 where there is a backup store), and
+  any tenant if the dump is older than its restore window and the grace.
+  Open every tenant before saying it is back. Keys revoked after the dump
+  work again: revoke them again.
+
+  By the code (`Writer::clean` in `crates/vellev-storage/src/partition.rs`;
+  not tried in the drill), ordinary clean-up deletes those files only once
+  they, and a checkpoint of the tenant's new history past their positions,
+  are older than the restore window plus the grace (by default 14 days and
+  1 hour). Continuous backup may hold them longer, and a stalled run holds
+  them for as long as it is stalled. The files of a tenant made
+  after the dump are not cleaned: the database has no row for it. Write down
+  what the database was at the dump, and tell the tenants what was lost.
+
+  **Leases after a restore.** The rows of `vellev.partitions` come back with
+  the lease holder and expiry they had at the dump. By the code (`acquire` in
+  `crates/vellev-storage/src/coordinator/postgres.rs`), a node takes a
+  tenant's lease at once if the row has no expiry, or one that is not after
+  now by the restored database's own clock; otherwise it is refused, told
+  which holder the row names, until then. A node's id is new at every start,
+  so a restarted node waits like any other, even with the same host and URL.
+  A dump older than the lease (`VELLEV_LEASE_SECS`, 30 seconds by default)
+  makes no node wait, unless the restored database's clock is behind the old
+  one's. In a drill whose leases had long expired, the node took both
+  tenants with no wait. A lease still current at the restored database's
+  clock was not tried.
+
+  The generations come back too. That a lease taken afterwards may be given
+  a generation the lost history already used comes from reading the code,
+  not from the drill: a generation is taken from a sequence the restore puts
+  back (`nextval('vellev.generations')` in `acquire`). A tenant-store file's
+  name carries the writer as well as the generation (`Layout::named` in
+  `crates/vellev-storage/src/blobs.rs`), and a writer's id is new each time
+  a tenant is opened for writing, so those files do not meet. Continuous
+  backup links are named by position alone
+  (`crates/vellev-storage/src/link.rs`) and can meet: none is overwritten,
+  but that tenant's continuous backup stalls (step 4 of "What to do" below).
 
 ## A database restored to an earlier time (DW-997)
+
+**Which build.** Noticing a restore by the mark came with DW-997 in two
+pull requests: #329 added the `mark` column (migration 0014) and the lease
+fence by holder, and #339 made nodes raise and check marks. The column
+stays after a rollback, so it does not show that a node is protected. Look
+for `vellev_database_mark_age_seconds` in a running node's metrics. It shows
+that the node's build checks marks, and a value that stays under 60 shows that
+they are being put. Its absence proves nothing by itself: metrics are served
+only where `VELLEV_METRICS_LISTEN` is set, and not this one until the node
+has connected to its database. Without it, take the commit from
+`vellev commit`, or from `commit` in the "vellev listening" log line, and
+check that #339's merge is in it: `git merge-base --is-ancestor a50118af
+<commit> && echo protected`. Take the node as protected only if that prints
+`protected`; if it prints nothing or an error, or the commit is `unknown` or
+not given, take it as not protected. The version number does not tell builds
+apart (both are 0.2.0). The image tagged
+`sha-3fdd13b630d49091b7ad1e4bc0e8bc38c9ac0eca` has neither pull request
+(checked with `git merge-base --is-ancestor`), and a drill on it noticed
+nothing. On a build without #339, everything below about the mark does not
+happen, and **`renew-era` after every restore is the only protection**:
+nothing detects a skipped one, and a node left running may keep the old era
+for any tenant it has open: restart every node (from the code; no drill
+tried it).
 
 The coordinator keeps a counter, the mark. Every node raises it every 10
 seconds and then puts an empty object named for the value in the primary
@@ -707,7 +1108,11 @@ identities unchanged. Alert on the mark's age (below). Nor is it noticed
 when the store is rewound with the database (a snapshot of one machine
 holding both, or both restored to one time) or swapped for an empty one, or
 when the restore is to a point when only nodes of an older release ran.
-After any of those, run `vellev coordinator renew-era` by hand as above.
+After any of those, follow the steps above by hand (skipping the restore if
+the database is already restored).
+
+On a local directory shared by many nodes one look can also miss it (see
+"The store" below).
 
 **What you see.** `/health/live` is 200, `/health/ready` and every API call
 503 `unavailable`, saying the coordinator's database is behind the store. A
@@ -718,28 +1123,54 @@ replacement says this. Alert on `vellev_database_behind` above 0 and on
 **What to do.**
 
 1. Confirm the database was restored or failed over, and that this is the
-   one to keep. Restoring again, to a later point, clears it too.
-2. Run `vellev coordinator renew-era`, from this release's binary or a
-   later one. Nodes waiting at their start pass at their next try; a node
-   still running exits on seeing the new era, releasing its leases, and is
-   to be started again.
+   one to keep. Restoring again, to a later point, may clear the alarm, but
+   the steps above are still needed, in their order. After a failover, never
+   restore over the promoted database.
+2. Stop every node that is still running, then run
+   `vellev coordinator renew-era`, from this release's binary or a later
+   one, and start the nodes. Nodes waiting at their start pass at their next
+   try. For a node that could not be stopped: a node still running exits on
+   seeing the new era, releasing its leases, and is to be started again. Its
+   10-second round ends it only if it can list the mark store and write to
+   the database: if it cannot, it warns ("could not mark the coordinator's
+   database") and keeps serving, and may still be on the old era; no warning
+   does not mean it restarted. Check that the process started after
+   `renew-era` ran (its start time, or a later "vellev listening" in its
+   log), and restart it by hand if not.
 3. Check what the restore took back: writes after its point, tenants made or
    removed since, keys revoked since (revoke them again).
-4. With continuous backup on, look at every tenant's backup status. A
-   tenant whose shipped links reach past its restored position shows
-   `stalled`, which `renew-era` does not change and nothing yet clears: its
-   continuous backup stays off, so take an ordinary backup. Do not edit the
-   shipping rows by hand.
+4. With continuous backup on, take an ordinary backup of every tenant now,
+   whatever its status says. Then read each tenant's status before its first
+   new write, if you can. The status reads `committed` first and `shipped`
+   just after, so a busy tenant can show `shipped` above `committed` for a
+   moment: read it again. If the second `committed` is still below the first
+   `shipped`, backup is not sound, even if the status is `ok`: keep taking
+   ordinary backups of that tenant and tell the maintainers. Restarting a
+   node does not bring the fault out: nothing is checked while `shipped` is
+   above `committed`. Once new writes have passed `shipped`, the run may
+   stall, or may go on and show `ok` though it is not sound, so a later `ok`
+   does not clear it. Any other tenant whose shipped links reach past its
+   restored position will stall, but it may show `ok` until its first new
+   write, and for a while after it: the stall is noticed at a later sweep.
+   Read its status just after that write, note `committed`, and look a minute
+   after the write: backup is sound only if the status is `ok`, `shipped` has
+   reached that `committed`, and `shipped` is not above `committed` when read
+   twice as above. Watch `vellev_shipping_partitions_stalled` too.
+   `renew-era` does not change a stall: see "Starting shipping again after
+   the database was restored". For a tenant that stalls, keep taking ordinary
+   backups until shipping has been started again and, after a new write, its
+   status passes the same check. Do not edit the shipping rows by hand.
 
 **Do not roll back to get rid of the alarm.** The release before serves a
 restored database without a word. If an orchestrator would roll back a
-deploy that never turns ready, hold the rollback and run `renew-era`. A
-wrong alarm, however it came (an idle cluster whose failover lost only the
-mark's own update raises one), costs one `renew-era`. There is no setting
-to serve a database that is behind.
+deploy that never turns ready, hold the rollback and follow "What to do"
+above. A wrong alarm, however it came (an idle cluster whose failover lost
+only the mark's own update raises one), costs one `renew-era` and a restart
+of every node. There is no setting to serve a database that is behind.
 
-A `renew-era` run for no reason restarts every node within about 10
-seconds: requests in flight fail and every tenant is opened again.
+A `renew-era` run for no reason restarts every node that can list the
+store and write to the database, within about 10 seconds: requests in
+flight fail and every tenant is opened again.
 
 **A database clock that was fast** at an earlier `renew-era` leaves marks
 far ahead, and after a restore to before that renewal no `renew-era` passes
@@ -766,9 +1197,64 @@ versions, and remove expired delete markers. Without them the listing, which
 every opening of a tenant waits on, slows over weeks until openings are
 refused.
 
+**A local directory as the store is not for more than about 8 nodes; with
+more, use an `s3://` store.** A listing of a local directory reads names
+before it reads each file, and passes over a file deleted in between. Nodes
+put and delete marks all the time, so a slow enough listing can miss recent
+marks, or all of them, and one look at a database put back to an earlier time
+could then find it sound (DW-1264). A look is what lets a node take a tenant
+up, delete a removed tenant's files and prune backups, and a delete is not
+undone. Stopping every node before a restore, as the steps above say, leaves
+nothing deleting marks while it is restored: what is exposed is a failover that
+loses commits, or a restore with nodes left running. The 8 is a margin chosen
+from reading the code, not a measured limit. S3 is not affected.
+
 **A restore drill** whose store is a copy of the live one may find the
 copy's marks past the dump's: it is behind until the `renew-era` the drill
 runs anyway. Two databases cloned from one must not share a store.
+
+## A drill for the coordinator's database
+
+The restore drill above brings a tenant back from a backup. This one tries
+the restore of the coordinator's own database, on a copy of the cluster
+with a database and a store of its own, never the live ones.
+**Start its nodes with `VELLEV_BACKUP_STORE` unset, or naming a copy, never
+the live backup store:** the restored database has the live cluster's id, so
+a drill node would write, prune and purge the live cluster's backups as its
+own.
+
+1. Write down, for each tenant, its count of objects, a few ids and titles,
+   and a search with its answers, and the database's rows of
+   `vellev.partitions` (generation, log position) and `vellev.cluster`
+   (its era). Write nothing between this and the dump.
+2. Dump the database as the nightly backup does:
+   `pg_dump -h <copy's host> -U vellev -d vellev -Fc -f vellev.dump`, then
+   `pg_restore --list vellev.dump`. Then write more, in every tenant: new
+   objects, an update, a delete.
+3. Stop every node of the drill, and none of the live cluster. Copy the
+   store whole, after those writes: the copy is ahead of the dump, as in a
+   real restore.
+4. Check first that the host is the drill's: `--clean` drops what is there.
+   In a fresh, empty database restore the dump:
+   `pg_restore -h <drill host> -U vellev -d vellev --clean --if-exists
+   --no-owner vellev.dump`. It must exit 0.
+5. Check that the URL is the drill database's, and always give it: without
+   the flag the command uses `VELLEV_DATABASE_URL`, which may be the live
+   one. Run `vellev coordinator renew-era --database-url <drill database>`:
+   it prints
+   `the coordinator's era is now <era>`. Write that down.
+6. Start a node on the copy of the store and the restored database.
+7. Check: `/health/ready` is 200 and every tenant opens; each count, the
+   ids and titles and the searches are those of step 1 (the dump's
+   moment); exactly the later writes are lost, the update is reverted and
+   the delete is undone; the collections' identity starts with the new
+   era; a write to each tenant lands and is counted.
+8. Throw the drill's containers and copies away.
+
+A drill on made-up data (two tenants, 60 and 40 objects), on a build
+without the marks, with a mock S3 store and no backup store, lost exactly
+the later writes. It did not try skipping `renew-era`, a node left running,
+or a lease still current; with real sizes, time it from step 3 to step 7.
 
 ## A tenant already broken by a late delete
 

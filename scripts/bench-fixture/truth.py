@@ -5,8 +5,11 @@ equal scores ordered by row id. Every case leaves out deleted rows.
     python3 truth.py TEXT VECTORS OUT [--slice 100000]
 
 TEXT holds passages.jsonl and queries.jsonl, as prepare.py writes them;
-VECTORS holds passages/ and queries/, NNNNN.f32 shards of 768 little-endian
-f32s a row, as embed_shards writes them. It writes to OUT:
+VECTORS holds passages/ and queries/, NNNNN.f32 shards of little-endian
+f32s, as embed_shards writes them, and manifest.json, whose `dimensions` says
+how many a row has (768, the published fixture's, where there is none;
+embed_shards writes no manifest, so vectors of another size need one written
+with them). It writes to OUT:
 
   truth.jsonl        {query, case, ids, scores}, by query, then case
   truth-<N>.jsonl    the same over the first N passages only: the slice a
@@ -136,7 +139,8 @@ def read_meta(path):
     with open(path) as f:
         for n, line in enumerate(f):
             row = json.loads(line)
-            assert row["id"] == n, "passages are in id order"
+            if row["id"] != n:
+                raise ValueError(f"{path}: row {n} has id {row['id']}, but passages are in id order")
             bucket.append(row["bucket"])
             owner.append(row["owner"])
             deleted.append(row["deleted"])
@@ -149,17 +153,36 @@ def shards(directory):
     return sorted(Path(directory).glob("*.f32"))
 
 
-def read_rows(directory, stop=None):
+def dimensions_of(vectors):
+    """The f32s a row of the fixture's `vectors` directory has."""
+    path = Path(vectors) / "manifest.json"
+    if not path.exists():
+        return DIMENSIONS
+    dimensions = json.loads(path.read_text())["dimensions"]
+    if type(dimensions) is not int or dimensions < 1:
+        raise ValueError(f"{path}: {dimensions!r} dimensions")
+    return dimensions
+
+
+def count_rows(shard, dimensions):
+    """The rows of `shard`, which holds a whole number of them."""
+    rows, over = divmod(os.path.getsize(shard), 4 * dimensions)
+    if over:
+        raise ValueError(f"{shard}: no whole number of rows of {dimensions} dimensions")
+    return rows
+
+
+def read_rows(directory, stop=None, dimensions=DIMENSIONS):
     # One array of the whole, each shard read into its place: not a list of
     # parts joined into a second copy (twice the bytes, 61 GB at 10M rows).
     files = shards(directory)
     if not files:
         raise ValueError(f"no shards in {directory}")
-    sizes = [os.path.getsize(p) // (4 * DIMENSIONS) for p in files]
-    rows = np.empty((sum(sizes), DIMENSIONS), dtype="<f4")
+    sizes = [count_rows(p, dimensions) for p in files]
+    rows = np.empty((sum(sizes), dimensions), dtype="<f4")
     at = 0
     for path, size in zip(files, sizes):
-        rows[at : at + size] = np.fromfile(path, "<f4").reshape(-1, DIMENSIONS)
+        rows[at : at + size] = np.fromfile(path, "<f4").reshape(-1, dimensions)
         at += size
     return rows if stop is None else rows[:stop]
 
@@ -192,11 +215,15 @@ def main(text, vectors, out, k=K, slice_rows=100_000, chunk=50_000, checked=CHEC
     with open(text / "queries.jsonl") as f:
         asked = [json.loads(line) for line in f]
     query_owner = np.array([owners[q["title"]] for q in asked])
-    queries = read_rows(vectors / "queries")
-    rows = read_rows(vectors / "passages")
-    assert len(queries) == len(asked) and len(rows) == len(meta.bucket)
+    dimensions = dimensions_of(vectors)
+    queries = read_rows(vectors / "queries", dimensions=dimensions)
+    rows = read_rows(vectors / "passages", dimensions=dimensions)
+    if len(queries) != len(asked) or len(rows) != len(meta.bucket):
+        raise ValueError(f"{len(queries)} query vectors for {len(asked)} questions, "
+                         f"{len(rows)} passage vectors for {len(meta.bucket)} passages")
     sample = sorted(random.Random("bench-truth-check").sample(range(len(asked)), min(checked, len(asked))))
-    report = {"k": k, "cases": list(CASES), "owner_case": "query_article_owner", "checked_queries": sample}
+    report = {"k": k, "dimensions": dimensions, "queries": len(asked), "cases": list(CASES),
+              "owner_case": "query_article_owner", "checked_queries": sample}
     for name, stop in (("truth.jsonl", len(rows)), (f"truth-{slice_rows}.jsonl", min(slice_rows, len(rows)))):
         part = rows[:stop]
         part_meta = Meta(meta.bucket[:stop], meta.owner[:stop], meta.deleted[:stop])

@@ -5,6 +5,7 @@
 //! among them until it ends, and what that one was reckoned to hold counts
 //! as draining until then.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1026,6 +1027,153 @@ async fn a_merge_is_not_made_on_a_hold_lost_as_it_is_asked_for() {
     let answered = within(30, "the request never ended", request).await;
     assert_eq!(segments(), before, "merged on a lost hold");
     assert!(answered.unwrap().is_err(), "a lost hold was not told");
+}
+
+/// Where a requested flush is when its tenant's hold is lost.
+#[derive(Clone, Copy)]
+enum LostAt {
+    /// Asked for, and waiting for the building lock.
+    Waiting,
+    /// Building what it took.
+    Building,
+}
+
+/// The keys of every file in `blobs`.
+async fn files(blobs: &dyn Blobs) -> BTreeSet<String> {
+    let listed = blobs.list("").await.unwrap();
+    listed.into_iter().map(|file| file.key).collect()
+}
+
+/// A hold lost under a request's flush, the lease still this node's: nothing
+/// is committed, the request is told, and every row written is there when the
+/// tenant is opened again.
+async fn lost_under_a_requested_flush(at: LostAt) {
+    let blobs: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let node = node_on(blobs.clone(), |settings| {
+        // Flushed only as the test asks.
+        settings.flush_rows = 1_000;
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    let builds = node.merge_builds().clone();
+    node.create_tenant(&tenant("lost")).await.unwrap();
+    let held = node.tenant(&tenant("lost")).await.unwrap();
+    held.write(vec![notes()]).await.unwrap();
+    let batch: Vec<Mutation> = (0..NOTES).map(note).collect();
+    held.write(batch).await.unwrap();
+    let before = files(&*blobs).await;
+    let writer = held.writer().clone();
+    let position = writer.partition().read(State::position);
+    let building = match at {
+        LostAt::Waiting => Some(writer.building_when_free().await),
+        LostAt::Building => {
+            builds.hold(Some(Holding::FlushUntilStopped));
+            None
+        }
+    };
+    let asked = writer.flushes_asked_for_building();
+    let request = tokio::spawn({
+        let held = held.clone();
+        async move { held.flush().await }
+    });
+    until(
+        30,
+        "the flush never came to where it is held",
+        || match at {
+            LostAt::Waiting => writer.flushes_asked_for_building() > asked,
+            LostAt::Building => builds.held() == 1,
+        },
+    )
+    .await;
+    held.lose_hold();
+    match at {
+        // A flush that builds all the same is held there, and never ends.
+        LostAt::Waiting => builds.hold(Some(Holding::FlushUntilStopped)),
+        LostAt::Building => builds.hold(None),
+    }
+    drop(building);
+    let answered = within(30, "the request never ended", request)
+        .await
+        .unwrap();
+    builds.hold(None);
+    assert!(answered.is_err(), "a lost hold was not told: {answered:?}");
+    assert_eq!(node.flushing().failed, 0, "counted as a flush that failed");
+    let now = writer.partition().read(State::position);
+    assert_eq!(now, position, "committed on a lost hold");
+    assert_eq!(held.read(|state| state.segments().count()), 0);
+    assert!(!writer.is_closed(), "giving way closed the writer");
+    // What it had uploaded is deleted, on a task of its own.
+    within(30, "what the flush uploaded was left", async {
+        while files(&*blobs).await != before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let opened = node.tenant(&tenant("lost")).await.unwrap();
+    assert!(!Arc::ptr_eq(&opened, &held), "not opened again");
+    assert_eq!(opened.read(State::rows), NOTES as usize, "a row was lost");
+    opened.flush().await.unwrap();
+    assert_eq!(opened.read(State::rows), NOTES as usize, "a row was lost");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_requested_flush_waiting_to_build_gives_way_to_a_hold_lost() {
+    lost_under_a_requested_flush(LostAt::Waiting).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_requested_flush_that_has_built_is_not_committed_on_a_hold_lost() {
+    lost_under_a_requested_flush(LostAt::Building).await;
+}
+
+/// A hold lost while a request's cleaning waits for the building lock, the
+/// lease still this node's: nothing is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_requested_clean_gives_way_to_a_hold_lost() {
+    let blobs: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let node = node_on(blobs.clone(), |settings| {
+        // Flushed only as the test asks.
+        settings.flush_rows = 1_000;
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    node.create_tenant(&tenant("lost")).await.unwrap();
+    let held = node.tenant(&tenant("lost")).await.unwrap();
+    held.write(vec![notes()]).await.unwrap();
+    for flush in 0..4 {
+        let batch: Vec<Mutation> = (0..NOTES).map(|n| note(flush * NOTES + n)).collect();
+        held.write(batch).await.unwrap();
+        held.flush().await.unwrap();
+    }
+    // Merged, and what the merge replaced kept for its grace.
+    held.compact(Duration::from_secs(60 * 60)).await.unwrap();
+    let before = files(&*blobs).await;
+    let writer = held.writer().clone();
+    let building = writer.building_when_free().await;
+    let asked = writer.cleans_asked_for_building();
+    let request = tokio::spawn({
+        let held = held.clone();
+        async move { held.compact(Duration::ZERO).await }
+    });
+    until(30, "the clean never asked for the building lock", || {
+        writer.cleans_asked_for_building() > asked
+    })
+    .await;
+    held.lose_hold();
+    drop(building);
+    let answered = within(30, "the request never ended", request)
+        .await
+        .unwrap();
+    assert!(answered.is_err(), "a lost hold was not told: {answered:?}");
+    assert!(
+        before.is_subset(&files(&*blobs).await),
+        "deleted on a lost hold"
+    );
+    let opened = node.tenant(&tenant("lost")).await.unwrap();
+    let deleted = opened.compact(Duration::ZERO).await.unwrap();
+    assert!(deleted > 0, "there was nothing to delete");
 }
 
 /// Tenant `name`, its maintenance merging it, that merge held past loading
@@ -3032,4 +3180,173 @@ async fn a_restore_drops_a_given_back_merge_and_its_bytes() {
         held.read(|state| state.segments().count()) < segments
     })
     .await;
+}
+
+/// Flush tenant "acme" of `node` four times through its writer, past the
+/// node's own flush paths, as a curve commit or a merge's flush first
+/// checkpoints: the node counts none of them and asks for no round. A merge
+/// of the four segments is then due.
+async fn four_checkpoints_uncounted(node: &Node) -> Arc<vellev_node::Tenant> {
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let held = node.tenant(&tenant("acme")).await.unwrap();
+    held.write(vec![notes()]).await.unwrap();
+    for flush in 0..4 {
+        let batch: Vec<Mutation> = (0..NOTES).map(|n| note(flush * NOTES + n)).collect();
+        held.write(batch).await.unwrap();
+        held.writer().flush().await.unwrap();
+    }
+    assert_eq!(held.read(|state| state.segments().count()), 4);
+    held
+}
+
+/// DW-1042: a merge due reads as unsettled whatever wrote the segments that
+/// make it due, and no longer once it is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_due_from_checkpoints_the_node_did_not_count_is_unsettled() {
+    let node = node(|settings| settings.tenant_idle = Duration::from_secs(60 * 60));
+    let held = four_checkpoints_uncounted(&node).await;
+    assert_eq!(node.unsettled(), 1, "read as settled with its merge due");
+    held.compact(Duration::from_secs(60 * 60)).await.unwrap();
+    assert_eq!(held.read(|state| state.segments().count()), 1);
+    assert_eq!(node.unsettled(), 0);
+    node.shutdown().await;
+}
+
+/// DW-1042: a tenant opened with a merge due is unsettled from the open,
+/// before any round, and settled once the merge is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tenant_opened_with_a_merge_due_is_unsettled_until_it_is_made() {
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::default());
+    let store = failing_flushes();
+    let set = |settings: &mut Settings| settings.tenant_idle = Duration::from_secs(60 * 60);
+    let first = node_on_shared(&coordinator, &store, set);
+    drop(four_checkpoints_uncounted(&first).await);
+    first.shutdown().await;
+
+    let second = node_on_shared(&coordinator, &store, set);
+    let held = second.tenant(&tenant("acme")).await.unwrap();
+    assert_eq!(second.unsettled(), 1, "read as settled with its merge due");
+    held.compact(Duration::from_secs(60 * 60)).await.unwrap();
+    assert_eq!(held.read(|state| state.segments().count()), 1);
+    assert_eq!(second.unsettled(), 0);
+    second.shutdown().await;
+}
+
+/// DW-1042: a restore from a backup that leaves a merge due reads as
+/// unsettled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_from_a_backup_with_a_merge_due_is_unsettled() {
+    let backups: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let node = node(|settings| {
+        settings.backups = Some(backups);
+        settings.tenant_idle = Duration::from_secs(60 * 60);
+    });
+    let held = four_checkpoints_uncounted(&node).await;
+    let backup = node.back_up(&tenant("acme")).await.unwrap();
+    held.compact(Duration::from_secs(60 * 60)).await.unwrap();
+    assert_eq!(held.read(|state| state.segments().count()), 1);
+    assert_eq!(node.unsettled(), 0);
+
+    node.restore_backup(&tenant("acme"), backup.id, RequestId::generate())
+        .await
+        .unwrap();
+    let restored = node.tenant(&tenant("acme")).await.unwrap();
+    assert_eq!(restored.read(|state| state.segments().count()), 4);
+    assert_eq!(node.unsettled(), 1, "read as settled with its merge due");
+    node.shutdown().await;
+}
+
+/// Tenant "acme" of `node` with one segment of `NOTES` notes, most of them
+/// deleted since: a rewrite is due by its deletes alone, which no change of
+/// segments has told.
+async fn most_deleted_since_its_flush(node: &Node) -> Arc<vellev_node::Tenant> {
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let held = node.tenant(&tenant("acme")).await.unwrap();
+    held.write(vec![notes()]).await.unwrap();
+    held.write((0..NOTES).map(note).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    held.writer().flush().await.unwrap();
+    let deletes: Vec<Mutation> = (0..NOTES * 6 / 10)
+        .map(|n| Mutation::Delete {
+            collection: CollectionName::new("notes").unwrap(),
+            id: ObjectId(uuid::Uuid::from_u128(n)),
+            only_if_version: None,
+        })
+        .collect();
+    held.write(deletes).await.unwrap();
+    assert_eq!(held.read(|state| state.segments().count()), 1);
+    held
+}
+
+/// DW-1042: a rewrite that deletes made due reads as unsettled once a round
+/// looks for it, and still does if it is stopped before it is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewrite_due_by_deletes_reads_as_unsettled_until_it_is_made() {
+    let node = node(|settings| settings.tenant_idle = Duration::from_secs(60 * 60));
+    let held = most_deleted_since_its_flush(&node).await;
+    assert_eq!(node.unsettled(), 0, "deletes alone tell nothing");
+    let builds = node.merge_builds().clone();
+    builds.hold(Some(Holding::UntilLetGo));
+    let request = tokio::spawn({
+        let held = held.clone();
+        async move { held.compact(Duration::from_secs(60 * 60)).await }
+    });
+    until(30, "the rewrite never came to build", || builds.held() == 1).await;
+    assert_eq!(node.unsettled(), 1, "read as settled as its rewrite builds");
+    held.writer().stop_merges();
+    builds.hold(None);
+    let stopped = within(30, "the request never ended", request).await;
+    assert!(matches!(stopped.unwrap(), Err(NodeError::MergeStopped(_))));
+    assert_eq!(node.unsettled(), 1, "read as settled with its rewrite due");
+    held.compact(Duration::from_secs(60 * 60)).await.unwrap();
+    assert_eq!(node.unsettled(), 0);
+    node.shutdown().await;
+}
+
+/// DW-1042: a merge under way reads as unsettled, though the figures do not
+/// say it is due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_under_way_that_the_figures_do_not_say_reads_as_unsettled() {
+    let node = node(|settings| settings.tenant_idle = Duration::from_secs(60 * 60));
+    let held = most_deleted_since_its_flush(&node).await;
+    let builds = node.merge_builds().clone();
+    builds.hold(Some(Holding::UntilLetGo));
+    assert_eq!(
+        node.unsettled(),
+        0,
+        "the figures already say a merge is due"
+    );
+    // Asked of the writer, which does not look again for the figures first.
+    let writer = held.writer().clone();
+    let merge = tokio::spawn(async move { writer.merge().await });
+    until(30, "the rewrite never came to build", || builds.held() == 1).await;
+    assert_eq!(
+        node.unsettled(),
+        1,
+        "read as settled with a merge under way"
+    );
+    builds.hold(None);
+    let made = within(30, "the merge never ended", merge).await;
+    assert!(made.unwrap().unwrap().is_some());
+    assert_eq!(node.unsettled(), 0);
+    node.shutdown().await;
+}
+
+/// DW-1042: an explicit flush that leaves no merge due leaves its tenant
+/// settled as it returns, not unsettled until the next look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_explicit_flush_with_no_merge_due_leaves_its_tenant_settled() {
+    let node = node(|settings| settings.tenant_idle = Duration::from_secs(60 * 60));
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let held = node.tenant(&tenant("acme")).await.unwrap();
+    held.write(vec![notes(), note(1)]).await.unwrap();
+    held.flush().await.unwrap();
+    assert_eq!(node.unsettled(), 0, "read as unsettled with nothing due");
+    // And one with nothing to flush leaves it as it was.
+    held.flush().await.unwrap();
+    assert_eq!(node.unsettled(), 0, "nothing was flushed");
+    node.shutdown().await;
 }
