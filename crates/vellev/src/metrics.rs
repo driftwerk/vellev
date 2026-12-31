@@ -1321,6 +1321,13 @@ impl Collector for Counted {
             None,
             counter.metric_type(),
         )?)?;
+        let counter = ConstCounter::new(node.copies_reopened());
+        counter.encode(encoder.encode_descriptor(
+            "read_copy_reopened",
+            "Copies for reads let go as they were ahead of the committed state, as after the coordinator's database was restored to an earlier time, and opened afresh by the next read: at most one for each tenant in a minute",
+            None,
+            counter.metric_type(),
+        )?)?;
         let merges = node.merges();
         let counter = ConstCounter::new(node.sweeps());
         counter.encode(encoder.encode_descriptor(

@@ -1455,13 +1455,30 @@ impl Partition {
         committed: &Committed,
         loading: Loading<'_>,
     ) -> Result<LogPosition> {
+        match self.advance_judging(committed, loading).await? {
+            CaughtUp::To(position) => Ok(position),
+            CaughtUp::Behind(stood) => Ok(stood.position),
+        }
+    }
+
+    /// As [`Self::advance_reusing`], saying which it found: this copy
+    /// brought up to a position, or the reading older than the copy.
+    async fn advance_judging(
+        &self,
+        committed: &Committed,
+        loading: Loading<'_>,
+    ) -> Result<CaughtUp> {
         let mut seen = self.seen.clone().lock_owned().await;
         let (position, head) = self.read(State::at);
         let target = committed.manifest.as_ref().map(|head| head.0.as_str());
         let stale = committed.generation < *seen
             || (committed.generation == *seen && committed.log_position < position);
         if stale {
-            return Ok(position);
+            // Taken under the lock that judged it: where the copy was then.
+            return Ok(CaughtUp::Behind(Stood {
+                generation: *seen,
+                position,
+            }));
         }
         if committed.incarnation != self.incarnation {
             return Err(StorageError::Diverged { head });
@@ -1479,7 +1496,7 @@ impl Partition {
         if committed.log_position == position && target == head.as_deref() {
             *seen = committed.generation;
             self.with_epoch(committed.epoch);
-            return Ok(position);
+            return Ok(CaughtUp::To(position));
         }
         if committed.log_position <= position {
             return Err(lost());
@@ -1579,7 +1596,7 @@ impl Partition {
                 }
             }
         }
-        Ok(committed.log_position)
+        Ok(CaughtUp::To(committed.log_position))
     }
 
     /// Walk back from the committed head until reaching the head this copy
@@ -1955,6 +1972,28 @@ impl Mapped {
     }
 }
 
+/// Where a copy stood as it judged a committed state older than itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stood {
+    /// The newest generation the copy has applied.
+    pub generation: Generation,
+    /// The position the copy is at.
+    pub position: LogPosition,
+}
+
+/// What bringing a copy up to a committed state found (DW-1190).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaughtUp {
+    /// The copy is at this position, brought there or already there.
+    To(LogPosition),
+    /// The committed state read is older than the copy: its generation is
+    /// lower than one the copy applied, or the same with a lower position.
+    /// Nothing was changed. Whether the copy has been moved on by another
+    /// catch-up since that was read, or the database was restored to before
+    /// it, this does not say.
+    Behind(Stood),
+}
+
 /// A read-only copy of a partition that follows what the writer commits.
 #[derive(Debug, Clone)]
 pub struct Follower(Arc<Partition>);
@@ -1996,6 +2035,16 @@ impl Follower {
     /// committed state older than one already applied is ignored.
     pub async fn catch_up(&self, committed: &Committed) -> Result<LogPosition> {
         self.0.advance(committed).await
+    }
+
+    /// As [`Self::catch_up`], saying which it found: the copy brought up to
+    /// a position, or the reading older than the copy, with the generation
+    /// and position the copy had when that was judged, taken under the lock
+    /// that judged it (DW-1190). A reading older than the copy is, by
+    /// itself, either a reading made before the copy moved on, or one of a
+    /// database restored to an earlier time: the caller reads again to tell.
+    pub async fn catch_up_judging(&self, committed: &Committed) -> Result<CaughtUp> {
+        self.0.advance_judging(committed, Loading::default()).await
     }
 
     /// Count in `loads` what this copy holds as it loads again.

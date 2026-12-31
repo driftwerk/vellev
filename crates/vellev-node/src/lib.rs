@@ -3311,6 +3311,9 @@ struct Open {
     /// opens say so and what closes as the last of them stops: see
     /// [`reading::NoNewCopy`].
     held_back: HashMap<TenantId, (usize, tokio::sync::watch::Sender<()>)>,
+    /// The tenants whose copy was let go in the last minute as it was ahead
+    /// of the committed state: see [`reading::Reopened`].
+    reopened: HashMap<TenantId, reading::Reopened>,
     stopped: bool,
     /// The tenants a restore from another store has opened where their
     /// files in the primary store are lost, one at a time: such a tenant
@@ -3341,6 +3344,8 @@ struct Inner {
     /// How many writers and copies for reads this node has opened.
     writers_opened: AtomicU64,
     copies_opened: AtomicU64,
+    /// Copies let go as they were ahead of the committed state (DW-1190).
+    copies_reopened: AtomicU64,
     /// Reads that waited for a writer's opening, by whether it opened.
     reads_waited: [AtomicU64; 2],
     /// The tenants no copy is opened of, as their writer replays.
@@ -3835,6 +3840,7 @@ impl Node {
             keys: Keys::default(),
             writers_opened: AtomicU64::new(0),
             copies_opened: AtomicU64::new(0),
+            copies_reopened: AtomicU64::new(0),
             reads_waited: Default::default(),
             replays: Arc::default(),
             opens_given_up: AtomicU64::new(0),
@@ -4368,6 +4374,14 @@ impl Node {
     /// the tenant was still in use after [`Settings::copy_let_go_within`].
     pub fn opens_given_up_for_a_copy(&self) -> u64 {
         self.0.opens_given_up.load(Ordering::Relaxed)
+    }
+
+    /// How many copies for reads this node has let go since it started as
+    /// they were ahead of the committed state, as after the coordinator's
+    /// database was restored to an earlier time (DW-1190). At most one for
+    /// each tenant in a minute.
+    pub fn copies_reopened(&self) -> u64 {
+        self.0.copies_reopened.load(Ordering::Relaxed)
     }
 
     /// How many tenants this node has opened since it started: as their
