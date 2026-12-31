@@ -68,6 +68,21 @@ Migration `0014_database_mark.sql` adds a column. A node now needs the store
 to answer a listing before it starts. See `docs/runbook.md` and
 `docs/compatibility.md`.
 
+A node that kept a copy of a tenant for reads from before such a restore no
+longer answers a read that asks for the latest state, or for a position, from
+that copy once the database says the tenant is behind it (DW-1190). Before,
+the copy was taken for out of date and answered from, so a client could read
+rows the restore took back, with `renew-era` run or not. The copy is now let go
+and opened again from what the database says, and the read gets the restored
+rows. It is let go for this at most once a minute for each tenant. A read that
+finds the copy ahead again within that minute is answered with a 503 (`this
+node has not caught up with tenant ... as far as asked`), and is to be sent
+again; reads that ask for no more than the node has are answered as before, and
+are corrected within `follow_every`, a second by default, as the node follows
+the tenant. Each copy let go is logged as a warning, and
+`vellev_read_copy_reopened_total` counts them. This is a safety net. The steps
+in `docs/runbook.md` after a restore are still all of them.
+
 A write that changes nothing and names no request, one refused as it is
 committed for what the tenant holds among them, is now checked with the
 coordinator before it is answered (DW-1261). So it fails with 503 while
