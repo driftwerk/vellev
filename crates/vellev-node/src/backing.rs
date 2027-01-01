@@ -1503,6 +1503,17 @@ impl Blobs for Within {
     async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
         self.bounded(key, self.inner.delete(key)).await
     }
+    /// A batch is one request, and bounded as one.
+    async fn delete_many(
+        &self,
+        keys: &[String],
+        tenant: &TenantId,
+        ask: Option<&dyn Held>,
+    ) -> vellev_storage::Result<()> {
+        let named = keys.first().map_or("", String::as_str);
+        self.bounded(named, self.inner.delete_many(keys, tenant, ask))
+            .await
+    }
     /// As the store gives the file, each part given up once it has taken
     /// `part` to come, after which no more of it is asked for.
     fn parts<'a>(&'a self, key: &'a str) -> BoxStream<'a, vellev_storage::Result<Bytes>> {
@@ -1587,6 +1598,15 @@ impl Blobs for Deleting {
     async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
         self.sent.store(true, Ordering::SeqCst);
         self.inner.delete(key).await
+    }
+    async fn delete_many(
+        &self,
+        keys: &[String],
+        tenant: &TenantId,
+        ask: Option<&dyn Held>,
+    ) -> vellev_storage::Result<()> {
+        self.sent.store(true, Ordering::SeqCst);
+        self.inner.delete_many(keys, tenant, ask).await
     }
 }
 

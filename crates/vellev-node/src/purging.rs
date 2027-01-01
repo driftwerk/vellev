@@ -530,4 +530,9 @@ impl Held for Dead<'_> {
     fn still(&self) -> bool {
         true
     }
+
+    /// So it is asked again as each delete is sent (DW-1113).
+    fn asked_at_send(&self) -> bool {
+        true
+    }
 }

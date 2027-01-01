@@ -118,6 +118,12 @@ pub trait Held: Send + Sync {
     /// by the clock, so that one that ran out while its holder stalled is
     /// not taken for held.
     fn still(&self) -> bool;
+    /// Whether [`Self::held`] is to be asked again right before each delete
+    /// is sent, however long it waited: for a right that [`Self::still`]
+    /// cannot tell the loss of.
+    fn asked_at_send(&self) -> bool {
+        false
+    }
 }
 
 /// `Unheld` for `tenant` unless `held` still is.
@@ -1583,8 +1589,7 @@ pub(crate) fn local_parts<'a>(local: Local, key: &'a str) -> BoxStream<'a, Resul
 }
 
 /// Delete `keys` of `tenant` from `store`, [`DELETED_AT_ONCE`] at a time and
-/// together, each batch once `held` is renewed, and each key while it still
-/// is.
+/// as one call, each batch once `held` is renewed and while it still is.
 pub async fn delete(
     store: &dyn Blobs,
     tenant: &TenantId,
@@ -1595,16 +1600,11 @@ pub async fn delete(
         if !held.held().await? {
             return Err(StorageError::Unheld(tenant.clone()));
         }
-        let deletes = batch.iter().map(|key| deleted(store, tenant, key, held));
-        futures::future::try_join_all(deletes).await?;
+        still(held, tenant)?;
+        let ask = held.asked_at_send().then_some(held);
+        store.delete_many(batch, tenant, ask).await?;
     }
     Ok(())
-}
-
-/// Delete `key` of `tenant` from `store`, if `held` still is.
-async fn deleted(store: &dyn Blobs, tenant: &TenantId, key: &str, held: &dyn Held) -> Result<()> {
-    still(held, tenant)?;
-    store.delete(key).await
 }
 
 /// One step of how backups are thinned as they age (DW-667): backups
