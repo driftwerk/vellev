@@ -4477,11 +4477,17 @@ impl Writer {
         // and applied, which each take a copy of their own.
         drop(batches);
         // The batches answered from the state as it is here, not from a
-        // commit before this one nor failed for want of a vector.
+        // commit before this one. One failed for want of a vector is such
+        // where the failure is lasting, and it is not one to be tried again.
         let drafted: Vec<bool> = unembedded
             .iter()
             .zip(&earlier)
-            .map(|(unembedded, earlier)| unembedded.is_none() && matches!(earlier, Earlier::None))
+            .map(|(unembedded, earlier)| {
+                unembedded
+                    .as_ref()
+                    .is_none_or(|(_, why)| why.lasting.is_some())
+                    && matches!(earlier, Earlier::None)
+            })
             .collect();
         // Why they cannot be answered, where no commit is made to say.
         let mut unsure = None;
@@ -5594,6 +5600,27 @@ impl Writer {
     /// who is current: such a group makes no commit (DW-1261).
     pub(crate) fn only_asking(&self) -> bool {
         self.asking.load(Ordering::SeqCst)
+    }
+
+    /// Ask whether this writer is still the partition's, for a caller about
+    /// to refuse a write for good from what the writer holds. The
+    /// wait for the turn and the asking share one limit, that of the asking:
+    /// past it the caller is told to try again, and the writer stays open.
+    pub async fn confirm_current(&self) -> Result<()> {
+        let waits = (1..COMMIT_ATTEMPTS)
+            .map(|tries| COMMIT_RETRY_DELAY * tries)
+            .sum::<Duration>();
+        let within = self.commit_within() * COMMIT_ATTEMPTS + waits;
+        let asking = async {
+            let turn = self.turn().await?;
+            self.still_current(&turn).await?;
+            Ok::<_, StorageError>(())
+        };
+        tokio::time::timeout(within, asking).await.map_err(|_| {
+            let reason =
+                format!("it was not learned within {within:?} whether this writer is current");
+            CoordinatorError::backend(std::io::Error::new(std::io::ErrorKind::TimedOut, reason))
+        })?
     }
 
     /// See that this writer is still the partition's before it answers from
@@ -10181,6 +10208,35 @@ mod tests {
                 assert_eq!(named.nonce, Some(nonce), "{name}");
             }
         }
+    }
+
+    /// With the turn held by something else, asking whether the
+    /// writer is current is given up within the asking's own limit, and the
+    /// writer stays open.
+    #[tokio::test(start_paused = true)]
+    async fn asking_who_is_current_waits_no_longer_for_a_turn_than_the_asking_may_take() {
+        let writer = writer().await;
+        let turn = writer.turn().await.unwrap();
+        let waits = (1..COMMIT_ATTEMPTS)
+            .map(|tries| COMMIT_RETRY_DELAY * tries)
+            .sum::<Duration>();
+        let limit = writer.commit_within() * COMMIT_ATTEMPTS + waits;
+
+        let began = tokio::time::Instant::now();
+        let asked = tokio::time::timeout(limit * 2, writer.confirm_current())
+            .await
+            .expect("it is given up");
+        assert!(
+            matches!(&asked, Err(StorageError::Coordinator(error)) if error.is_retryable()),
+            "{asked:?}"
+        );
+        let waited = began.elapsed();
+        assert!(waited >= limit, "{waited:?}");
+        assert!(waited < limit + Duration::from_secs(1), "{waited:?}");
+        assert!(!writer.is_closed());
+
+        drop(turn);
+        writer.confirm_current().await.unwrap();
     }
 
     #[test]

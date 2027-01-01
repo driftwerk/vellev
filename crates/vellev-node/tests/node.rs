@@ -3168,6 +3168,10 @@ async fn a_node_notices_that_another_took_its_tenant() {
 #[derive(Debug)]
 struct Unrenewing {
     inner: Arc<MemoryCoordinator>,
+    /// How many times what is committed was asked for.
+    askings: AtomicUsize,
+    /// What is committed is never answered.
+    unread: AtomicBool,
     /// While true, releases of leases wait.
     lease_releases_held: tokio::sync::watch::Sender<bool>,
     failing: AtomicBool,
@@ -3328,6 +3332,8 @@ impl Unrenewing {
     fn new(inner: Arc<MemoryCoordinator>) -> Self {
         Self {
             inner,
+            askings: AtomicUsize::new(0),
+            unread: AtomicBool::new(false),
             lease_releases_held: Default::default(),
             failing: AtomicBool::new(false),
             refusing: AtomicBool::new(false),
@@ -3531,6 +3537,10 @@ impl Coordinator for Unrenewing {
         self.inner.holder(key).await
     }
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {
+        self.askings.fetch_add(1, Ordering::SeqCst);
+        if self.unread.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if self.committed_vanishes.swap(false, Ordering::SeqCst) {
             self.committed_waiting.fetch_add(1, Ordering::SeqCst);
             let permit = self.committed_gate.acquire().await;
@@ -15273,4 +15283,260 @@ async fn a_write_refused_by_the_rate_limit_gives_back_what_it_held() {
     }
     assert!(refused > 0, "the rate limit refused nothing");
     comes_to_nothing(&node).await;
+}
+
+/// A write too large for one, sent to a node another has taken the tenant
+/// over from, is answered as any write to such a node is.
+#[tokio::test]
+async fn an_overtaken_node_answers_a_write_too_large_as_overtaken() {
+    let cluster = Cluster::new();
+    let limited = || Settings {
+        write_bytes: Some(32 * 1024),
+        ..cluster.settings()
+    };
+    let older = cluster.node_from(limited());
+    older.create_tenant(&tenant("acme")).await.unwrap();
+    let stale = older.tenant(&tenant("acme")).await.unwrap();
+    let row = note(0, "fox", Some(vec![1.0, 0.0]));
+    stale
+        .write(vec![schema(EmbeddingProvider::None), row])
+        .await
+        .unwrap();
+    cluster.clock.advance(LEASE);
+    let newer = cluster.node_from(limited());
+    let current = newer.tenant(&tenant("acme")).await.unwrap();
+    let delete = Mutation::Delete {
+        collection: notes(),
+        id: id(0),
+        only_if_version: None,
+    };
+    current.write(vec![delete]).await.unwrap();
+    assert_eq!(current.read(count), 0);
+    assert_eq!(stale.read(count), 1, "the older node has not heard of it");
+
+    let insert = || Mutation::Insert {
+        collection: notes(),
+        id: id(0),
+        properties: json!({ "title": "x".repeat(64 * 1024), "n": 0 })
+            .as_object()
+            .unwrap()
+            .clone(),
+        vector: Some(vec![1.0, 0.0]),
+    };
+    let refused = current.write(vec![insert()]).await;
+    assert!(
+        matches!(refused, Err(NodeError::TooLarge { .. })),
+        "size is all that is wrong with it: {refused:?}"
+    );
+
+    // What an overtaken writer answers (DW-1261), to be tried again.
+    let refused = stale.write(vec![insert()]).await;
+    assert!(
+        matches!(
+            refused,
+            Err(NodeError::Storage(StorageError::Coordinator(
+                CoordinatorError::Fenced { .. }
+            )))
+        ),
+        "{refused:?}"
+    );
+
+    // Overtaken, its writer was closed: asked for again, the tenant is not
+    // served from it.
+    let again = older.tenant(&tenant("acme")).await.map(drop);
+    assert!(
+        matches!(again, Err(NodeError::Elsewhere { .. })),
+        "{again:?}"
+    );
+}
+
+/// So is a write that would make a collection whose model this node cannot
+/// run.
+#[tokio::test]
+async fn an_overtaken_node_answers_a_model_it_cannot_run_as_overtaken() {
+    let cluster = Cluster::new();
+    let older = cluster.node();
+    older.create_tenant(&tenant("acme")).await.unwrap();
+    let stale = older.tenant(&tenant("acme")).await.unwrap();
+    cluster.clock.advance(LEASE);
+    // A collection this build cannot run the model of, as a node of another
+    // build would make it: written straight to the store.
+    let unrunnable = || schema(EmbeddingProvider::Local);
+    let other_build = NodeId::generate("node");
+    let key = key("acme");
+    let acquired = cluster.coordinator.acquire(&key, &other_build, LEASE);
+    let Acquired::Lease { lease, committed } = acquired.await.unwrap() else {
+        panic!("the older node's lease has run out");
+    };
+    let coordinator: Arc<dyn Coordinator> = cluster.coordinator.clone();
+    let writer = Writer::open(cluster.store.clone(), coordinator, lease, &committed)
+        .await
+        .unwrap();
+    writer.commit(vec![unrunnable()]).await.unwrap();
+    cluster.clock.advance(LEASE);
+    let newer = cluster.node();
+    let current = newer.tenant(&tenant("acme")).await.unwrap();
+    let again = current.write(vec![unrunnable()]).await.unwrap();
+    assert_eq!(
+        again.outcomes,
+        [Outcome::Unchanged],
+        "it is there exactly so"
+    );
+    assert!(
+        stale.read(|state| state.collection(&notes()).is_none()),
+        "the older node has not heard of it"
+    );
+
+    // What an overtaken writer answers (DW-1261), to be tried again.
+    let refused = stale.write(vec![unrunnable()]).await;
+    assert!(
+        matches!(
+            refused,
+            Err(NodeError::Storage(StorageError::Coordinator(
+                CoordinatorError::Fenced { .. }
+            )))
+        ),
+        "{refused:?}"
+    );
+
+    // Overtaken, its writer was closed: asked for again, the tenant is not
+    // served from it.
+    let again = older.tenant(&tenant("acme")).await.map(drop);
+    assert!(
+        matches!(again, Err(NodeError::Elsewhere { .. })),
+        "{again:?}"
+    );
+}
+
+/// A node limited to writes of 32 KiB, that reaches the cluster's coordinator
+/// through `coordinator`.
+fn node_limited_through(cluster: &Cluster, coordinator: Arc<dyn Coordinator>) -> Node {
+    Node::new(
+        coordinator,
+        cluster.store.clone(),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        Settings {
+            write_bytes: Some(32 * 1024),
+            ..cluster.settings()
+        },
+    )
+}
+
+/// A row over what one write may come to on [`node_limited_through`].
+fn too_large_a_row() -> Mutation {
+    Mutation::Insert {
+        collection: notes(),
+        id: id(0),
+        properties: json!({ "title": "x".repeat(64 * 1024), "n": 0 })
+            .as_object()
+            .unwrap()
+            .clone(),
+        vector: Some(vec![1.0, 0.0]),
+    }
+}
+
+/// A writer still current refuses for good as before, having asked
+/// the coordinator once for each refusal.
+#[tokio::test]
+async fn a_current_writer_refuses_for_good_once_it_has_asked_who_is_current() {
+    let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let node = node_limited_through(&cluster, coordinator.clone());
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+
+    let before = coordinator.askings.load(Ordering::SeqCst);
+    let refused = acme.write(vec![schema(EmbeddingProvider::Local)]).await;
+    assert!(
+        matches!(refused, Err(NodeError::NoSuchModel(_))),
+        "{refused:?}"
+    );
+    assert_eq!(coordinator.askings.load(Ordering::SeqCst), before + 1);
+
+    let made = vec![schema(EmbeddingProvider::None)];
+    acme.write(made).await.unwrap();
+    let before = coordinator.askings.load(Ordering::SeqCst);
+    let refused = acme.write(vec![too_large_a_row()]).await;
+    assert!(
+        matches!(refused, Err(NodeError::TooLarge { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(coordinator.askings.load(Ordering::SeqCst), before + 1);
+}
+
+/// With no answer to whether it is current, a writer gives an error
+/// to be tried again and not the refusal for good, and stays open.
+#[tokio::test]
+async fn a_writer_told_nothing_does_not_refuse_for_good_and_stays_open() {
+    let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let node = node_limited_through(&cluster, coordinator.clone());
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    let made = vec![schema(EmbeddingProvider::None)];
+    acme.write(made).await.unwrap();
+
+    // Waited for on the clock, not for real.
+    tokio::time::pause();
+    coordinator.unread.store(true, Ordering::SeqCst);
+    let unanswered = acme.write(vec![too_large_a_row()]).await;
+    assert!(
+        matches!(
+            unanswered,
+            Err(NodeError::Storage(StorageError::Coordinator(
+                CoordinatorError::Backend(_)
+            )))
+        ),
+        "{unanswered:?}"
+    );
+    assert!(!acme.writer().is_closed());
+
+    coordinator.unread.store(false, Ordering::SeqCst);
+    let refused = acme.write(vec![too_large_a_row()]).await;
+    assert!(
+        matches!(refused, Err(NodeError::TooLarge { .. })),
+        "{refused:?}"
+    );
+}
+
+/// So is a write whose vectors, still to be made, come to more than one
+/// write may hold.
+#[tokio::test]
+async fn an_overtaken_node_answers_vectors_too_large_as_overtaken() {
+    let cluster = Cluster::new();
+    let settings = || Settings {
+        waiting_bytes: Some(24 * 1024),
+        ..cluster.settings()
+    };
+    // Nothing is asked of the model: each write is refused before.
+    let Mutation::CreateCollection(mut wide) = schema(served_by("http://127.0.0.1:1", "wide"))
+    else {
+        unreachable!("a schema makes a collection");
+    };
+    wide.embedding.dimensions = 4096;
+    let older = cluster.node_from(settings());
+    older.create_tenant(&tenant("acme")).await.unwrap();
+    let stale = older.tenant(&tenant("acme")).await.unwrap();
+    let made = vec![Mutation::CreateCollection(wide)];
+    stale.write(made).await.unwrap();
+
+    let refused = stale.write(vec![note(0, "fox", None)]).await;
+    assert!(
+        matches!(refused, Err(NodeError::WriteTooLarge { .. })),
+        "its vector is more than a write may hold: {refused:?}"
+    );
+
+    cluster.clock.advance(LEASE);
+    let newer = cluster.node_from(settings());
+    newer.tenant(&tenant("acme")).await.unwrap();
+    let refused = stale.write(vec![note(0, "fox", None)]).await;
+    assert!(
+        matches!(
+            refused,
+            Err(NodeError::Storage(StorageError::Coordinator(
+                CoordinatorError::Fenced { .. }
+            )))
+        ),
+        "{refused:?}"
+    );
 }
