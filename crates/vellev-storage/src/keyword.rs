@@ -132,9 +132,15 @@ impl<'a> Best<'a> {
     }
 
     fn offer(&mut self, scored: Scored<'a>) {
-        self.heap.push(Worst(scored));
-        if self.heap.len() > self.limit {
-            self.heap.pop();
+        // A full list takes a match in the worst one's place, not by a push
+        // and a pop, for the reason given in `top` (DW-1170).
+        if self.heap.len() < self.limit {
+            self.heap.push(Worst(scored));
+        } else if let Some(mut worst) = self.heap.peek_mut() {
+            let scored = Worst(scored);
+            if scored < *worst {
+                *worst = scored;
+            }
         }
     }
 }
@@ -360,7 +366,20 @@ fn top<'a>(
             }
         }
         walks.truncate(left);
-        walks.sort_by_key(|walk| walk.cursor.row());
+        // Few walks are sorted by hand too, those of one row left in the
+        // order they were in, as `sort_by_key` leaves them (DW-1170).
+        if walks.len() <= 20 {
+            for at in 1..walks.len() {
+                let row = walks[at].cursor.row();
+                let mut to = at;
+                while to > 0 && walks[to - 1].cursor.row() > row {
+                    walks.swap(to - 1, to);
+                    to -= 1;
+                }
+            }
+        } else {
+            walks.sort_by_key(|walk| walk.cursor.row());
+        }
         let threshold = best.threshold();
         let mut reach = 0.0;
         let Some(pivot) = walks.iter().position(|walk| {

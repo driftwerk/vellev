@@ -74,6 +74,8 @@ use crate::coordinator::{
 use crate::format::{CollectionId, Framed};
 use crate::lean::{self, Lean};
 use crate::partition::Partition;
+use crate::piecewise::Attempt;
+use crate::summaries::{HeldBack, Memory, Names, Summaries, Summary, Tag};
 use crate::{Result, StorageError};
 
 /// How many times a backup starts again when a file it needs is deleted
@@ -106,6 +108,12 @@ pub const DELETED_AT_ONCE: usize = 16;
 pub trait Held: Send + Sync {
     /// Renew the right now, and say whether it is still held.
     async fn held(&self) -> Result<bool>;
+    /// Whether whoever grants the right says now that it is still held:
+    /// asked before a backup is recorded as complete (DW-1244). Unlike
+    /// [`Self::held`], one that does not answer must not be taken for a
+    /// yes, however long the right has left. Every right says for itself
+    /// how it is confirmed, as [`Self::held`] may be a yes unanswered.
+    async fn confirmed(&self) -> Result<bool>;
     /// Whether the right is still held as of now, without asking anyone:
     /// by the clock, so that one that ran out while its holder stalled is
     /// not taken for held.
@@ -374,6 +382,8 @@ pub struct Backups {
     listed: Arc<std::sync::Mutex<Option<Listing>>>,
     /// Where each file waits to be copied.
     places: Places,
+    /// What pruning remembers of the records, so as not to read them again.
+    summaries: Summaries,
 }
 
 /// A listing of the files under `prefix`, and when it was made.
@@ -396,12 +406,18 @@ impl Backups {
             clock: Arc::new(SystemClock),
             listed: Arc::default(),
             places: Places::default(),
+            summaries: Summaries::default(),
         }
     }
 
     /// These, copying their files in `places`.
     pub fn copying_in(self, places: Places) -> Self {
         Self { places, ..self }
+    }
+
+    /// These, remembering records in `summaries`.
+    pub fn remembering_in(self, summaries: Summaries) -> Self {
+        Self { summaries, ..self }
     }
 
     /// These, timed by `clock` instead.
@@ -490,15 +506,22 @@ impl Backups {
         }
     }
 
-    /// Make what was `copied` a backup, if `held` still is: write its
-    /// complete record, and forget the pending one. Once the complete
+    /// Make what was `copied` a backup, if `held` is confirmed still to be:
+    /// write its complete record, and forget the pending one. A node paused
+    /// since it last looked may have lost the claim, and the files it
+    /// reused to another's clean-up (DW-1244). Once the complete
     /// record is written the backup is made, whatever happens to `held`
     /// after. If it is not, both records go, the complete one too, as a
     /// write that failed or was given up on may have landed all the same,
     /// and pruning may take the files.
     pub async fn complete(&self, copied: Copied, held: &dyn Held) -> Result<Backup> {
         let Copied { backup } = copied;
-        let completed = match still(held, &backup.tenant) {
+        let confirmed = match held.confirmed().await {
+            Ok(true) => still(held, &backup.tenant),
+            Ok(false) => Err(StorageError::Unheld(backup.tenant.clone())),
+            Err(error) => Err(error),
+        };
+        let completed = match confirmed {
             Ok(()) => {
                 let record = encoded(&backup)?;
                 self.store
@@ -596,8 +619,10 @@ impl Backups {
             let copied = format!("{prefix}{kept}");
             async move {
                 let put = match &lean {
-                    // Made whole in memory, from files read whole: one at a
-                    // time, in every place there is. Waiting for them all, it
+                    // Made a piece at a time, from files read more than once
+                    // and a row decoded: one at a time, in every place there
+                    // is, as it holds more than a plain copy does. Waiting for
+                    // them all, it
                     // keeps those who ask after it waiting, but only until the
                     // files and plans that asked before it are done, and then
                     // its own one file: one lean file asks at a time on the
@@ -605,14 +630,8 @@ impl Backups {
                     Some(lean) => {
                         let _one = asking.lock().await;
                         let _places = self.places.take(u32::MAX).await;
-                        match lean.copy_of(lean::original(&kept)).await {
-                            Ok(bytes) => match still(held, &backup.tenant) {
-                                Ok(()) => self.store.put(&copied, bytes).await.map(|()| true),
-                                Err(unheld) => Err(unheld),
-                            },
-                            Err(StorageError::Missing { .. }) => Ok(false),
-                            Err(error) => Err(error),
-                        }
+                        self.copy_lean(lean, &kept, &copied, held, &backup.tenant)
+                            .await
                     }
                     None => {
                         let _place = self.places.take(1).await;
@@ -680,6 +699,55 @@ impl Backups {
         let unread = AtomicBool::new(false);
         let whole = !kept.ends_with(".index");
         let parts = checked(primary.parts(kept), kept, whole, &unread);
+        match put_file(self.store.as_ref(), copied, parts, held, tenant).await {
+            Err(StorageError::Missing { .. }) if unread.load(Ordering::SeqCst) => Ok(false),
+            put => put.map(|()| true),
+        }
+    }
+
+    /// Put under `copied` the copy `lean` makes of the file kept as `kept`,
+    /// a part at a time. `false` if the primary no longer has what it is made
+    /// from.
+    async fn copy_lean(
+        &self,
+        lean: &Lean,
+        kept: &str,
+        copied: &str,
+        held: &dyn Held,
+        tenant: &TenantId,
+    ) -> Result<bool> {
+        let attempt = Attempt::reading_local(true);
+        let put = self.put_lean(lean, kept, copied, held, tenant, &attempt);
+        match put.await {
+            Err(_) if attempt.local_at_fault() => {
+                let attempt = Attempt::reading_local(false);
+                self.put_lean(lean, kept, copied, held, tenant, &attempt)
+                    .await
+            }
+            put => put,
+        }
+    }
+
+    /// One try at [`Self::copy_lean`].
+    async fn put_lean(
+        &self,
+        lean: &Lean,
+        kept: &str,
+        copied: &str,
+        held: &dyn Held,
+        tenant: &TenantId,
+        attempt: &Arc<Attempt>,
+    ) -> Result<bool> {
+        let _wanted = attempt.while_wanted();
+        let parts = match lean.copy_of(lean::original(kept), attempt).await {
+            Ok(parts) => parts,
+            Err(StorageError::Missing { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let unread = AtomicBool::new(false);
+        let parts = parts
+            .inspect_err(|_| unread.store(true, Ordering::SeqCst))
+            .boxed();
         match put_file(self.store.as_ref(), copied, parts, held, tenant).await {
             Err(StorageError::Missing { .. }) if unread.load(Ordering::SeqCst) => Ok(false),
             put => put.map(|()| true),
@@ -924,31 +992,66 @@ impl Backups {
         Ok(cached_records(cache, reads, incomplete))
     }
 
-    /// The records kept in `home` whose keys end in `ending`, but those
-    /// that went meanwhile.
-    async fn records(&self, home: &Home, ending: &str) -> Result<Records> {
-        let listed = self.store.list(&home.records()).await?;
-        let reads = listed
+    /// The records listed under `under`, by key, as the listing shows them.
+    async fn listed_records(&self, under: &str) -> Result<BTreeMap<String, Tag>> {
+        let listed = self.store.list(under).await?;
+        Ok(listed
             .into_iter()
-            .filter(|listed| listed.key.ends_with(ending))
-            .map(|listed| read(self.store.as_ref(), listed.key));
-        let read: Vec<Option<(String, std::result::Result<Backup, Unusable>)>> =
-            stream::iter(reads)
-                .buffer_unordered(AT_ONCE)
-                .try_collect()
-                .await?;
-        let mut records = Records::default();
-        for (key, record) in read.into_iter().flatten() {
-            match record.and_then(|backup| belonging(home, backup)) {
-                Ok(backup) => records.usable.push((key, backup)),
+            .filter(|listed| listed.key.ends_with(".json"))
+            .map(|listed| {
+                let tag = Tag::of(&listed);
+                (listed.key, tag)
+            })
+            .collect())
+    }
+
+    /// Read the records of `listed` that `memory` does not know as they are
+    /// listed, [`AT_ONCE`] at a time, and remember those that prove
+    /// themselves. What arrived before a read failed stays remembered.
+    async fn read_unknown(
+        &self,
+        home: &Home,
+        listed: &BTreeMap<String, Tag>,
+        memory: &mut Memory,
+    ) -> Result<ReadNow> {
+        memory
+            .records
+            .retain(|key, (tag, _)| listed.get(key) == Some(&*tag));
+        let wanted: Vec<String> = listed
+            .keys()
+            .filter(|key| !memory.records.contains_key(*key))
+            .cloned()
+            .collect();
+        let store = self.store.as_ref();
+        let reads = wanted.into_iter().map(|key| fetched(store, key));
+        let mut reads = stream::iter(reads).buffer_unordered(AT_ONCE);
+        let mut read = ReadNow::default();
+        while let Some((key, got)) = reads.next().await {
+            let bytes = match got {
+                Ok(bytes) => bytes,
+                Err(StorageError::Missing { .. }) => {
+                    read.gone = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            match usable(&bytes).and_then(|backup| belonging(home, backup)) {
+                Ok(backup) => {
+                    let summary = Summary::of(&backup, &mut memory.names);
+                    match listed.get(&key) {
+                        Some(tag) if tag.proves(&bytes) => {
+                            memory.records.insert(key, (tag.clone(), summary));
+                        }
+                        _ => read.unproven.push((key, summary)),
+                    }
+                }
                 Err(unusable) => {
                     tracing::error!(key, %unusable, "a backup record cannot be used");
-                    records.unusable.push((key, unusable));
+                    read.unusable.push((key, unusable));
                 }
             }
         }
-        records.usable.sort_by(by_age);
-        Ok(records)
+        Ok(read)
     }
 
     /// Forget the complete backups this cluster took of `owner`'s tenant
@@ -963,24 +1066,91 @@ impl Backups {
     /// be used. Nothing may back the tenant up meanwhile: `held` is asked
     /// so just before anything is deleted, and nothing more is if it is
     /// not.
+    ///
+    /// A record already known is not read again (DW-1005): see
+    /// [`crate::summaries`]. Nothing is deleted in a pass in which a record
+    /// listed was gone when read, a record always kept reads otherwise than
+    /// before, or the records listed changed while it ran; the next pass
+    /// settles it.
+    ///
+    /// A file no record lists goes only once `primary`, the tenant's own
+    /// store, has not got it either (DW-1244): a restore names old files by
+    /// the keys they had, so a later backup may list one again and reuse
+    /// its copy, which a delete sent before then, under a claim since lost
+    /// or given up on, could still take.
     pub async fn prune(
         &self,
+        primary: &Arc<dyn Blobs>,
         owner: &Owner,
         keep: impl Into<Retention>,
         held: &dyn Held,
     ) -> Result<usize> {
-        let (home, now) = (owner.home(), self.clock.now());
         let keep = keep.into();
-        let Records { usable, unusable } = self
-            .records(&home, ".json")
-            .await?
-            .deletable(&owner.tenant, now)?;
-        let complete = || usable.iter().filter(|(key, _)| key.ends_with(COMPLETE));
-        let newest = |holding: fn(&Backup) -> bool| {
+        let home = owner.home();
+        let under = home.records();
+        let mut memory = self.summaries.take(&home.tenant, &under);
+        let pruned = self
+            .prune_remembering(primary, &home, &under, keep, held, &mut memory)
+            .await;
+        self.summaries.put(&home.tenant, under, memory);
+        pruned
+    }
+
+    /// [`Self::prune`], with what `memory` holds of the records in `under`.
+    async fn prune_remembering(
+        &self,
+        primary: &Arc<dyn Blobs>,
+        home: &Home,
+        under: &str,
+        keep: Retention,
+        held: &dyn Held,
+        memory: &mut Memory,
+    ) -> Result<usize> {
+        let now = self.clock.now();
+        let listed = self.listed_records(under).await?;
+        let ReadNow {
+            unproven,
+            unusable,
+            gone,
+        } = self.read_unknown(home, &listed, memory).await?;
+        if !unproven.is_empty() {
+            self.summaries.unproven(unproven.len());
+            tracing::info!(
+                tenant = %home.tenant,
+                records = unproven.len(),
+                "backup records whose ETag is not their MD5 are read every pass"
+            );
+        }
+        let remembered = memory.records.iter();
+        let mut found: Vec<(String, Summary)> = remembered
+            .map(|(key, (_, summary))| (key.clone(), summary.clone()))
+            .chain(unproven)
+            .collect();
+        found.sort_by(|(key, one), (other, than)| {
+            oldest_first(
+                (one.taken_at, key.as_str()),
+                (than.taken_at, other.as_str()),
+            )
+        });
+        let records = Records {
+            usable: found,
+            unusable,
+        }
+        .deletable(&home.tenant, now)?;
+        let (found, unusable) = (records.usable, records.unusable);
+        if gone {
+            // What it listed is not known, and it may have been written
+            // again rather than gone for good.
+            self.summaries.held_back(HeldBack::Gone);
+            tracing::warn!(tenant = %home.tenant, "a backup record was gone when read; nothing is pruned this pass");
+            return Ok(0);
+        }
+        let complete = || found.iter().filter(|(key, _)| key.ends_with(COMPLETE));
+        let newest = |holding: fn(&Summary) -> bool| {
             let newest = complete().rev().find(|(_, backup)| holding(backup));
             newest.map(|(key, _)| key.clone())
         };
-        let mut by_time: Vec<&(String, Backup)> = complete().collect();
+        let mut by_time: Vec<&(String, Summary)> = complete().collect();
         by_time.sort_by_key(|(_, backup)| backup.taken_at);
         // Partial ones are thinned among themselves, so that none takes the
         // place of a whole one in a tier, and the newest whole one holding
@@ -996,8 +1166,8 @@ impl Backups {
         });
         let kept_whatever = [
             newest(|_| true),
-            newest(Backup::holds_data),
-            newest(|backup| backup.holds_data() && !backup.partial),
+            newest(|backup| backup.holds_data),
+            newest(|backup| backup.holds_data && !backup.partial),
         ];
         let aged = Aged {
             now,
@@ -1006,30 +1176,68 @@ impl Backups {
                 .filter(|key| !kept_whatever.iter().flatten().any(|kept| kept == key))
                 .collect(),
         };
-        let (gone, kept): (Vec<_>, Vec<_>) = usable.iter().partition(|record| aged.out(record));
-        let gone: Vec<String> = gone
+        let (forgotten, kept): (Vec<_>, Vec<_>) = found.iter().partition(|record| aged.out(record));
+        let forgotten: Vec<String> = forgotten
             .into_iter()
             .map(|(key, _)| key.clone())
             .chain(unusable.into_iter().map(|(key, _)| key))
             .collect();
-        self.delete(&owner.tenant, &gone, held).await?;
-        self.sweep(&home, kept.iter().map(|(_, backup)| backup), held)
+        let mut unlisted = self
+            .unlisted(home, kept.iter().map(|(_, backup)| backup), &memory.names)
             .await?;
-        Ok(gone.len())
+        if !unlisted.is_empty() {
+            unlisted = self.gone_from(primary, home, unlisted).await?;
+        }
+        if forgotten.is_empty() && unlisted.is_empty() {
+            return Ok(0);
+        }
+        // Before anything goes: the records always kept still read as they
+        // did, and the records listed are those the pass began with.
+        let mut whatever: Vec<&String> = kept_whatever.iter().flatten().collect();
+        whatever.sort();
+        whatever.dedup();
+        for key in whatever {
+            let again = match self.store.get(key).await {
+                Ok(bytes) => usable(&bytes)
+                    .and_then(|backup| belonging(home, backup))
+                    .ok(),
+                Err(StorageError::Missing { .. }) => None,
+                Err(error) => return Err(error),
+            };
+            let again = again.map(|backup| Summary::of(&backup, &mut memory.names));
+            let before = found.iter().find(|(found, _)| found == key);
+            if again.as_ref() != before.map(|(_, summary)| summary) {
+                memory.records.remove(key);
+                self.summaries.held_back(HeldBack::Differed);
+                tracing::warn!(tenant = %home.tenant, key, "a backup record read otherwise than before; nothing is pruned this pass");
+                return Ok(0);
+            }
+        }
+        if self.listed_records(under).await? != listed {
+            self.summaries.held_back(HeldBack::Listing);
+            tracing::warn!(tenant = %home.tenant, "the backup records changed while they were pruned; nothing is pruned this pass");
+            return Ok(0);
+        }
+        self.delete(&home.tenant, &forgotten, held).await?;
+        for key in &forgotten {
+            memory.records.remove(key);
+        }
+        self.delete(&home.tenant, &unlisted, held).await?;
+        Ok(forgotten.len())
     }
 
-    /// Delete the files kept in `home` that none of `kept` lists, if
-    /// `held` is.
-    async fn sweep<'a>(
+    /// The files kept in `home` that none of `kept` lists.
+    async fn unlisted<'a>(
         &self,
         home: &Home,
-        kept: impl Iterator<Item = &'a Backup>,
-        held: &dyn Held,
-    ) -> Result<()> {
+        kept: impl Iterator<Item = &'a Summary>,
+        names: &Names,
+    ) -> Result<Vec<String>> {
         let prefix = home.files();
-        let listed: HashSet<String> = kept
-            .flat_map(Backup::files)
-            .map(|key| format!("{prefix}{key}"))
+        let numbers: HashSet<u32> = kept.flat_map(|backup| &backup.files).copied().collect();
+        let listed: HashSet<String> = numbers
+            .into_iter()
+            .map(|number| format!("{prefix}{}", names.name(number)))
             .collect();
         // The listing the check just before made, if it is of these files
         // and recent: this pass has the tenant's backups to itself.
@@ -1040,8 +1248,36 @@ impl Backups {
             }
             _ => self.keys(&prefix).await?,
         };
-        let unlisted: Vec<String> = present.difference(&listed).cloned().collect();
-        self.delete(&home.tenant, &unlisted, held).await
+        Ok(present.difference(&listed).cloned().collect())
+    }
+
+    /// Those of `unlisted`, files kept in `home`, that `primary` has not
+    /// got. It is listed only now, with what no record lists worked out and
+    /// under the same claim, so that whatever a restore has named again is
+    /// in it. A listing that fails, or ends part way, is an error: nothing
+    /// is taken for gone by it.
+    async fn gone_from(
+        &self,
+        primary: &Arc<dyn Blobs>,
+        home: &Home,
+        unlisted: Vec<String>,
+    ) -> Result<Vec<String>> {
+        let prefix = home.files();
+        // Struck off as the listing names them: the names borrow from
+        // `unlisted`, and no set of the primary's keys is built beside it.
+        let gone: Vec<bool> = {
+            let asked = unlisted.iter().filter_map(|key| primarys(key, &prefix));
+            let mut names: HashSet<&str> = asked.collect();
+            for listed in primary.list(&format!("{}/", home.tenant)).await? {
+                names.remove(listed.key.as_str());
+            }
+            unlisted
+                .iter()
+                .map(|key| primarys(key, &prefix).is_some_and(|name| names.contains(name)))
+                .collect()
+        };
+        let gone = unlisted.into_iter().zip(gone);
+        Ok(gone.filter_map(|(key, gone)| gone.then_some(key)).collect())
     }
 
     /// Delete `keys` of `tenant`'s backups, [`DELETED_AT_ONCE`] at a time
@@ -1112,6 +1348,13 @@ impl Backups {
             .map(|listed| listed.key)
             .collect())
     }
+}
+
+/// The name the primary would have the file kept as `key` under: a partial
+/// backup keeps a file under a marked one. `None` for a key not under
+/// `prefix`, which there is no name to ask for, so the file is kept.
+fn primarys<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    key.strip_prefix(prefix).map(lean::original)
 }
 
 /// The keys, under `prefix`, of the files `backup` lists that are not
@@ -1313,7 +1556,7 @@ fn checked<'a>(
 
 /// The copy on local disk `local` of the file under `key`, a piece at a time.
 /// It is held open from the first, so a copy evicted meanwhile still reads.
-fn local_parts<'a>(local: Local, key: &'a str) -> BoxStream<'a, Result<Bytes>> {
+pub(crate) fn local_parts<'a>(local: Local, key: &'a str) -> BoxStream<'a, Result<Bytes>> {
     let reading = (local, None::<std::fs::File>);
     stream::try_unfold(reading, move |(local, file)| async move {
         let path = local.path.clone();
@@ -1435,7 +1678,7 @@ impl Aged {
     /// Whether the record is to be forgotten: a complete one that retention
     /// drops, unless it is kept whatever its age; or a pending one left
     /// longer than any backup takes.
-    fn out(&self, (key, backup): &(String, Backup)) -> bool {
+    fn out(&self, (key, backup): &(String, Summary)) -> bool {
         if key.ends_with(PENDING) {
             chrono::Duration::from_std(PENDING_KEPT)
                 .ok()
@@ -1514,11 +1757,26 @@ async fn taken(
     }))
 }
 
+/// What a pass read of the records it did not remember.
+#[derive(Default)]
+struct ReadNow {
+    /// Those usable that did not prove themselves, and so are not kept.
+    unproven: Vec<(String, Summary)>,
+    unusable: Vec<(String, Unusable)>,
+    /// Whether one listed was gone when read.
+    gone: bool,
+}
+
+/// The record under `key`, as the store gives it.
+async fn fetched(store: &dyn Blobs, key: String) -> (String, Result<Bytes>) {
+    let got = store.get(&key).await;
+    (key, got)
+}
+
 /// The records kept in one place.
-#[derive(Debug, Default)]
 struct Records {
     /// Those this release reads that belong there, by key, oldest first.
-    usable: Vec<(String, Backup)>,
+    usable: Vec<(String, Summary)>,
     /// The others, by key, with why each cannot be used.
     unusable: Vec<(String, Unusable)>,
 }
@@ -1616,11 +1874,19 @@ fn placed(key: &str, tenant: &TenantId, backup: Backup) -> std::result::Result<B
 }
 
 /// Oldest first, and by key among those taken at once.
+fn oldest_first(one: (DateTime<Utc>, &str), other: (DateTime<Utc>, &str)) -> std::cmp::Ordering {
+    one.cmp(&other)
+}
+
+/// [`oldest_first`], of records read.
 fn by_age(
     (key, backup): &(String, Backup),
     (other, than): &(String, Backup),
 ) -> std::cmp::Ordering {
-    (backup.taken_at, key).cmp(&(than.taken_at, other))
+    oldest_first(
+        (backup.taken_at, key.as_str()),
+        (than.taken_at, other.as_str()),
+    )
 }
 
 /// Whether the record under `key` was written longer than `kept` before
@@ -1647,10 +1913,10 @@ async fn read(
     store: &dyn Blobs,
     key: String,
 ) -> Result<Option<(String, std::result::Result<Backup, Unusable>)>> {
-    match store.get(&key).await {
-        Ok(bytes) => Ok(Some((key, usable(&bytes)))),
-        Err(StorageError::Missing { .. }) => Ok(None),
-        Err(error) => Err(error),
+    match fetched(store, key).await {
+        (key, Ok(bytes)) => Ok(Some((key, usable(&bytes)))),
+        (_, Err(StorageError::Missing { .. })) => Ok(None),
+        (_, Err(error)) => Err(error),
     }
 }
 

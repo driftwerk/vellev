@@ -607,27 +607,24 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
     /// the commit that restores it, and not before: as a cluster that lost
     /// a tenant takes it up again from a backup. Until then the tenant is
     /// as it was. The commit at the position `adoption` names, by the
-    /// holder of the lease at `generation`, saying it adopts that lineage
+    /// holder of `lease`, saying it adopts that lineage
     /// ([`Commit::adopting`]), makes the tenant of that lineage, with that
     /// restore window and those keys, all at once with the commit or not
     /// at all; any other commit of the partition is refused meanwhile, and
     /// so is that one if the tenant has since been given a key or written
     /// to elsewhere. An adoption asked for again takes the place of the
     /// one before; one whose lease has moved on is no more. Returns
-    /// whether it was noted: not for no partition, another generation, or
-    /// a tenant that has committed or has keys.
-    async fn adopt_on_commit(
-        &self,
-        key: &PartitionKey,
-        generation: Generation,
-        adoption: &Adoption,
-    ) -> Result<bool>;
+    /// whether it was noted: not for no partition, a lease of another
+    /// generation or holder, or a tenant that has committed or has keys.
+    async fn adopt_on_commit(&self, lease: &Lease, adoption: &Adoption) -> Result<bool>;
 
-    /// Give up the adoption the partition was to make with a commit by the
-    /// lease at `generation`, if that is the one noted: one noted since,
-    /// for the lease that took the partition over, is left for its holder
-    /// to make or give up.
-    async fn adopt_no_more(&self, key: &PartitionKey, generation: Generation) -> Result<()>;
+    /// Give up the adoption the partition was to make with a commit by
+    /// `lease`, if that is the one noted: one noted since, for the lease
+    /// that took the partition over, is left for its holder to make or
+    /// give up. A restored database may give that lease the same
+    /// generation, so the holder is matched too. A `lease` the partition
+    /// has moved on from, its own holder's since or not, changes nothing.
+    async fn adopt_no_more(&self, lease: &Lease) -> Result<()>;
 
     /// Delete the partition's row. Returns whether it existed. With the
     /// tenant's last partition go its keys, so that none reaches a tenant
@@ -678,6 +675,22 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
 
     /// The committed state, as a follower reads it.
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>>;
+
+    /// The committed state and who holds the lease and has not let it run
+    /// out, as [`Self::committed`] and [`Self::holder`] say them, `None` for
+    /// a partition not registered. A coordinator of a database reads both in
+    /// one statement, so that they are of one moment, and judges the lease
+    /// by its own clock.
+    ///
+    /// There is no default: calling `committed` and then `holder` would read
+    /// them at two moments, so that a lease taken or run out, or a commit
+    /// made, between the two is told in one and not the other, and would make
+    /// two calls where this makes one. A coordinator that wraps another must
+    /// pass this call on to the inner one (as `Bounded` does).
+    async fn committed_held(
+        &self,
+        key: &PartitionKey,
+    ) -> Result<Option<(Committed, Option<NodeId>)>>;
 
     /// What a clean of the partition last recorded it deletes below, if
     /// any clean of this incarnation has: see [`Self::clean_below`]. Fails

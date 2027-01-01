@@ -9,10 +9,16 @@ use crate::{Result, StorageError};
 /// Kept until a batch's commit has ended, or the batch is given up.
 pub type Held = Box<dyn std::any::Any + Send>;
 
+/// Held by a batch and by each piece of its commit's work that holds its
+/// parts, and let go when the last of them is done with them. A store's own
+/// copy of the log file is not among them.
+pub type Kept = Arc<dyn std::any::Any + Send + Sync>;
+
 struct Request {
     batch: Batch,
     made: Embedded,
     held: Option<Held>,
+    kept: Option<Kept>,
     reply: oneshot::Sender<Result<Receipt>>,
 }
 
@@ -90,15 +96,18 @@ impl GroupCommitter {
                 }
                 let mut made = Embedded::new();
                 let mut held = Vec::new();
+                let mut kept = Vec::new();
                 let (batches, replies): (Vec<_>, Vec<_>) = group
                     .into_iter()
                     .filter(|request| !request.reply.is_closed())
                     .map(|request| {
                         made.extend(request.made);
                         held.extend(request.held);
+                        kept.extend(request.kept);
                         (request.batch, request.reply)
                     })
                     .unzip();
+                let named: Vec<bool> = batches.iter().map(|b| b.request.is_some()).collect();
                 let shared = |error: StorageError| {
                     let shared = Arc::new(error);
                     replies
@@ -110,11 +119,24 @@ impl GroupCommitter {
                 // which closes the writer, so every caller shares the one
                 // failure; a batch refused or not made fails on its own.
                 // A commit given up where it is by a stop is such a
-                // failure too: whether it was made is unknown.
+                // failure too: whether it was made is unknown. A group only
+                // asking who is current makes none (DW-1261), so of its
+                // batches just those that name a request may have been
+                // made, by an earlier one.
                 let (results, go_on) = tokio::select! {
                     biased;
-                    () = stopped.notified() => (shared(StorageError::Closed), false),
-                    committed = writer.commit_batches(batches, made) => match committed {
+                    () = stopped.notified() => {
+                        let asking = writer.only_asking();
+                        let told = shared(StorageError::Closed)
+                            .into_iter()
+                            .zip(named)
+                            .map(|(result, named)| match asking && !named {
+                                true => Err(StorageError::Closed),
+                                false => result,
+                            });
+                        (told.collect::<Vec<_>>(), false)
+                    }
+                    committed = writer.commit_batches_keeping(batches, made, kept) => match committed {
                         Ok(results) => (results, true),
                         Err(StorageError::Closed) => {
                             let closed = replies.iter().map(|_| Err(StorageError::Closed));
@@ -144,7 +166,9 @@ impl GroupCommitter {
     /// under way is given up where it is, which leaves the writer closed if
     /// it had begun to be made, and its callers are told its outcome is
     /// unknown; whoever waits behind it, or comes later, is told the writer
-    /// is closed, nothing of theirs having been made.
+    /// is closed, nothing of theirs having been made. So is a caller under
+    /// way that named no request, where its group was only asking who is
+    /// current, which makes no commit (DW-1261).
     pub fn stop(&self) {
         self.stop.notify_one();
     }
@@ -181,11 +205,24 @@ impl GroupCommitter {
         made: Embedded,
         held: Option<Held>,
     ) -> Result<Receipt> {
+        self.submit_keeping(batch, made, held, None).await
+    }
+
+    /// As [`Self::submit_holding`], with `kept` let go only once no work of
+    /// the commit holds the batch's parts.
+    pub async fn submit_keeping(
+        &self,
+        batch: Batch,
+        made: Embedded,
+        held: Option<Held>,
+        kept: Option<Kept>,
+    ) -> Result<Receipt> {
         let (reply, outcome) = oneshot::channel();
         let request = Request {
             batch,
             made,
             held,
+            kept,
             reply,
         };
         self.queue

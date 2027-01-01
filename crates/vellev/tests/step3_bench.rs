@@ -32,14 +32,14 @@ use object_store::local::LocalFileSystem;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use vellev::server::{App, Limits};
-use vellev_bench::fixture::{Fixture, Row};
+use vellev_bench::fixture::{Fixture, Row, DIMENSIONS};
 use vellev_core::{
     Bm25, Collection, CollectionName, DataType, Distance, Embedding, EmbeddingProvider, NodeId,
     ObjectId, Property, TenantId,
 };
 use vellev_embed::Embedders;
 use vellev_node::{MergePool, Node, Settings};
-use vellev_storage::blobs::{Blobs, CachedBlobs, ObjectBlobs};
+use vellev_storage::blobs::{Blobs, CachedBlobs, Listed, ObjectBlobs};
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator};
 use vellev_storage::timings::{Event, Holder, KeptFor, MergePhase, OpenWaits, Timed};
 use vellev_storage::{Disk, MergeGate, Mutation, State, Transfers, MERGE_BUILDS};
@@ -56,7 +56,6 @@ pub static OPTIONS: vellev::allocator::Options =
 
 const KEY: &str = "step3-bench-key";
 const COLLECTION: &str = "passages";
-const DIMENSIONS: usize = 768;
 /// The uid the image runs as.
 const IMAGE_UID: u32 = 10001;
 /// CAP_SYS_NICE's bit in a capability set.
@@ -134,6 +133,7 @@ fn every_arm_is_a_pool_a_node_could_run() {
 struct Bench {
     arm: Arm,
     fixture: PathBuf,
+    dimensions: usize,
     out: PathBuf,
     data: PathBuf,
     soak: Duration,
@@ -174,9 +174,11 @@ impl Bench {
         let path = |name: &str| {
             PathBuf::from(std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set")))
         };
+        let fixture = path("STEP3_FIXTURE");
         Bench {
             arm: Arm::named(&std::env::var("STEP3_ARM").expect("STEP3_ARM must be set")),
-            fixture: path("STEP3_FIXTURE"),
+            dimensions: Fixture::at(&fixture).expect("the fixture").dimensions(),
+            fixture,
             out: path("STEP3_OUT"),
             data: path("STEP3_DATA"),
             soak: Duration::from_secs(env("STEP3_SOAK_SECS", 1_800)),
@@ -204,6 +206,7 @@ impl Bench {
     fn is_measurement(&self) -> bool {
         self.soak >= Duration::from_secs(1_800)
             && self.scale == 1.0
+            && self.dimensions == DIMENSIONS
             && self.rows_a_second == 1_000
             && self.readers == 2 * self.threads
             && self.flush_rows == 10_000
@@ -224,7 +227,7 @@ impl Bench {
             "threads": self.threads, "flush_rows": self.flush_rows, "scale": self.scale,
             "budget_share": self.budget_share, "active": self.active,
             "rotate_s": self.rotate.as_secs(), "window_s": self.window.as_secs(),
-            "as_image": self.as_image, "seed": self.seed,
+            "as_image": self.as_image, "seed": self.seed, "dimensions": self.dimensions,
         })
     }
 
@@ -234,6 +237,7 @@ impl Bench {
         Bench {
             arm: Arm::B,
             fixture: PathBuf::new(),
+            dimensions: DIMENSIONS,
             out: PathBuf::new(),
             data: PathBuf::new(),
             soak: Duration::from_secs(1_800),
@@ -264,7 +268,8 @@ impl Bench {
 fn a_run_off_any_workload_value_is_a_smoke() {
     assert!(Bench::measured().is_measurement());
     type Moving = fn(&mut Bench);
-    let moved: [(&str, Moving); 9] = [
+    let moved: [(&str, Moving); 10] = [
+        ("dimensions", |b| b.dimensions = 1024),
         ("soak", |b| b.soak = Duration::from_secs(1_799)),
         ("scale", |b| b.scale = 0.5),
         ("rate", |b| b.rows_a_second = 999),
@@ -451,7 +456,7 @@ fn object_id(at: usize, n: u64) -> ObjectId {
     ObjectId(uuid::Uuid::from_u128(((at as u128) << 64) | u128::from(n)))
 }
 
-fn schema() -> Collection {
+fn schema(dimensions: usize) -> Collection {
     Collection {
         name: CollectionName::new(COLLECTION).unwrap(),
         properties: vec![
@@ -462,7 +467,7 @@ fn schema() -> Collection {
         embedding: Embedding {
             provider: EmbeddingProvider::None,
             model: "bge-base-en-v1.5".into(),
-            dimensions: DIMENSIONS as u32,
+            dimensions: dimensions as u32,
             query_prefix: None,
             document_prefix: None,
             properties: vec![],
@@ -484,18 +489,20 @@ struct Passages {
 
 impl Passages {
     fn of(fixture: &Path) -> Passages {
+        let opened = Fixture::at(fixture).expect("the fixture");
         let rows = std::fs::read_dir(fixture.join("vectors/passages"))
             .expect("the fixture's passage vectors")
             .filter(|entry| {
                 let path = entry.as_ref().unwrap().path();
                 path.extension().is_some_and(|ext| ext == "f32")
             })
-            .map(|entry| entry.unwrap().metadata().unwrap().len() / (DIMENSIONS as u64 * 4))
+            .map(|entry| {
+                entry.unwrap().metadata().unwrap().len() / (opened.dimensions() as u64 * 4)
+            })
             .sum();
-        let fixture = Fixture::at(fixture);
-        let current = fixture.passages(rows, 1).expect("the fixture's passages");
+        let current = opened.passages(rows, 1).expect("the fixture's passages");
         Passages {
-            fixture,
+            fixture: opened,
             rows,
             current,
         }
@@ -650,7 +657,9 @@ async fn preload(
         preloading.create_tenant(&id).await.unwrap();
         let tenant = preloading.tenant(&id).await.unwrap();
         tenant
-            .write(vec![Mutation::CreateCollection(Box::new(schema()))])
+            .write(vec![Mutation::CreateCollection(Box::new(schema(
+                passages.fixture.dimensions(),
+            )))])
             .await
             .unwrap();
         let scaled = |rows: u64| scaled(rows, bench.scale);
@@ -2153,11 +2162,73 @@ fn the_keep_mark_holds_each_reason_to_twice_a_flush_s_hold() {
     }
 }
 
+/// A store in memory whose next upload of a manifest can be held at a
+/// gate: a checkpoint held there is in its commit, under the building lock,
+/// and allowed its upload's time. Held once the commit is made it would be
+/// taken for stuck within seconds (DW-1173).
+#[derive(Debug)]
+struct HeldManifests {
+    inner: ObjectBlobs,
+    held: Mutex<Option<Arc<MergeGate>>>,
+}
+
+impl HeldManifests {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new())),
+            held: Mutex::default(),
+        })
+    }
+
+    /// Hold the next manifest's upload at the gate given back.
+    fn hold_next(&self) -> Arc<MergeGate> {
+        let gate = Arc::new(MergeGate::default());
+        *self.held.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+}
+
+#[async_trait::async_trait]
+impl Blobs for HeldManifests {
+    async fn put(&self, key: &str, bytes: bytes::Bytes) -> vellev_storage::Result<()> {
+        let gate = match key.ends_with(".manifest") {
+            true => self.held.lock().unwrap().take(),
+            false => None,
+        };
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<bytes::Bytes> {
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
 /// A node over the budget, flushing every ten rows, keeping its events,
 /// with tenant `name` made on it, held by the caller, as `before` has set
-/// it up, and written `flushes` times: the last flush held at its adopted
-/// gate for `flush_held`, its one flush hold of note.
+/// it up, and written `flushes` times: the last flush held in its commit's
+/// upload for `flush_held`, its one flush hold of note.
 async fn written_with_a_held_flush<T>(
+    name: &str,
+    flushes: u128,
+    flush_held: Duration,
+    before: impl FnOnce(&vellev_node::Tenant) -> T,
+) -> (Node, Arc<vellev_node::Tenant>, T) {
+    let store = HeldManifests::new();
+    written_on_with_a_held_flush(store, name, flushes, flush_held, before).await
+}
+
+/// [`written_with_a_held_flush`], with the node's files on `store`.
+async fn written_on_with_a_held_flush<T>(
+    store: Arc<HeldManifests>,
     name: &str,
     flushes: u128,
     flush_held: Duration,
@@ -2175,9 +2246,7 @@ async fn written_with_a_held_flush<T>(
         vector: Some(vec![1.0, n as f32]),
         only_if_version: None,
     };
-    let blobs: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(
-        object_store::memory::InMemory::new(),
-    )));
+    let blobs: Arc<dyn Blobs> = store.clone();
     let settings = Settings {
         warm: None,
         memory: Some(1),
@@ -2190,7 +2259,6 @@ async fn written_with_a_held_flush<T>(
     let tenant = TenantId::new(name).unwrap();
     node.create_tenant(&tenant).await.unwrap();
     let held = node.tenant(&tenant).await.unwrap();
-    let writer = held.writer().clone();
     let set_up = before(&held);
     let schema = Collection {
         name: notes.clone(),
@@ -2212,17 +2280,12 @@ async fn written_with_a_held_flush<T>(
         .await
         .unwrap();
     for flush in 0..flushes {
-        let flushing = writer.hold_checkpoints_once_adopted();
-        let last = flush + 1 == flushes;
-        if !last {
-            writer.stop_holding_checkpoints();
-        }
+        let flushing = (flush + 1 == flushes).then(|| store.hold_next());
         let rows: Vec<Mutation> = (0..ROWS).map(|n| note(flush * ROWS + n)).collect();
         held.write(rows).await.unwrap();
-        if last {
-            reached(&flushing, "the flush never came to adopt").await;
+        if let Some(flushing) = flushing {
+            reached(&flushing, "the flush never came to its commit").await;
             tokio::time::sleep(flush_held).await;
-            writer.stop_holding_checkpoints();
             flushing.release.notify_one();
         }
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -2251,13 +2314,15 @@ async fn reached(gate: &MergeGate, what: &str) {
 /// it ends, read while that commit is held: so its spell is still open
 /// (M1).
 async fn kept_in_a_merge_commit(flush_held: Duration, commit_held: Duration) -> Value {
-    let (node, held, before_commit) = written_with_a_held_flush("merging", 4, flush_held, |held| {
-        held.hold_merges_before_commit()
-    })
-    .await;
+    let store = HeldManifests::new();
+    let (node, held, before_commit) =
+        written_on_with_a_held_flush(store.clone(), "merging", 4, flush_held, |held| {
+            held.hold_merges_before_commit()
+        })
+        .await;
     let writer = held.writer().clone();
     reached(&before_commit, "the merge never came to its commit").await;
-    let committing = writer.hold_checkpoints_once_adopted();
+    let committing = store.hold_next();
     writer.stop_holding_merges();
     before_commit.release.notify_one();
     reached(&committing, "the merge never came into its commit").await;
@@ -2270,7 +2335,6 @@ async fn kept_in_a_merge_commit(flush_held: Duration, commit_held: Duration) -> 
     node.sweep_now().await;
     let mut events = node.timings().drain_events();
     events.extend(node.kept_spells_open());
-    writer.stop_holding_checkpoints();
     committing.release.notify_one();
     kept_over_budget_mark(&events)
 }
@@ -3483,6 +3547,7 @@ async fn load(bench: Bench, running: Running) {
     // load: the node gives only seconds between ready and the start.
     let queries: Arc<Vec<Vec<f32>>> = Arc::new(
         Fixture::at(&bench.fixture)
+            .expect("the fixture")
             .queries("queries")
             .expect("the fixture's queries")
             .into_iter()

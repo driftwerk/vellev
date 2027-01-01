@@ -59,6 +59,9 @@ use vellev_core::{
 /// changed it meanwhile, before it is left to that writer.
 const ATTEMPTS: u32 = 5;
 
+/// How many strong reads are made at once, where several are needed.
+const AT_ONCE: usize = 8;
+
 /// What a class's ledger is called, before the class's name. No class of
 /// Weaviate's can have such a name: theirs begin with a capital.
 const LEDGER: &str = "vellev_imported_";
@@ -163,6 +166,13 @@ pub struct Options {
     /// How long a request Weaviate fails, or turns away, is asked again
     /// before the run stops: as long as a restart of it may take.
     pub patience: Duration,
+    /// How long one request vellev turns away, as a node short of memory
+    /// does, is asked again before the run stops. Each request has this
+    /// long anew, so a run goes on for as long as anything is accepted.
+    pub stall: Duration,
+    /// How long, in all, entries are read again to say why a write of
+    /// several was refused.
+    pub looking: Duration,
     /// That nothing but an import has written to a collection found
     /// without a ledger, at any time since before it was taken up: what
     /// it lacks is stored and what differs from Weaviate's is replaced,
@@ -208,6 +218,8 @@ impl Options {
             },
             confirm: Duration::from_secs(5),
             patience: Duration::from_secs(600),
+            stall: Duration::from_secs(900),
+            looking: Duration::from_secs(60),
             sole_writer: false,
             delete_unknown: false,
             other_writers: false,
@@ -441,6 +453,9 @@ struct Plan {
     schema: Collection,
     vector: Copy,
     binding: Binding,
+    /// The runs that have gone by the state file, this one last: what
+    /// their entries are stamped with. Empty where nothing is written.
+    runs: Vec<String>,
 }
 
 impl Plan {
@@ -522,6 +537,14 @@ enum Mark {
     Theirs,
 }
 
+/// The property of an entry, and of the note of where a collection was
+/// imported from, that names the run that wrote it.
+const RUN: &str = "run";
+
+/// How many runs a state file keeps the ids of. A write still on its way
+/// from a run older than these is taken for another import's.
+const RUNS_KEPT: usize = 64;
+
 /// What the ledger says of one id.
 #[derive(Debug, Clone)]
 struct Entry {
@@ -541,10 +564,13 @@ struct Entry {
     /// object was left in the collection, being nothing the import may
     /// delete.
     gone: bool,
+    /// The run that wrote the entry as it was read, where it says.
+    run: Option<String>,
 }
 
-/// Two entries are equal that say the same: where each was read does not
-/// count, so that one is not written again for saying what it said.
+/// Two entries are equal that say the same: where each was read, and who
+/// wrote it, do not count, so that one is not written again for saying
+/// what it said.
 impl PartialEq for Entry {
     fn eq(&self, other: &Self) -> bool {
         let says = |entry: &Self| {
@@ -563,7 +589,7 @@ impl PartialEq for Entry {
 }
 
 impl Entry {
-    const PROPERTIES: [(&'static str, DataType); 9] = [
+    const PROPERTIES: [(&'static str, DataType); 10] = [
         ("updated", DataType::Int),
         ("hash", DataType::Text),
         ("foreign", DataType::Bool),
@@ -573,6 +599,7 @@ impl Entry {
         ("found", DataType::Text),
         ("gone", DataType::Bool),
         ("theirs", DataType::Bool),
+        (RUN, DataType::Text),
     ];
 
     /// The entry as it is once the object is said to be another
@@ -588,6 +615,7 @@ impl Entry {
             mark: Mark::Theirs,
             found: None,
             gone,
+            run: self.run.clone(),
         }
     }
 
@@ -601,6 +629,7 @@ impl Entry {
             mark,
             found: None,
             gone: false,
+            run: None,
         }
     }
 
@@ -642,6 +671,7 @@ impl Entry {
             },
             found: property("found").and_then(Value::as_str).map(String::from),
             gone: said("gone"),
+            run: property(RUN).and_then(Value::as_str).map(String::from),
         })
     }
 
@@ -685,6 +715,9 @@ impl Options {
     /// Refuse what no run can be told, before anything is asked of
     /// Weaviate or the node.
     fn check(&self) -> Result<()> {
+        if self.stall.is_zero() {
+            bail!("a node that turns a write away is given some time to take it");
+        }
         if self.page == 0 {
             bail!("a page holds at least one object");
         }
@@ -761,6 +794,43 @@ fn taking_up(bound: Option<&Binding>, ledgered: bool) -> (bool, bool, bool) {
 /// catch up with what changed in Weaviate meanwhile; or, asked only to
 /// verify, compare the two.
 pub async fn weaviate(source: &Source, tenant: &Tenant, options: &Options) -> Result<Report> {
+    let patient = tenant.patient(options.stall);
+    let run = copy(source, &patient, options).await;
+    run.map_err(|error| stalled(error, options))
+}
+
+/// `error`, saying, where vellev stopped taking the run's requests, what
+/// that means and how to go on.
+fn stalled(error: eyre::Report, options: &Options) -> eyre::Report {
+    use vellev_client::Error;
+    let Some(vellev) = error.downcast_ref::<Error>() else {
+        return error;
+    };
+    let why = match (vellev.code(), vellev) {
+        (Some(Code::Limited), _) => format!(
+            "vellev was still turning a request away after {} seconds, as a node does that is short of memory, and as one does to a tenant past its rate limit or with a backlog of writes",
+            options.stall.as_secs()
+        ),
+        (Some(Code::Unavailable | Code::Uncertain), _) | (None, Error::Http(_)) => {
+            "vellev stayed out of reach or unavailable".to_string()
+        }
+        // A try in doubt, and the last one never reaching vellev.
+        (None, Error::Unsettled { source, .. }) if matches!(**source, Error::Http(_)) => {
+            "vellev stayed out of reach or unavailable".to_string()
+        }
+        // As a load balancer says of a node it cannot reach.
+        (None, Error::Status { status, .. }) if status.is_server_error() => {
+            "vellev stayed out of reach or unavailable".to_string()
+        }
+        _ => return error,
+    };
+    error.wrap_err(format!(
+        "{why}. What was stored stays. Once that is put right, run the import again with the same arguments and the same state file, {}, and it goes on from there",
+        options.state.display()
+    ))
+}
+
+async fn copy(source: &Source, tenant: &Tenant, options: &Options) -> Result<Report> {
     options.check()?;
     let weaviate = Weaviate::new(source, options.patience)?;
     let classes = weaviate.classes(&options.classes).await?;
@@ -774,7 +844,7 @@ pub async fn weaviate(source: &Source, tenant: &Tenant, options: &Options) -> Re
     if let Mode::Verify { pages } = options.mode {
         for class in classes {
             let name = class.class.clone();
-            let prepared = prepare(&weaviate, class, tenant, source, options).await?;
+            let prepared = prepare(&weaviate, class, tenant, source, options, None).await?;
             let Some((plan, _, _)) = prepared else {
                 report.ended.push(name);
                 continue;
@@ -797,11 +867,16 @@ pub async fn weaviate(source: &Source, tenant: &Tenant, options: &Options) -> Re
     let _lock = Progress::lock(&options.state)?;
     let mut state = Progress::load(&options.state, source, tenant)?;
     tenant.create().await?;
+    // Saved before anything is written by it, so that a later run knows
+    // an entry this one sent as this import's, however late it arrives.
+    state.runs.push(uuid::Uuid::new_v4().to_string());
+    let surplus = state.runs.len().saturating_sub(RUNS_KEPT);
+    state.runs.drain(..surplus);
     let mut plans = Vec::new();
     for class in classes {
         let name = class.class.clone();
-        let prepared = prepare(&weaviate, class, tenant, source, options).await?;
-        let Some((plan, warnings, begins)) = prepared else {
+        let prepared = prepare(&weaviate, class, tenant, source, options, Some(&state)).await?;
+        let Some((mut plan, warnings, begins)) = prepared else {
             report.ended.push(name);
             continue;
         };
@@ -816,8 +891,10 @@ pub async fn weaviate(source: &Source, tenant: &Tenant, options: &Options) -> Re
             ..Copied::default()
         };
         report.classes.insert(plan.class.class.clone(), copied);
+        plan.runs.clone_from(&state.runs);
         plans.push(plan);
     }
+    state.preparing = false;
     state.save(&options.state)?;
 
     for plan in &mut plans {
@@ -830,6 +907,12 @@ pub async fn weaviate(source: &Source, tenant: &Tenant, options: &Options) -> Re
             // has no entry only where the collection held nothing.
             let name = &plan.schema.name;
             let noted = tenant.collection(&imports()).get(Binding::id(name)).await?;
+            // Writing over another run's note would hide from the end of
+            // this one that it had begun.
+            let noted = noted.filter(|noted| {
+                let run = noted.properties.get(RUN).and_then(Value::as_str);
+                run == state.runs.last().map(String::as_str)
+            });
             let noted = noted.as_ref().map(Binding::held).transpose()?;
             let Some((_, at)) = noted.filter(|(noted, _)| *noted == plan.binding) else {
                 bail!(
@@ -839,7 +922,7 @@ pub async fn weaviate(source: &Source, tenant: &Tenant, options: &Options) -> Re
             plan.binding.adopting = false;
             plan.binding.census = false;
             plan.binding
-                .write(tenant, name, Some(at), Vec::new())
+                .write(tenant, name, Some(at), Vec::new(), &state.runs)
                 .await?;
         }
     }
@@ -860,7 +943,34 @@ pub async fn weaviate(source: &Source, tenant: &Tenant, options: &Options) -> Re
         copied.imported = plan.ledger.count(None).await? - copied.unvouched();
         copied.vellev = plan.records.count(None).await?;
     }
+    for plan in &plans {
+        alone_throughout(tenant, &plan.schema.name, &state.runs).await?;
+    }
     Ok(report)
+}
+
+/// Stop a run if the note of `collection` is no longer the one it wrote:
+/// an import that began since has written its own, whatever its state
+/// file holds.
+async fn alone_throughout(
+    tenant: &Tenant,
+    collection: &CollectionName,
+    runs: &[String],
+) -> Result<()> {
+    let notes = tenant.strong().collection(&imports());
+    let noted = notes.get(Binding::id(collection)).await?;
+    // Ending the import writes the note too, and is no other import.
+    let ended = noted
+        .as_ref()
+        .and_then(|noted| noted.properties.get("finalised"));
+    let run = noted.as_ref().and_then(|noted| noted.properties.get(RUN));
+    if ended != Some(&json!(true)) && run.and_then(Value::as_str) != runs.last().map(String::as_str)
+    {
+        bail!(
+            "the note of where collection {collection} was imported from was written under the import: {OTHER_IMPORT}"
+        );
+    }
+    Ok(())
 }
 
 /// End the import of `classes` into `tenant`, or of every class imported
@@ -895,7 +1005,7 @@ pub async fn finalise(tenant: &Tenant, classes: &[String]) -> Result<Vec<String>
             if tenant.collection(&ledger).schema().await?.is_some() {
                 changes.push(Change::DropCollection { collection: ledger });
             }
-            binding.write(tenant, &name, Some(at), changes).await?;
+            binding.write(tenant, &name, Some(at), changes, &[]).await?;
             ended.push(class);
         }
         match listed.next {
@@ -935,13 +1045,17 @@ async fn prepare(
     tenant: &Tenant,
     source: &Source,
     options: &Options,
+    state: Option<&Progress>,
 ) -> Result<Option<(Plan, Vec<String>, bool)>> {
     let name = CollectionName::new(&class.class)
         .map_err(|error| eyre!("class {}: {error}", class.class))?;
-    let bound = tenant
-        .collection(&imports())
-        .get(Binding::id(&name))
-        .await?;
+    // A run that copies reads the note as the node that writes it has
+    // it: behind, it would take its own last write for a late one.
+    let notes = match state {
+        Some(_) => tenant.strong().collection(&imports()),
+        None => tenant.collection(&imports()),
+    };
+    let bound = notes.get(Binding::id(&name)).await?;
     let bound = bound.as_ref().map(Binding::held).transpose()?;
     let (bound, noted_at) = bound.unzip();
     let ended = bound.as_ref().is_some_and(|bound| bound.finalised);
@@ -1052,7 +1166,25 @@ async fn prepare(
     let noted = tenant.collection(&imports()).schema().await?;
     changes.extend(grown(noted, bookkeeping(imports(), &Binding::PROPERTIES)));
     if options.mode == Mode::Import {
-        binding.write(tenant, &name, noted_at, changes).await?;
+        let runs = match state {
+            // Before the run's first write, which a later run may meet.
+            Some(state) => {
+                // A class that begins anew loses its old progress before
+                // anything is made of it: a run stopped from here on
+                // leaves a ledger behind, which the next would read
+                // beside progress said of the one before.
+                let mut saved = state.clone();
+                if begins {
+                    saved.classes.remove(&class.class);
+                }
+                saved.save(&options.state)?;
+                state.runs.as_slice()
+            }
+            None => &[],
+        };
+        binding
+            .write(tenant, &name, noted_at, changes, runs)
+            .await?;
     } else if begins {
         let found = uncompared(schema_held, bound.is_some(), ledgered_held);
         bail!(
@@ -1068,6 +1200,7 @@ async fn prepare(
         class,
         vector,
         binding,
+        runs: Vec::new(),
     };
     Ok(Some((plan, warnings, begins)))
 }
@@ -1147,7 +1280,7 @@ struct Binding {
 }
 
 impl Binding {
-    const PROPERTIES: [(&'static str, DataType); 9] = [
+    const PROPERTIES: [(&'static str, DataType); 10] = [
         ("class", DataType::Text),
         ("source", DataType::Text),
         ("createdAs", DataType::Text),
@@ -1157,6 +1290,8 @@ impl Binding {
         ("finalised", DataType::Bool),
         ("version", DataType::Int),
         ("census", DataType::Bool),
+        // Set as the note is written, and no part of what it says.
+        (RUN, DataType::Text),
     ];
 
     /// Where a collection's binding is kept: under an id made of its name,
@@ -1217,28 +1352,45 @@ impl Binding {
     }
 
     /// Write the note of `collection`, which was at `was` when read, or
-    /// was not there. Refused, something else wrote it meanwhile: an
-    /// import that began, or one that was ended.
+    /// was not there, as of the last of `runs`, the runs of the state
+    /// file. Refused, something else wrote it meanwhile: an import that
+    /// began, one that was ended, or an earlier run's write arriving.
     async fn write(
         &self,
         tenant: &Tenant,
         collection: &CollectionName,
         was: Option<Version>,
         with: Vec<Change>,
+        runs: &[String],
     ) -> Result<()> {
+        let mut change = self.change(collection, was);
+        if let (Some(run), Change::Insert { properties, .. } | Change::Upsert { properties, .. }) =
+            (runs.last(), &mut change)
+        {
+            properties.insert(RUN.to_string(), json!(run));
+        }
         let mut changes = with;
-        changes.push(self.change(collection, was));
+        changes.push(change);
         match tenant.apply(changes).await {
             Ok(_) => Ok(()),
             Err(error) if refusal(&error) == Some(Refusal::Overtaken) => {
                 // The node refuses so both a note that is no longer the
                 // one read and a tenant it is busy with, as one being
                 // restored: reading the note again tells which.
-                let noted = tenant.collection(&imports());
+                let noted = tenant.strong().collection(&imports());
                 let again = noted.get(Self::id(collection)).await;
                 let what = format!("the note of where collection {collection} was imported from");
-                match again.map(|again| again.and_then(|again| again.version)) {
-                    Ok(at) if at != was => Err(error).wrap_err_with(|| {
+                let again = again.map(|again| {
+                    let run = again.as_ref().and_then(|again| again.properties.get(RUN));
+                    let run = run.and_then(Value::as_str);
+                    let ours = run.is_some_and(|run| runs.iter().any(|ours| ours == run));
+                    (again.and_then(|again| again.version), ours)
+                });
+                match again {
+                    Ok((at, true)) if at != was => Err(error).wrap_err_with(|| {
+                        format!("a write of {what} that this import sent earlier arrived late, or an import is running from a copy of its state file: see that none is, and run the import again")
+                    }),
+                    Ok((at, false)) if at != was => Err(error).wrap_err_with(|| {
                         format!("{what} changed under the import: {OTHER_IMPORT}")
                     }),
                     Ok(_) => Err(error).wrap_err_with(|| {
@@ -1460,6 +1612,22 @@ struct Step {
 /// What a ledger written by something else means.
 const OTHER_IMPORT: &str = "is another import of the tenant running? Two must not run at once";
 
+/// What an entry gone from the ledger may mean.
+const REMOVED: &str = "a delete this import sent earlier may have arrived late; if not, is another import of the tenant running? Two must not run at once. Run the import again once no other is";
+
+/// What a refused write to the ledger met.
+enum Met {
+    /// No entry that another import wrote.
+    Own {
+        /// An entry a write this import sent earlier left.
+        late: bool,
+        /// An entry that is gone, with nothing to say who removed it.
+        removed: bool,
+    },
+    /// An entry that names no run of this import.
+    Another,
+}
+
 impl Step {
     /// How many bytes a request grows by to carry it, near enough.
     fn size(&self) -> usize {
@@ -1642,10 +1810,14 @@ impl<'a> Copying<'a> {
     /// Write the entry to the ledger: in place of the one that `was`
     /// there, if that is still at the version it was read at, or else
     /// only if there is still none, the step failing otherwise. Only an
-    /// import writes a ledger, so a step that fails so met another's.
+    /// import writes a ledger, so a step that fails so met another's, or
+    /// one this import sent earlier.
     fn note(&self, entry: &Entry, was: Option<&Entry>) -> Change {
         let collection = self.plan.ledger_name.clone();
-        let (id, properties, vector) = (entry.id, entry.properties(), None);
+        let (id, mut properties, vector) = (entry.id, entry.properties(), None);
+        if let Some(run) = self.plan.runs.last() {
+            properties.insert(RUN.to_string(), json!(run));
+        }
         match was {
             Some(was) => Change::Upsert {
                 collection,
@@ -1729,14 +1901,171 @@ impl<'a> Copying<'a> {
     }
 
     /// Stop the run if the ledger's entry for `id` is not the one a
-    /// step was made on: only an import writes a ledger, and nothing of
-    /// this one's was made between the two readings.
+    /// step was made on: only an import writes a ledger, and this run
+    /// made nothing between the two readings.
     fn alone(id: ObjectId, read: Option<&Entry>, again: Option<&Entry>) -> Result<()> {
         let at = |entry: Option<&Entry>| entry.map(|entry| entry.at);
         if read != again || at(read) != at(again) {
             bail!("the ledger's entry for {id} changed under the import: {OTHER_IMPORT}");
         }
         Ok(())
+    }
+
+    /// The ledger's entry for `id` as the node that writes it has it:
+    /// what a refused write met may not have reached another.
+    async fn current(&self, id: ObjectId) -> Result<Option<Entry>> {
+        let ledger = self.tenant.strong().collection(&self.plan.ledger_name);
+        ledger.get(id).await?.map(Entry::read).transpose()
+    }
+
+    /// Whether a run of this import wrote what says it was written by
+    /// `run`.
+    fn ours(&self, run: Option<&str>) -> bool {
+        run.is_some_and(|run| self.plan.runs.iter().any(|ours| ours == run))
+    }
+
+    /// As [`Self::alone`], but going on from an entry this import wrote:
+    /// a write an earlier try or run sent can arrive after the ledger
+    /// was read. An import running from a copy of the state file wrote
+    /// such an entry too, so an object is removed only if Weaviate, asked
+    /// again, still does not hold it; one it holds is settled with care
+    /// for how late the entry is, by [`Self::settle`].
+    async fn unmet(
+        &self,
+        id: ObjectId,
+        read: Option<&Entry>,
+        again: Option<&Entry>,
+        now: Now<'_>,
+    ) -> Result<()> {
+        let Err(another) = Self::alone(id, read, again) else {
+            return Ok(());
+        };
+        let Some(again) = again else {
+            // Nothing is left to say who removed it.
+            bail!("the ledger's entry for {id} was removed under the import: {REMOVED}");
+        };
+        if !self.ours(again.run.as_deref()) {
+            return Err(another);
+        }
+        if matches!(now, Now::Gone) {
+            // As before any removal, Weaviate is asked twice, a pause
+            // apart.
+            let class = &self.plan.class;
+            self.weaviate.steady(class, &self.plan.binding).await?;
+            let mut held = self.weaviate.held_by_all(class, id).await?;
+            if !held {
+                tokio::time::sleep(self.options.confirm).await;
+                self.weaviate.steady(class, &self.plan.binding).await?;
+                held = self.weaviate.held_by_all(class, id).await?;
+            }
+            self.weaviate.steady(class, &self.plan.binding).await?;
+            if held {
+                bail!("the ledger's entry for {id} changed under the import, and Weaviate holds the object again: run the import again once no import is running from a copy of its state file");
+            }
+        }
+        Ok(())
+    }
+
+    /// The object as the node that writes it has it.
+    async fn strongly(&self, id: ObjectId) -> Result<Option<Stored>> {
+        let records = self.tenant.strong().collection(&self.data());
+        Ok(records.get(id).await?)
+    }
+
+    /// Whether `changes` write only the ledger, on the word of a read of
+    /// the object that found it missing, or not as `hash` says: a node
+    /// behind shows as much of an object another node already has.
+    fn doubted(&self, changes: &[Change], stored: Option<&Stored>, hash: &str) -> bool {
+        let ledger = &self.plan.ledger_name;
+        let notes = |change: &Change| match change {
+            Change::Insert { collection, .. }
+            | Change::Upsert { collection, .. }
+            | Change::Delete { collection, .. } => collection == ledger,
+            _ => false,
+        };
+        !changes.is_empty()
+            && changes.iter().all(notes)
+            && stored.and_then(|stored| self.plan.hash(stored)).as_deref() != Some(hash)
+    }
+
+    /// As [`Self::settling`], reading the object strongly before going by
+    /// its absence or difference to write the ledger alone.
+    async fn weighed(
+        &self,
+        item: &Item,
+        entry: Option<&Entry>,
+        stored: Option<&Stored>,
+        adopted: bool,
+    ) -> Result<(Vec<Change>, Settled)> {
+        let first = self.settling(item, entry, stored, adopted);
+        if !(Self::reads(item, entry) && self.doubted(&first.0, stored, &item.hash)) {
+            return Ok(first);
+        }
+        let stored = self.strongly(item.id).await?;
+        Self::versioned(&stored)?;
+        Ok(self.settling(item, entry, stored.as_ref(), adopted))
+    }
+
+    /// The steps that settle items against what was read of each, a few
+    /// weighed at a time.
+    async fn weighed_all(
+        &self,
+        read: Vec<(Item, Option<Entry>, Option<Stored>)>,
+        adopted: bool,
+    ) -> Result<Vec<Step>> {
+        let mut read = read.into_iter();
+        let mut steps = Vec::new();
+        loop {
+            let some: Vec<_> = read.by_ref().take(AT_ONCE).collect();
+            if some.is_empty() {
+                return Ok(steps);
+            }
+            let weighed = some.iter().map(|(item, entry, stored)| {
+                self.weighed(item, entry.as_ref(), stored.as_ref(), adopted)
+            });
+            let weighed = futures::future::try_join_all(weighed).await?;
+            for ((item, entry, _), (changes, settled)) in some.into_iter().zip(weighed) {
+                steps.push(Step {
+                    item,
+                    noted: Some(entry),
+                    changes,
+                    settled,
+                });
+            }
+        }
+    }
+
+    /// What the writes `notes` asks for met, where they were refused.
+    async fn met(&self, notes: &[Change]) -> Result<Met> {
+        let written = |note: &Change| match note {
+            Change::Insert { id, .. } => Some((*id, None)),
+            Change::Upsert {
+                id,
+                only_if_version,
+                ..
+            }
+            | Change::Delete {
+                id,
+                only_if_version,
+                ..
+            } => Some((*id, *only_if_version)),
+            _ => None,
+        };
+        let asked: Vec<_> = notes.iter().filter_map(written).collect();
+        let (mut late, mut removed) = (false, false);
+        for asked in asked.chunks(AT_ONCE) {
+            let entries = asked.iter().map(|(id, _)| self.current(*id));
+            let entries = futures::future::try_join_all(entries).await?;
+            for ((_, read_at), entry) in asked.iter().zip(entries) {
+                match entry {
+                    None => removed |= read_at.is_some(),
+                    Some(entry) if entry.at == *read_at => {}
+                    Some(entry) if self.ours(entry.run.as_deref()) => late = true,
+                    Some(_) => return Ok(Met::Another),
+                }
+            }
+        }
+        Ok(Met::Own { late, removed })
     }
 
     /// Whether the node said what version each object read is at, which
@@ -2012,7 +2341,23 @@ impl<'a> Copying<'a> {
             return Ok(());
         };
         let ids: Vec<ObjectId> = kept.iter().map(|(entry, _)| entry.id).collect();
-        let held = self.present(from, through, &ids).await?;
+        let mut held = self.present(from, through, &ids).await?;
+        // An entry is forgotten only on the word of the node that writes
+        // the object that there is none.
+        let forgetting: Vec<ObjectId> = kept
+            .iter()
+            .filter(|(entry, now)| {
+                let mark = now.as_ref().unwrap_or(entry).mark;
+                !held.contains(&entry.id) && mark != Mark::Theirs
+            })
+            .map(|(entry, _)| entry.id)
+            .collect();
+        for some in forgetting.chunks(AT_ONCE) {
+            let read = some.iter().map(|id| self.strongly(*id));
+            let read = futures::future::try_join_all(read).await?;
+            let found = some.iter().zip(read).filter(|(_, stored)| stored.is_some());
+            held.extend(found.map(|(id, _)| *id));
+        }
         let mut changes = Vec::new();
         for (entry, now) in &kept {
             let holds = held.contains(&entry.id);
@@ -2044,14 +2389,42 @@ impl<'a> Copying<'a> {
     /// Write ledger entries that do not hang on one another, no more of
     /// them to a request than one may carry. Each is written only if the
     /// ledger still has what was read, or still nothing: refused, it
-    /// was written by something else meanwhile, and the run stops rather
-    /// than go on beside it.
+    /// was written meanwhile, by another import or a late write of this
+    /// one, and the run stops, saying which as far as it can tell.
     async fn noted(&self, notes: Vec<Change>) -> Result<()> {
         let name = &self.plan.ledger_name;
         for notes in notes.chunks(self.options.batch_changes.max(1)) {
             match self.tenant.apply(notes.to_vec()).await {
                 Ok(_) => {}
                 Err(error) if matches!(refusal(&error), Some(Refusal::Overtaken)) => {
+                    let met = match tokio::time::timeout(self.options.looking, self.met(notes)).await {
+                        Ok(Ok(met)) => met,
+                        Err(_) => {
+                            return Err(error).wrap_err_with(|| {
+                                format!("the node refused a write to {name}, and why was not fully established in {} seconds of reading it again", self.options.looking.as_secs())
+                            })
+                        }
+                        Ok(Err(read)) => {
+                            return Err(error).wrap_err_with(|| {
+                                format!("the node refused a write to {name}, and reading it again to say why failed too: {read}")
+                            })
+                        }
+                    };
+                    let late = format!("a write to {name} that this import sent earlier arrived late, after the ledger was read: run the import again");
+                    let removed =
+                        format!("an entry of {name} was removed under the import: {REMOVED}");
+                    let said = match met {
+                        Met::Own {
+                            late: true,
+                            removed: true,
+                        } => Some(format!("{late}; and {removed}")),
+                        Met::Own { late: true, .. } => Some(late),
+                        Met::Own { removed: true, .. } => Some(removed),
+                        Met::Own { .. } | Met::Another => None,
+                    };
+                    if let Some(said) = said {
+                        return Err(error).wrap_err(said);
+                    }
                     return Err(error).wrap_err_with(|| {
                         format!(
                             "the node refused a write to {name} conditional on what the import read of it. If the node does not say it is refusing the tenant's writes for a reason of its own, the ledger was written meanwhile: {OTHER_IMPORT}"
@@ -2150,29 +2523,78 @@ impl<'a> Copying<'a> {
         now: Now<'_>,
         mut entry: Option<Entry>,
         adopted: bool,
+        refused_before: bool,
     ) -> Result<Settled> {
         let mut before = None;
+        // What Weaviate holds, asked again each time the entry proves to be
+        // of a later change than the copy of it in use.
+        let mut fresh: Option<Item> = None;
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
-                let again = self.entry(id).await?;
-                Self::alone(id, entry.as_ref(), again.as_ref())?;
+                let again = self.current(id).await?;
+                self.unmet(id, entry.as_ref(), again.as_ref(), now).await?;
                 entry = again;
             }
+            let after_refusal = attempt > 0 || refused_before;
+            // An entry of this import's, of a later change than the copy
+            // in use: another run's, from a copy of the state file, or
+            // Weaviate has since been set back. Either way that copy is
+            // not written over it: what Weaviate holds now is.
+            if let (true, Now::Holds(item), Some(noted)) = (after_refusal, now, &entry) {
+                let used = fresh.as_ref().unwrap_or(item).updated;
+                let later =
+                    matches!((noted.updated, used), (Some(noted), Some(used)) if noted > used);
+                if later && self.ours(noted.run.as_deref()) {
+                    let class = &self.plan.class;
+                    let vectors = self.plan.vectors();
+                    let object = self.weaviate.sought(class, id, vectors).await?;
+                    self.weaviate.steady(class, &self.plan.binding).await?;
+                    // Gone since: left to the next run to see to.
+                    let Some(object) = object else {
+                        return Ok(Settled::Same);
+                    };
+                    fresh = match object.item(self.plan, self.options)? {
+                        Ok(item) => Some(item),
+                        Err(why) if self.options.skip_refused => return Ok(Settled::Refused(why)),
+                        Err(why) => bail!("object {} of {}: {why}", object.id, class.class),
+                    };
+                }
+            }
+            let now = match &fresh {
+                Some(item) => Now::Holds(item),
+                None => now,
+            };
             let reads = match now {
                 Now::Holds(item) => Self::reads(item, entry.as_ref()),
                 Now::Gone => true,
             };
             let stored = match reads {
+                // After a refusal, as the node that writes it has it: a
+                // node behind may show an entry and not yet its object.
+                true if after_refusal => self.strongly(id).await?,
                 true => self.plan.records.get(id).await?,
                 false => None,
             };
             Self::versioned(&stored)?;
             let (changes, settled) = match (now, &entry) {
                 (Now::Holds(item), entry) => {
-                    self.settling(item, entry.as_ref(), stored.as_ref(), adopted)
+                    let entry = entry.as_ref();
+                    match after_refusal {
+                        true => self.settling(item, entry, stored.as_ref(), adopted),
+                        false => self.weighed(item, entry, stored.as_ref(), adopted).await?,
+                    }
                 }
                 (Now::Gone, None) => return Ok(Settled::Same),
-                (Now::Gone, Some(entry)) => self.removing(entry, stored.as_ref()),
+                (Now::Gone, Some(entry)) => {
+                    let first = self.removing(entry, stored.as_ref());
+                    if after_refusal || !self.doubted(&first.0, stored.as_ref(), &entry.hash) {
+                        first
+                    } else {
+                        let stored = self.strongly(id).await?;
+                        Self::versioned(&stored)?;
+                        self.removing(entry, stored.as_ref())
+                    }
+                }
             };
             if changes.is_empty() {
                 return Ok(settled);
@@ -2188,7 +2610,10 @@ impl<'a> Copying<'a> {
             }
             match refused {
                 (Some(Refusal::Overtaken), error) => {
-                    let read = (entry.clone(), stored);
+                    // Where the entry was read and who wrote it count
+                    // here: another writing of it is another reading.
+                    let written = entry.as_ref().map(|entry| (entry.at, entry.run.clone()));
+                    let read = (entry.clone(), written, stored);
                     if before.as_ref() == Some(&read) {
                         return Err(error).wrap_err_with(|| format!("settling object {id}"));
                     }
@@ -2260,11 +2685,12 @@ impl<'a> Copying<'a> {
                             made.push((id, step.settled));
                             continue;
                         }
-                        let entry = self.entry(id).await?;
+                        let entry = self.current(id).await?;
+                        let now = Now::Holds(&step.item);
                         if let Some(noted) = &step.noted {
-                            Self::alone(id, noted.as_ref(), entry.as_ref())?;
+                            self.unmet(id, noted.as_ref(), entry.as_ref(), now).await?;
                         }
-                        let settled = self.settle(id, Now::Holds(&step.item), entry, adopted);
+                        let settled = self.settle(id, now, entry, adopted, true);
                         made.push((id, settled.await?));
                     }
                 }
@@ -2350,18 +2776,12 @@ impl<'a> Copying<'a> {
             self.note_unknown(unknown).await?;
         }
         Self::versioned(held.values())?;
-        let step = |item: Item| {
-            let entry = known.remove(&item.id);
-            let stored = held.remove(&item.id);
-            let (changes, settled) = self.settling(&item, entry.as_ref(), stored.as_ref(), true);
-            Step {
-                item,
-                noted: Some(entry),
-                changes,
-                settled,
-            }
+        let read = |item: Item| {
+            let (entry, stored) = (known.remove(&item.id), held.remove(&item.id));
+            (item, entry, stored)
         };
-        let steps = items.into_iter().map(step).collect();
+        let read = items.into_iter().map(read).collect();
+        let steps = self.weighed_all(read, true).await?;
         self.make(steps, true, copied).await.map(drop)
     }
 
@@ -2396,6 +2816,7 @@ impl<'a> Copying<'a> {
             mark: Mark::Unknown,
             found: None,
             gone: false,
+            run: None,
         }
     }
 
@@ -2672,6 +3093,7 @@ impl<'a> Copying<'a> {
                 mark: Mark::Withheld,
                 found: self.plan.hash(&stored),
                 gone: false,
+                run: None,
             };
             notes.push(self.note(&withheld, None));
         }
@@ -2717,17 +3139,12 @@ impl<'a> Copying<'a> {
             .collect();
         let mut held = self.held(from, through, &read, span).await?;
         Self::versioned(held.values())?;
-        let step = |(item, entry): (Item, Option<Entry>)| {
+        let read = |(item, entry): (Item, Option<Entry>)| {
             let stored = held.remove(&item.id);
-            let (changes, settled) = self.settling(&item, entry.as_ref(), stored.as_ref(), false);
-            Step {
-                item,
-                noted: Some(entry),
-                changes,
-                settled,
-            }
+            (item, entry, stored)
         };
-        let steps = settling.into_iter().map(step).collect();
+        let read = settling.into_iter().map(read).collect();
+        let steps = self.weighed_all(read, false).await?;
         let made = self.make(steps, false, copied).await?;
         for (_, settled) in &made {
             copied.mark(settled);
@@ -2782,7 +3199,7 @@ impl<'a> Copying<'a> {
             self.weaviate.steady(class, &self.plan.binding).await?;
             for entry in confirmed {
                 let id = entry.id;
-                let settled = self.settle(id, Now::Gone, Some(entry), false);
+                let settled = self.settle(id, Now::Gone, Some(entry), false, false);
                 copied.count(id, settled.await?);
             }
         }
@@ -2798,7 +3215,7 @@ impl<'a> Copying<'a> {
                 continue;
             };
             let settled = self
-                .settle(id, Now::Holds(&item), Some(entry), false)
+                .settle(id, Now::Holds(&item), Some(entry), false, false)
                 .await?;
             copied.mark(&settled);
             copied.count(id, settled);
@@ -3252,6 +3669,16 @@ struct Progress {
     /// changed after it is copied again by the first catch-up.
     started: i64,
     classes: BTreeMap<String, ClassProgress>,
+    /// The ids of the last runs that have gone by this file. What is
+    /// stamped with none of them is taken for another import's.
+    #[serde(default)]
+    runs: Vec<String>,
+    /// That no run by this file has yet got through preparing its
+    /// classes. It is kept by then for the ids of its runs, and holds the
+    /// next to neither source nor tenant: what one run refused to go on
+    /// with may be set right.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    preparing: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -3285,7 +3712,7 @@ impl Progress {
     fn load(path: &Path, source: &Source, tenant: &Tenant) -> Result<Self> {
         let from = source.named(true);
         let into = tenant.id().to_string();
-        let progress = match std::fs::read(path) {
+        let mut progress = match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice::<Self>(&bytes)
                 .wrap_err_with(|| format!("reading the import state in {}", path.display()))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -3294,12 +3721,17 @@ impl Progress {
                     into,
                     started: Utc::now().timestamp_millis(),
                     classes: BTreeMap::new(),
+                    runs: Vec::new(),
+                    preparing: true,
                 })
             }
             Err(error) => {
                 return Err(error).wrap_err_with(|| format!("reading {}", path.display()))
             }
         };
+        if progress.preparing {
+            (progress.from, progress.into) = (from.clone(), into.clone());
+        }
         if (&progress.from, &progress.into) != (&from, &into) {
             bail!(
                 "{} is the state of an import from {} into {}, not from {from} into {into}; if this is that Weaviate at another address, name it as it was named then",
@@ -3830,17 +4262,22 @@ impl Weaviate {
         }
     }
 
-    /// Whether every copy of `class` holds an object under `id`. That
-    /// none does is believed only of a Weaviate that says it is ready
-    /// straight after: one that was not is asked again.
+    /// Whether every copy of `class` holds an object under `id`.
     async fn held_by_all(&self, class: &Class, id: ObjectId) -> Result<bool> {
+        Ok(self.sought(class, id, false).await?.is_some())
+    }
+
+    /// The object under `id` as every copy of `class` has it. That there
+    /// is none is believed only of a Weaviate that says it is ready
+    /// straight after: one that was not is asked again.
+    async fn sought(&self, class: &Class, id: ObjectId, vectors: bool) -> Result<Option<Object>> {
         let began = Instant::now();
         loop {
-            if self.object(class, id, false, Asked::All).await?.is_some() {
-                return Ok(true);
+            if let Some(object) = self.object(class, id, vectors, Asked::All).await? {
+                return Ok(Some(object));
             }
             if self.ready().await? {
-                return Ok(false);
+                return Ok(None);
             }
             if began.elapsed() > self.patience {
                 bail!(
@@ -4003,6 +4440,28 @@ mod tests {
             document_prefix: None,
             properties: vec![],
         }
+    }
+
+    #[test]
+    fn a_run_stopped_by_a_node_out_of_reach_says_how_to_go_on() {
+        let options = Options::new("kept.json".into());
+        let said = |status: u16| {
+            let error = vellev_client::Error::Status {
+                status: reqwest::StatusCode::from_u16(status).unwrap(),
+                body: "gateway".into(),
+            };
+            format!("{:#}", stalled(error.into(), &options))
+        };
+        assert!(said(502).contains("kept.json"), "{}", said(502));
+        assert!(!said(404).contains("kept.json"), "{}", said(404));
+    }
+
+    #[test]
+    fn a_node_is_given_some_time_to_take_a_write() {
+        let mut options = Options::new("kept.json".into());
+        assert!(options.check().is_ok());
+        options.stall = Duration::ZERO;
+        assert!(options.check().is_err());
     }
 
     #[test]
@@ -4228,6 +4687,7 @@ mod tests {
                 census: false,
                 finalised: false,
             },
+            runs: Vec::new(),
         }
     }
 
@@ -6194,7 +6654,8 @@ mod tests {
                 "adopting",
                 "finalised",
                 "version",
-                "census"
+                "census",
+                "run"
             ]
         );
     }

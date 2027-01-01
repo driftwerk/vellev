@@ -119,6 +119,18 @@ impl Cluster {
         served
     }
 
+    /// As [`Self::serve_embedding_through`], with its settings as `adjusted`
+    /// makes them.
+    pub async fn serve_embedding_adjusted(
+        &self,
+        urls: &[String],
+        adjusted: impl FnOnce(Settings) -> Settings,
+    ) -> Served {
+        let served = self.unstarted_with(urls, None, &[], adjusted).await;
+        served.app.start(served.node.clone());
+        served
+    }
+
     /// As [`Self::serve_embedding_through`], with the bearer token this
     /// node sends the endpoint at `url`.
     pub async fn serve_embedding_keyed(&self, url: &str, key: &str) -> Served {
@@ -136,6 +148,16 @@ impl Cluster {
         url: &str,
         embedding: vellev_embed::Settings,
     ) -> Served {
+        self.serve_embedding_made(url, embedding, |app| app).await
+    }
+
+    /// As [`Self::serve_embedding_with`], its app as `made` makes it.
+    pub async fn serve_embedding_made(
+        &self,
+        url: &str,
+        embedding: vellev_embed::Settings,
+        made: impl FnOnce(App) -> App,
+    ) -> Served {
         let served = self
             .unstarted_as(
                 &[url.to_string()],
@@ -143,7 +165,7 @@ impl Cluster {
                 &[],
                 embedding,
                 |settings| settings,
-                |app| app,
+                made,
             )
             .await;
         served.app.start(served.node.clone());
@@ -294,6 +316,14 @@ impl Cluster {
         served
     }
 
+    /// As [`Self::unstarted`], keeping marks of its database in the
+    /// cluster's store.
+    pub async fn unstarted_marking(&self) -> Served {
+        let marks = Some(self.blobs.clone());
+        self.unstarted_with(&[], None, &[], |settings| Settings { marks, ..settings })
+            .await
+    }
+
     /// A node that is listening but has not yet reached what it serves
     /// from.
     pub async fn unstarted(&self, urls: &[String], advertised: Option<&str>) -> Served {
@@ -301,7 +331,8 @@ impl Cluster {
             .await
     }
 
-    async fn unstarted_with(
+    /// As [`Self::unstarted`], of settings `adjusted`.
+    pub async fn unstarted_with(
         &self,
         urls: &[String],
         advertised: Option<&str>,

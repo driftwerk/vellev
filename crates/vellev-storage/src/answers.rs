@@ -17,8 +17,10 @@ use crate::coordinator::LogPosition;
 use crate::format::{Answer, Answered};
 
 /// How long a request is answered as it was: far longer than a client
-/// keeps trying one. The API's description of `x-vellev-request` and
-/// docs/compatibility.md say so too.
+/// goes between two tries of one, also one that waits out a node turning
+/// it away, and every try is answered from here before it can be turned
+/// away. The API's description of `x-vellev-request` and
+/// docs/compatibility.md say how long too.
 pub const KEPT_FOR: Duration = Duration::from_secs(15 * 60);
 
 /// The most requests kept, so that the window, which every manifest

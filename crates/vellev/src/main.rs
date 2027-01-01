@@ -112,6 +112,11 @@ enum BackupAction {
     /// Show what shipping the tenant's history is doing: how far it has
     /// got, and how long what waits has waited. Changes nothing.
     Status,
+    /// Start the tenant's shipping again after the coordinator's database
+    /// was restored to an earlier time and left it stalled. Read the runbook
+    /// first: what is wanted of the history the database lost is restored
+    /// before this, and clients fetch everything again after it.
+    ShippingRestart,
     /// Put the tenant back as it stood at a moment, a commit, a backup, or what was shipped.
     #[command(group(clap::ArgGroup::new("to").required(true)))]
     Restore {
@@ -176,7 +181,36 @@ enum Import {
         /// is named.
         #[arg(long = "class")]
         classes: Vec<String>,
+        /// How many seconds a request vellev turns away is asked again
+        /// before this stops.
+        #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..))]
+        stall_secs: u64,
     },
+}
+
+/// `run`, saying each minute in which it waited on vellev that it did, so
+/// that a long wait is not a silent one.
+async fn telling_of_waits<T>(
+    client: &vellev_client::Client,
+    run: impl std::future::Future<Output = T>,
+) -> T {
+    let mut run = std::pin::pin!(run);
+    let mut told = client.times_waited();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(60), run.as_mut()).await {
+            Ok(done) => return done,
+            Err(_) => {
+                let times = client.times_waited();
+                if times > told {
+                    eprintln!(
+                        "still waiting for vellev: tries in the last minute that it turned away, or that failed after it had: {}",
+                        times - told
+                    );
+                    told = times;
+                }
+            }
+        }
+    }
 }
 
 /// What `import weaviate` exits with when Weaviate was written to behind
@@ -270,6 +304,11 @@ struct ImportWeaviate {
     /// again before the run stops: as long as a restart of it may take.
     #[arg(long, default_value_t = 600)]
     patience_secs: u64,
+    /// How many seconds one request vellev turns away, as a node short of
+    /// memory does, is asked again before the run stops. The run goes on
+    /// for as long as anything is accepted.
+    #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..))]
+    stall_secs: u64,
     /// Say that nothing but an import has written, at any time since
     /// before this release first ran against them, to the collections it
     /// found without a ledger, such as those an earlier release imported.
@@ -445,12 +484,19 @@ async fn main() -> Result<ExitCode> {
                 let _ = starting.await;
             };
             vellev::server::serve(listener, app.clone(), stop, hurry, settled).await?;
+            // A database restored or renewed under the node: what it has
+            // loaded is from a history that is gone, so nothing more of it
+            // is run (DW-997).
+            if app.started().is_some_and(|node| node.ending().is_some()) {
+                std::process::exit(1);
+            }
             if let Some(measuring) = measuring {
                 measuring.abort();
             }
             // Uploads cut off by the stop are aborted on tasks of their
             // own, which a process that exits now would never run.
             let aborting = vellev_storage::blobs::Aborts::process();
+            let began = std::time::Instant::now();
             let left = tokio::select! {
                 left = aborting.finished(drain) => left,
                 () = asked(asked_to_stop, 2) => aborting.pending(),
@@ -464,7 +510,8 @@ async fn main() -> Result<ExitCode> {
                      the bucket's rule for incomplete uploads removes their parts"
                 ),
             }
-            tracing::info!("vellev stopped");
+            // How long the uploads' aborts were waited for.
+            tracing::info!(aborts = ?began.elapsed(), "vellev stopped");
             Ok(ExitCode::SUCCESS)
         }
         Command::Coordinator(CoordinatorAction::RenewEra { database_url }) => {
@@ -502,6 +549,9 @@ async fn main() -> Result<ExitCode> {
                 BackupAction::List => serde_json::to_value(tenant.backups().await?)?,
                 BackupAction::Points => serde_json::to_value(tenant.restore_points().await?)?,
                 BackupAction::Status => serde_json::to_value(tenant.backup_status().await?)?,
+                BackupAction::ShippingRestart => {
+                    serde_json::to_value(tenant.restart_shipping().await?)?
+                }
                 BackupAction::Restore {
                     at,
                     position,
@@ -564,6 +614,7 @@ async fn main() -> Result<ExitCode> {
                 max_delete_fraction,
                 confirm_secs,
                 patience_secs,
+                stall_secs,
                 sole_writer,
                 delete_unknown,
                 other_writers,
@@ -617,6 +668,7 @@ async fn main() -> Result<ExitCode> {
                 deletes,
                 confirm: Duration::from_secs(confirm_secs),
                 patience: Duration::from_secs(patience_secs),
+                stall: Duration::from_secs(stall_secs),
                 sole_writer,
                 delete_unknown,
                 other_writers,
@@ -625,8 +677,9 @@ async fn main() -> Result<ExitCode> {
                 mode,
                 ..vellev::import::Options::new(state)
             };
-            let report =
-                vellev::import::weaviate(&source, &client.tenant(&tenant), &options).await?;
+            let tenant = client.tenant(&tenant);
+            let run = vellev::import::weaviate(&source, &tenant, &options);
+            let report = telling_of_waits(&client, run).await?;
             for (class, copied) in &report.classes {
                 for warning in &copied.warnings {
                     eprintln!("{class}: {warning}");
@@ -688,9 +741,16 @@ async fn main() -> Result<ExitCode> {
             key,
             tenant,
             classes,
+            stall_secs,
         }) => {
             let client = vellev_client::Client::connect(&[&to], &key, Default::default())?;
-            let ended = vellev::import::finalise(&client.tenant(&tenant), &classes).await?;
+            let patient = client
+                .tenant(&tenant)
+                .patient(Duration::from_secs(stall_secs));
+            let run = vellev::import::finalise(&patient, &classes);
+            let ended = telling_of_waits(&client, run)
+                .await
+                .wrap_err("ending the import stopped; what was ended stays ended")?;
             println!("{}", serde_json::to_string_pretty(&ended)?);
             Ok(ExitCode::SUCCESS)
         }
@@ -714,9 +774,9 @@ async fn start(mut config: Config, store: ObjectBlobs, app: App, port: u16) {
     loop {
         match config.node(store.clone(), port).await {
             Ok(node) => {
-                app.start(Arc::new(node));
                 // The pool has what it needs of it from here on.
                 config.database_url.zeroize();
+                vellev::server::start_once_sound(&app, Arc::new(node)).await;
                 tracing::info!("vellev ready");
                 return;
             }

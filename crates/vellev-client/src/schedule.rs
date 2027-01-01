@@ -25,15 +25,19 @@
 //!    the same longest wait: the other addresses are asked meanwhile, and
 //!    the wait that comes before any is asked a second time is no shorter
 //!    than the one it gave.
-//! 5. The request is given up when its tries are spent.
+//! 5. The request is given up when its tries are spent. A caller may set
+//!    a time to wait out an address that turns the request away: within
+//!    it no failure that may pass spends a try, and once it is up the
+//!    next turning away ends the request. Rule 3 counts the tries
+//!    of a request that is not being waited for so.
 //! 6. An answer that is less than another address might give ends all of
 //!    the above. Each address not yet asked for this request is asked
 //!    once, at once, whatever the others answer, and nothing more is sent:
 //!    the answer in hand is not kept back for a better one that may never
 //!    come. A client of one address sends nothing more at all.
 //!
-//! So a request is sent at most as many times as it has tries and one
-//! less than there are addresses.
+//! So a request that is not being waited for as in rule 5 is sent at most
+//! as many times as it has tries and one less than there are addresses.
 //!
 //! A write a node says it cannot do is outside these rules from then on:
 //! each address not yet sent it is sent it once, at once, and no other.
@@ -58,6 +62,9 @@ pub(crate) enum Tried {
     /// The address turned it away for asking too much, to be asked again
     /// after this long.
     TurnedAway(Duration),
+    /// As [`Self::TurnedAway`], of a request whose caller waits for room:
+    /// it spends no try.
+    ToldToWait(Duration),
     /// The address cannot do it as it is set up; another may.
     NotByThisAddress,
     /// The address does not serve the tenant, and never will in this
@@ -124,6 +131,11 @@ impl Schedule {
         }
     }
 
+    /// Give back the try the next failure spends.
+    pub fn spare(&mut self) {
+        self.tries_left = self.tries_left.saturating_add(1);
+    }
+
     /// An address not yet sent this request, marked as sent it now, for
     /// a write that is to be asked of each once and no more.
     pub fn unasked(&mut self) -> Option<usize> {
@@ -159,6 +171,7 @@ impl Schedule {
                 }
                 self.unable.contains(&false)
             }
+            Tried::ToldToWait(_) => true,
             Tried::MayPass | Tried::Busy(_) | Tried::TurnedAway(_) | Tried::Less => false,
         };
         if !free {
@@ -168,7 +181,9 @@ impl Schedule {
             }
         }
         let (address, least) = match tried {
-            Tried::TurnedAway(wait) => (self.address, wait.min(LONGEST_TURNED_AWAY)),
+            Tried::TurnedAway(wait) | Tried::ToldToWait(wait) => {
+                (self.address, wait.min(LONGEST_TURNED_AWAY))
+            }
             Tried::Busy(wait) => {
                 self.told_to_wait = self.told_to_wait.max(wait.min(LONGEST_TURNED_AWAY));
                 (self.following(), Duration::ZERO)
@@ -251,6 +266,30 @@ mod tests {
     const UNABLE: &[Option<Tried>] = &[Some(Tried::NotByThisAddress)];
     const DONE: &[Option<Tried>] = &[None];
     const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn waiting_out_an_address_that_turns_a_request_away_spends_no_try() {
+        let mut schedule = Schedule::new(2, 0, 2, BACKOFF);
+        for wait in [1_000, 1_000, 1_000] {
+            assert_eq!(
+                schedule.after(Tried::ToldToWait(MS(wait))),
+                Next::Ask {
+                    address: 0,
+                    after: MS(wait)
+                }
+            );
+        }
+        schedule.spare();
+        assert_eq!(
+            schedule.after(Tried::MayPass),
+            Next::Ask {
+                address: 1,
+                after: NONE
+            }
+        );
+        assert!(matches!(schedule.after(Tried::MayPass), Next::Ask { .. }));
+        assert_eq!(schedule.after(Tried::MayPass), Next::GiveUp);
+    }
 
     #[test]
     fn every_address_is_asked_before_any_wait_and_each_failure_that_may_pass_spends_a_try() {
@@ -506,6 +545,8 @@ mod tests {
             Tried::TurnedAway(MS(30)),
             Tried::TurnedAway(MS(10_000)),
             Tried::TurnedAway(MS(120_000)),
+            // Not `ToldToWait`, which ends nothing by itself: it has
+            // a test of its own.
         ];
         const ANSWERS: u32 = 6;
         let mut checked = 0;

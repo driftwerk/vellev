@@ -1693,6 +1693,9 @@ impl Held for Claimed {
     async fn held(&self) -> vellev_storage::Result<bool> {
         Ok(true)
     }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
     fn still(&self) -> bool {
         true
     }
@@ -2648,4 +2651,29 @@ async fn a_let_go_s_flush_is_counted_while_it_builds() {
         .unwrap()
         .unwrap();
     assert_eq!(builds.flush_build_bytes(), 0);
+}
+
+/// DW-1171: a clean that gives way does so to a merge waiting to commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clean_gives_way_to_a_merge_at_its_commit() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let (gate, merging) = at_its_gate(&writer).await;
+    let lock = writer.building_when_free().await;
+    // The lock is queued for in turn: the clean first, which one poll puts
+    // there, then the merge.
+    let mut cleaning = Box::pin(writer.clean_yielding(Duration::ZERO, &|| false));
+    assert!(futures::poll!(&mut cleaning).is_pending());
+    gate.release.notify_one();
+    until(60, "the merge never came for the lock", || {
+        writer.waiting_for_building() == 1
+    })
+    .await;
+    drop(lock);
+    let cleaned = within(60, "the clean never ended", cleaning).await;
+    assert_eq!(cleaned.unwrap(), 0);
+    assert!(writer.clean_unfinished(), "the clean did not give way");
+    let merged = within(60, "the merge never ended", merging).await;
+    assert!(merged.unwrap().unwrap().is_some());
 }

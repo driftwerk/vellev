@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicU16;
 use common::*;
 use vellev_storage::backups::{Backup, Backups, Held, Owner, Retention, Tier};
 use vellev_storage::coordinator::{Clock, Restore};
+use vellev_storage::format::DEFAULT_MAX_FORMAT;
 use vellev_storage::{Batch, Embedded, Merging};
 
 /// What every object of the collection left out holds, to be looked for.
@@ -20,6 +21,9 @@ struct Holding;
 #[async_trait]
 impl Held for Holding {
     async fn held(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
         Ok(true)
     }
     fn still(&self) -> bool {
@@ -132,6 +136,16 @@ fn assert_holds_nothing_left_out(files: &BTreeMap<String, Bytes>) {
 
 /// Put `cluster`'s partition back as `backup` took it.
 async fn restore(backups: &Backups, backup: &Backup, cluster: &Cluster, writer: &Writer) {
+    restored(backups, backup, cluster, writer).await.unwrap();
+}
+
+/// As [`restore`], saying how it went.
+async fn restored(
+    backups: &Backups,
+    backup: &Backup,
+    cluster: &Cluster,
+    writer: &Writer,
+) -> vellev_storage::Result<LogPosition> {
     let source: Arc<dyn Blobs> = Arc::new(backups.source(backup).unwrap());
     let taken = &backup.partitions[0];
     let asked = Restore {
@@ -143,9 +157,8 @@ async fn restore(backups: &Backups, backup: &Backup, cluster: &Cluster, writer: 
     let head = taken.head.clone().map(ManifestRef);
     let ready = writer
         .restore_from(source, head.as_ref(), asked, None, &Holding)
-        .await
-        .unwrap();
-    ready.commit().await.unwrap();
+        .await?;
+    ready.commit().await
 }
 
 async fn assert_restored(cluster: &Cluster) {
@@ -166,7 +179,9 @@ async fn a_collection_left_out_is_absent_after_a_restore() {
     let backup = take(&backups, &cluster).await;
     assert_eq!(backup.left_out, [name("code")]);
     assert_eq!(backup.version, 2);
-    assert_holds_nothing_left_out(&kept(&store).await);
+    let files = kept(&store).await;
+    assert_holds_nothing_left_out(&files);
+    assert_encoded_as_whole(&files);
     // The primary holds it as before.
     cluster.open().await.partition().read(|state| {
         assert_eq!(n_of(state, "code", 2), Some(2));
@@ -336,6 +351,7 @@ async fn the_kept_collections_index_still_serves_after_a_restore() {
     let backup = take(&backups, &cluster).await;
     let files = kept(&store).await;
     assert_holds_nothing_left_out(&files);
+    assert_encoded_as_whole(&files);
     let indexed: Vec<usize> = files
         .iter()
         .filter(|(key, _)| key.contains("/index/"))
@@ -394,26 +410,31 @@ async fn a_backup_after_a_restore_holds_nothing_left_out() {
     assert_holds_nothing_left_out(&kept(&store).await);
 }
 
-/// An index that cannot be read is passed over, as a load passes over it.
-#[tokio::test]
-async fn an_index_that_cannot_be_read_does_not_fail_the_backup() {
-    const ROWS: u32 = 4_100;
-    let cluster = Cluster::new().await;
-    let writer = writer(&cluster).await.merging_with(Merging {
+/// How many notes [`indexed`] writes: enough for an index of their own.
+const INDEXED: u32 = 4_100;
+
+/// Notes, and one object of the collection `creates_code` makes, in one
+/// segment that has an index file.
+async fn indexed(writer: Writer, creates_code: Mutation) -> Writer {
+    let writer = writer.merging_with(Merging {
         clustered_above: 4_000,
         ..Merging::default()
     });
     writer
-        .commit(vec![create("notes"), left_out("code"), code(1)])
+        .commit(vec![create("notes"), creates_code, code(1)])
         .await
         .unwrap();
-    for from in (0..ROWS).step_by(500) {
-        let batch = (from..ROWS.min(from + 500))
+    for from in (0..INDEXED).step_by(500) {
+        let batch = (from..INDEXED.min(from + 500))
             .map(|n| row("notes", n))
             .collect();
         writer.commit(batch).await.unwrap();
     }
     writer.flush().await.unwrap();
+    writer
+}
+
+async fn damage_the_index(cluster: &Cluster) {
     let index = cluster.blobs.list("").await.unwrap();
     let index = index.into_iter().find(|f| f.key.contains("/index/"));
     cluster
@@ -421,12 +442,21 @@ async fn an_index_that_cannot_be_read_does_not_fail_the_backup() {
         .put(&index.unwrap().key, Bytes::from_static(b"not a frame"))
         .await
         .unwrap();
+}
+
+/// An index that cannot be read is passed over, as a load passes over it.
+#[tokio::test]
+async fn an_index_that_cannot_be_read_does_not_fail_the_backup() {
+    let cluster = Cluster::new().await;
+    let writer = writer(&cluster).await;
+    let writer = indexed(writer, left_out("code")).await;
+    damage_the_index(&cluster).await;
     let store = memory();
     let backups = Backups::new(store.clone());
     let backup = take(&backups, &cluster).await;
     restore(&backups, &backup, &cluster, &writer).await;
     cluster.open().await.partition().read(|state| {
-        assert_eq!(state.rows(), ROWS as usize);
+        assert_eq!(state.rows(), INDEXED as usize);
     });
 }
 
@@ -448,6 +478,53 @@ async fn choosing(
         .await?
         .expect("a partition that committed is backed up");
     backups.complete(copied, &Holding).await
+}
+
+/// VEL-85: a segment written in format 1 restores into a cluster that
+/// writes format 1, though the cluster backed up has since moved to a newer
+/// format, and whether or not its index could be read when it was backed up.
+#[tokio::test]
+async fn a_damaged_index_does_not_stop_a_restore_where_format_1_is_written() {
+    let source = Cluster::new().await;
+    let writes = Arc::new(AtomicU16::new(DEFAULT_MAX_FORMAT));
+    let writer = source.writer().await.writing_format(writes.clone());
+    let writer = indexed(writer, create("code")).await;
+    writes.store(format::FORMAT_VERSION, Ordering::SeqCst);
+    writer.commit(vec![row("notes", INDEXED)]).await.unwrap();
+
+    for damaged in [false, true] {
+        if damaged {
+            damage_the_index(&source).await;
+        }
+        // A store of its own: a copy already kept is not made again.
+        let store = memory();
+        let backups = Backups::new(store.clone());
+        let backup = choosing(&backups, &source, &[("code", false)])
+            .await
+            .unwrap();
+        let target = Cluster::new().await;
+        let writer = target.writer().await;
+
+        let outcome = restored(&backups, &backup, &target, &writer).await;
+
+        assert!(outcome.is_ok(), "damaged: {damaged}: {outcome:?}");
+        target.open().await.partition().read(|state| {
+            assert!(state.collection(&name("code")).is_none());
+            assert_eq!(state.count(&name("notes")), INDEXED as usize + 1);
+        });
+        let files = kept(&store).await;
+        let mut indexes = files.iter().filter(|(key, _)| key.contains("/index/"));
+        let (key, index) = indexes.next().expect("an index file is kept");
+        let index: SegmentIndex = format::decode(key, Kind::Index, index).unwrap();
+        assert_eq!(index.vectors.is_empty(), damaged);
+        let listed = target.blobs.list("").await.unwrap();
+        assert!(listed.iter().any(|file| file.key.contains("/index/")));
+        for listed in listed {
+            let frame = target.blobs.get(&listed.key).await.unwrap();
+            let stamp = u16::from_le_bytes([frame[5], frame[6]]);
+            assert_eq!(stamp, DEFAULT_MAX_FORMAT, "{}", listed.key);
+        }
+    }
 }
 
 #[tokio::test]
@@ -559,7 +636,10 @@ async fn a_partial_backup_does_not_have_the_last_whole_one_pruned() {
         .await
         .unwrap();
     let owner = owner(&cluster).await;
-    backups.prune(&owner, 35 * DAY, &Holding).await.unwrap();
+    backups
+        .prune(&cleaned(), &owner, 35 * DAY, &Holding)
+        .await
+        .unwrap();
     let listed = backups.list(&owner).await.unwrap();
     assert!(listed.iter().any(|b| b.id == whole.id), "{listed:?}");
 }
@@ -582,7 +662,107 @@ async fn a_partial_backup_takes_no_whole_ones_place_in_a_tier() {
         every: DAY,
     }]);
     let owner = owner(&cluster).await;
-    backups.prune(&owner, tiers, &Holding).await.unwrap();
+    backups
+        .prune(&cleaned(), &owner, tiers, &Holding)
+        .await
+        .unwrap();
     let listed = backups.list(&owner).await.unwrap();
     assert!(listed.iter().any(|b| b.id == taken[0].id), "{listed:?}");
+}
+
+/// A copy made a piece at a time is, byte for byte, what encoding the whole
+/// of it makes: what a copy made before was, and so what one made again is.
+fn assert_encoded_as_whole(files: &BTreeMap<String, Bytes>) {
+    fn again<T: serde::Serialize + serde::de::DeserializeOwned>(
+        kind: Kind,
+        key: &str,
+        file: &Bytes,
+    ) {
+        let value: T = format::decode(key, kind, file).unwrap();
+        let version = u16::from_le_bytes([file[5], file[6]]);
+        let whole = format::encode_as(kind, version, &value).unwrap();
+        assert!(whole == *file, "{key} is not as it would be encoded whole");
+    }
+    for (key, file) in files {
+        if key.contains("/segment/") {
+            again::<SegmentFile>(Kind::Segment, key, file);
+        } else if key.contains("/index/") {
+            again::<SegmentIndex>(Kind::Index, key, file);
+        } else if key.contains("/log/") {
+            again::<LogSegment>(Kind::Log, key, file);
+        }
+    }
+}
+
+/// A file found damaged as its copy is made fails the backup, and leaves no
+/// file under the copy's key.
+#[tokio::test]
+async fn a_damaged_segment_fails_the_backup_and_leaves_no_copy_of_it() {
+    let cluster = Cluster::new().await;
+    let writer = written(&cluster).await;
+    writer.flush().await.unwrap();
+    let files = cluster.blobs.list("").await.unwrap();
+    let segment = files.into_iter().find(|f| f.key.contains("/segment/"));
+    let segment = segment.unwrap().key;
+    let mut damaged = cluster.blobs.get(&segment).await.unwrap().to_vec();
+    *damaged.last_mut().unwrap() ^= 1;
+    cluster.blobs.put(&segment, damaged.into()).await.unwrap();
+
+    let store = memory();
+    let taken = Backups::new(store.clone())
+        .copy(
+            &cluster.blobs,
+            cluster.coordinator.as_ref(),
+            &owner(&cluster).await,
+            std::slice::from_ref(&cluster.key),
+            &Holding,
+        )
+        .await;
+    assert!(
+        matches!(taken, Err(StorageError::Corrupt { .. })),
+        "the damage is said"
+    );
+    let kept = kept(&store).await;
+    assert!(kept.keys().all(|key| !key.contains(&segment)), "{kept:?}");
+}
+
+/// A copy on local disk found damaged as a copy is made of it is passed
+/// over for the store's, and the backup is made.
+#[tokio::test]
+async fn a_damaged_copy_on_local_disk_is_read_from_the_store_instead() {
+    fn damage(dir: &std::path::Path) -> usize {
+        let mut damaged = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                damaged += damage(&path);
+                continue;
+            }
+            if !path.components().any(|part| part.as_os_str() == "segment") {
+                continue;
+            }
+            let mut file = std::fs::read(&path).unwrap();
+            if let Some(last) = file.last_mut() {
+                *last ^= 1;
+                std::fs::write(&path, file).unwrap();
+                damaged += 1;
+            }
+        }
+        damaged
+    }
+    let mut cluster = Cluster::new().await;
+    let cache = tempfile::tempdir().unwrap();
+    cluster.blobs = Arc::new(CachedBlobs::new(cluster.blobs.clone(), cache.path()));
+    let writer = written(&cluster).await;
+    writer.flush().await.unwrap();
+    assert!(damage(cache.path()) > 0, "there are copies on local disk");
+
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    let backup = take(&backups, &cluster).await;
+    let files = kept(&store).await;
+    assert_holds_nothing_left_out(&files);
+    assert_encoded_as_whole(&files);
+    restore(&backups, &backup, &cluster, &writer).await;
+    assert_restored(&cluster).await;
 }

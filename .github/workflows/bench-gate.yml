@@ -1,8 +1,8 @@
 name: Benchmark gate
 
-# The hard gate on pull requests (§8): vellev at its defaults on the
-# fixture's first 100,000 passages and on the whole 1M, against their own
-# truth. The nightly on 1M rows is the backstop.
+# The hard gate on pull requests and releases (§8): vellev at its defaults
+# on the fixture's first 100,000 passages and on the whole 1M, against their
+# own truth. The nightly on 1M rows is the backstop.
 #
 # It runs on every pull request, and each job's first step decides whether
 # the change needs it (scripts/bench-gate/needed.sh, its rule tested first);
@@ -12,10 +12,14 @@ name: Benchmark gate
 on:
   pull_request:
   workflow_dispatch:
+  # A release is held to it (publish.yml).
+  workflow_call:
 
+# Only a pull request's older runs are cancelled: any other run has a group of
+# its own, so that nothing cancels a release's gate.
 concurrency:
-  group: bench-gate-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: bench-gate-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -80,7 +84,7 @@ jobs:
           F="$RUNNER_TEMP/fixture"
           mkdir -p "$F/download" "$F/text" "$F/vectors" "$F/truth"
           cd "$F/download"
-          wanted="passages.jsonl.zst queries.jsonl warmup.jsonl vectors-queries.tar.zst vectors-passages-0.tar.zst truth-100000.jsonl.zst"
+          wanted="manifest.json passages.jsonl.zst queries.jsonl warmup.jsonl vectors-queries.tar.zst vectors-passages-0.tar.zst truth-100000.jsonl.zst"
           for asset in $wanted; do
             gh release download "$FIXTURE" --repo "$GITHUB_REPOSITORY" --pattern "$asset"
             grep "  $asset\$" "$GITHUB_WORKSPACE/scripts/bench-fixture/SHA256SUMS" >> wanted.sha256
@@ -88,6 +92,7 @@ jobs:
           sha256sum --check --strict wanted.sha256
           zstd -q -d --long=31 passages.jsonl.zst -o "$F/text/passages.jsonl"
           mv queries.jsonl warmup.jsonl "$F/text/"
+          mv manifest.json "$F/vectors/"
           for part in vectors-passages-0.tar.zst vectors-queries.tar.zst; do
             zstd -q -dc "$part" | tar -C "$F/vectors" -xf - --exclude='._*' --warning=no-unknown-keyword
           done
@@ -172,7 +177,7 @@ jobs:
           F="$RUNNER_TEMP/fixture"
           mkdir -p "$F/download" "$F/text" "$F/vectors" "$F/truth"
           cd "$F/download"
-          wanted="passages.jsonl.zst queries.jsonl warmup.jsonl vectors-queries.tar.zst vectors-passages-0.tar.zst vectors-passages-1.tar.zst vectors-passages-2.tar.zst truth.jsonl.zst"
+          wanted="manifest.json passages.jsonl.zst queries.jsonl warmup.jsonl vectors-queries.tar.zst vectors-passages-0.tar.zst vectors-passages-1.tar.zst vectors-passages-2.tar.zst truth.jsonl.zst"
           for asset in $wanted; do
             gh release download "$FIXTURE" --repo "$GITHUB_REPOSITORY" --pattern "$asset"
             grep "  $asset\$" "$GITHUB_WORKSPACE/scripts/bench-fixture/SHA256SUMS" >> wanted.sha256
@@ -181,6 +186,7 @@ jobs:
           sha256sum --check --strict wanted.sha256
           zstd -q -d --long=31 passages.jsonl.zst -o "$F/text/passages.jsonl"
           mv queries.jsonl warmup.jsonl "$F/text/"
+          mv manifest.json "$F/vectors/"
           for part in vectors-*.tar.zst; do
             zstd -q -dc "$part" | tar -C "$F/vectors" -xf - --exclude='._*' --warning=no-unknown-keyword
             rm "$part"
