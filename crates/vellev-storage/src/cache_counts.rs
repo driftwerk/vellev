@@ -57,11 +57,9 @@ impl CacheCounts {
     }
 
     pub(crate) fn copy_failed(&self) {
-        self.copies_failed.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn vector_held(&self) {
-        self.vectors_held.fetch_add(1, Ordering::Relaxed);
     }
 
     /// A wait for a turn that begins now, counted when what is returned
@@ -82,6 +80,6 @@ pub(crate) struct LoadingWait {
 
 impl Drop for LoadingWait {
     fn drop(&mut self) {
-        self.counts.loading_waits.observe(self.began.elapsed());
+        let _ = (self.counts, self.began);
     }
 }
