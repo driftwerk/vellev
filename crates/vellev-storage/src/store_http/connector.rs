@@ -171,13 +171,31 @@ impl HttpService for Routed {
         };
         let tenant = self.store.tenant(&request, list, bulk);
         let shipper = self.store.shipper;
-        // A read's time starts once it may be sent; anything else waits
-        // inside its bound, so that nothing is written later after its right
-        // was checked than the bound allows.
+        // A read's time starts once it may be sent, and its wait fails only
+        // when the share has stopped granting; anything else waits inside its
+        // bound, so that nothing is written later after its right was checked
+        // than the bound allows.
         let (permit, ends) = match read {
             true => {
-                let permit = side.share.take(tenant, shipper).await;
-                (permit, tokio::time::Instant::now() + self.store.within)
+                let asked = tokio::time::Instant::now();
+                let within = self.store.within;
+                let named = tenant.clone();
+                let permit = side
+                    .share
+                    .take_while_granting(tenant, shipper, within)
+                    .await;
+                // Of a kind the library does not retry.
+                let permit = permit.ok_or_else(|| {
+                    let stuck = io::Error::other(format!(
+                        "no read permit of {} was granted for {within:?}: tenant {named} waited \
+                         {:?}, with {} requests under way",
+                        side.share.size(),
+                        asked.elapsed(),
+                        side.share.held(),
+                    ));
+                    failed(HttpErrorKind::Unknown, stuck)
+                })?;
+                (permit, tokio::time::Instant::now() + within)
             }
             false => {
                 let ends = tokio::time::Instant::now() + self.store.within;

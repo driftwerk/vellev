@@ -233,6 +233,38 @@ async fn a_freed_permit_goes_to_the_tenant_holding_the_fewest() {
     assert_eq!(got, "b", "`a` came first and holds two; `b` holds none");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_wait_is_given_up_only_once_nothing_is_granted() {
+    let stuck = Duration::from_secs(10);
+    let share = Share::new(1, 0);
+    let mut held = share.take("a".to_string(), false).await;
+    // Behind `b`, `c` waits longer than `stuck` in a queue that moves.
+    let take = |tenant: &'static str| {
+        let share = share.clone();
+        async move {
+            share
+                .take_while_granting(tenant.to_string(), false, stuck)
+                .await
+        }
+    };
+    let first = tokio::spawn(take("b"));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let second = tokio::spawn(take("c"));
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    drop(held);
+    held = first.await.unwrap().expect("granted within `stuck`");
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    drop(held);
+    let second = second.await.unwrap();
+    assert!(
+        second.is_some(),
+        "a grant in the last `stuck` kept it waiting"
+    );
+    // Nothing is granted while `c` holds the one permit.
+    assert!(take("d").await.is_none());
+    assert_eq!(share.waiting(), 0, "the wait given up is gone");
+}
+
 #[tokio::test]
 async fn only_the_shipper_takes_a_kept_permit_and_it_takes_the_others_too() {
     let share = Share::new(1, 1);

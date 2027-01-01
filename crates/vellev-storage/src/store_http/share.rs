@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::sync::oneshot;
 
@@ -133,6 +134,30 @@ impl Share {
             self.grant(&mut state);
         }
         permit.await.expect("a share outlives those who wait in it")
+    }
+
+    /// As [`Self::take`], given up only once no permit at all has been
+    /// granted for `stuck`: a long queue that moves is waited out. `None`
+    /// once it has.
+    pub async fn take_while_granting(
+        self: &Arc<Self>,
+        tenant: String,
+        shipper: bool,
+        stuck: Duration,
+    ) -> Option<Permit> {
+        let mut granted = self.granted.load(Ordering::Relaxed);
+        let take = self.take(tenant, shipper);
+        tokio::pin!(take);
+        loop {
+            if let Ok(permit) = tokio::time::timeout(stuck, &mut take).await {
+                return Some(permit);
+            }
+            let now = self.granted.load(Ordering::Relaxed);
+            if now == granted {
+                return None;
+            }
+            granted = now;
+        }
     }
 
     /// Hand out every free permit that someone waiting may have.
