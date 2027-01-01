@@ -473,6 +473,13 @@ impl crate::Open {
         LetGo::Gone
     }
 
+    /// Whether a copy of `tenant` was let go for being ahead in the last
+    /// minute.
+    fn let_go_lately(&mut self, tenant: &TenantId, now: Instant) -> bool {
+        self.prune_reopened(now);
+        self.reopened.contains_key(tenant)
+    }
+
     /// What to wait on where no copy of `tenant` is open and none may be
     /// begun.
     fn no_copy_yet(&self, tenant: &TenantId) -> Option<watch::Receiver<()>> {
@@ -1303,6 +1310,12 @@ impl Inner {
                     // does (DW-1190). Below where the copy stood, it is let go
                     // and nothing is opened: the next read does.
                     Ok(CaughtUp::Behind(stood)) => {
+                        // One was let go in the last minute: none is now,
+                        // whatever a second reading says, so it is not asked
+                        // for. The next look is after it.
+                        if inner.opened().let_go_lately(&tenant, Instant::now()) {
+                            continue;
+                        }
                         let again = inner.coordinator.committed(&key(&tenant)).await;
                         let committed = match again {
                             Ok(Some(committed)) => committed,

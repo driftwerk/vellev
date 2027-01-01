@@ -1057,7 +1057,8 @@ async fn a_strong_read_is_not_answered_from_a_history_that_parted() {
 /// database. A strong read on it must not answer from the history that was
 /// taken back. This is the case in which the fault was read in the code,
 /// `advance_reusing` taking a committed state behind the copy as out of
-/// date: it is expected to fail until that is fixed.
+/// date. The copy is now let go and opened again from what the database
+/// says.
 #[tokio::test]
 async fn a_strong_read_on_a_copy_ahead_of_a_restored_database_is_not_answered_from_it() {
     let Some(database) = Database::new().await else {

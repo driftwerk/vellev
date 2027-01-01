@@ -69,8 +69,9 @@ to answer a listing before it starts. See `docs/runbook.md` and
 `docs/compatibility.md`.
 
 A node that kept a copy of a tenant for reads from before such a restore no
-longer answers a read that asks for the latest state, or for a position, from
-that copy once the database says the tenant is behind it (DW-1190). Before,
+longer answers a read that asks for the latest state, or for a position past
+what the copy has, from that copy once the database says the tenant is behind
+it (DW-1190). Before,
 the copy was taken for out of date and answered from, so a client could read
 rows the restore took back, with `renew-era` run or not. The copy is now let go
 and opened again from what the database says, and the read gets the restored
