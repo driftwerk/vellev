@@ -47,7 +47,9 @@
 //! cannot be told from a loss, and the point is refused as not shipped,
 //! "cleared or lost". A moment is told the same where the link just before
 //! the first above it is not there, so that an older commit is never given
-//! for it. The frame of a checkpoint that is gone stays `Missing`: nothing
+//! for it; but a break is settled first, in its own words, and only a moment
+//! that `unbroken` and the checks of every break let through is looked at
+//! for a hole. The frame of a checkpoint that is gone stays `Missing`: nothing
 //! clears one. `Latest` is not told this way, and reads no link more.
 //! Limits: a commit that was cleared with the very same time as the
 //! checkpoint below it cannot be seen, and is answered with that
@@ -267,11 +269,55 @@ async fn told_hole(
     }
     StorageError::NotShipped {
         reason: format!(
-            "{asked} cannot be restored from the history shipped: the history before \
-             position {} was cleared or lost",
+            "{asked} cannot be restored from the history shipped: it needs position {}, \
+             which was cleared or lost",
             p.0
         ),
     }
+}
+
+/// A moment that the halving settled on `reached`, with a commit between it
+/// and the next link that has no link (DW-668): the commit the next link says
+/// came just before it is the gap's `after` where a gap is declared, else the
+/// one it names, else its own position less one. If that is above `reached`
+/// and the moment is after `reached`'s commit, a commit at or before the
+/// moment may be the one that is gone, and the moment is told by [`told_hole`]
+/// and not answered with `reached`. A moment exactly at `reached`'s commit
+/// is left alone: nothing after it is at or before it.
+///
+/// Called by [`assemble`] after `unbroken` and the check of every break have
+/// let the moment through, and so no break lies between `reached` and the
+/// next link: a break whose `after` is at or above `reached` has refused the
+/// moment there, unless the moment is exactly `reached`'s own time. A declared
+/// gap at `reached` is `resolved`'s, and is not told here.
+async fn moment_hole(
+    store: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    positions: &[LogPosition],
+    reached: LogPosition,
+    moment: DateTime<Utc>,
+) -> Result<()> {
+    let from = positions.partition_point(|position| *position <= reached);
+    let Some(&next) = positions.get(from) else {
+        return Ok(());
+    };
+    let at = link_at(store, timeline, reached).await?.header.committed_at;
+    if at >= moment {
+        return Ok(());
+    }
+    let header = link_at(store, timeline, next).await?.header;
+    let previous = match (&header.gap, &header.before) {
+        (Some(gap), _) => gap.after,
+        (None, Some(before)) => before.position,
+        (None, None) => LogPosition(next.0.saturating_sub(1)),
+    };
+    if previous > reached && previous < next {
+        let missing = StorageError::Missing {
+            key: timeline.link(previous),
+        };
+        return Err(told_hole(store, timeline, positions, "that moment", previous, missing).await);
+    }
+    Ok(())
 }
 
 /// Resolve `point` among `positions`, which are not empty.
@@ -279,7 +325,6 @@ async fn resolved(
     store: &Arc<dyn Blobs>,
     timeline: &Timeline,
     positions: &[LogPosition],
-    breaks: &[Break],
     point: Point,
 ) -> Result<Vec<LogPosition>> {
     match point {
@@ -329,49 +374,14 @@ async fn resolved(
                     let reached = positions[low - 1];
                     if let Some(next) = positions.get(low) {
                         let at = link_at(store, timeline, reached).await?.header.committed_at;
-                        let header = link_at(store, timeline, *next).await?.header;
-                        // The commit that `next` says came just before it: where
-                        // a gap is declared, the one the gap follows, and else
-                        // the one it names, and else the one before its own
-                        // position (a run's base with nothing lost).
-                        let previous = match (&header.gap, &header.before) {
-                            (Some(gap), _) => gap.after,
-                            (None, Some(before)) => before.position,
-                            (None, None) => LogPosition(next.0.saturating_sub(1)),
-                        };
-                        if previous == reached {
-                            if let Some((first, last)) = header.gap.and_then(|gap| gap.lost(*next))
-                            {
-                                if first.0 == reached.0 + 1 && at < moment {
-                                    return Err(StorageError::NotShipped {
-                                        reason: format!(
-                                            "a commit at or before that moment may be among positions {} to {}, which were committed and lost",
-                                            first.0, last.0
-                                        ),
-                                    });
-                                }
-                            }
-                        } else if previous > reached && previous < *next && at < moment {
-                            // A commit between them has no link: cleared, or
-                            // lost. Not where a break lies between the two:
-                            // `unbroken`, and the checks after this, refuse
-                            // or answer that in a break's own words.
-                            let between = breaks
-                                .iter()
-                                .any(|found| found.after >= reached && found.before <= *next);
-                            if !between {
-                                let missing = StorageError::Missing {
-                                    key: timeline.link(previous),
-                                };
-                                return Err(told_hole(
-                                    store,
-                                    timeline,
-                                    positions,
-                                    "that moment",
-                                    previous,
-                                    missing,
-                                )
-                                .await);
+                        if let Some((first, last)) = lost_before(store, timeline, *next).await? {
+                            if first.0 == reached.0 + 1 && at < moment {
+                                return Err(StorageError::NotShipped {
+                                    reason: format!(
+                                        "a commit at or before that moment may be among positions {} to {}, which were committed and lost",
+                                        first.0, last.0
+                                    ),
+                                });
                             }
                         }
                     }
@@ -435,7 +445,7 @@ pub async fn assemble(
         Point::Position(wanted) => Some(format!("position {}", wanted.0)),
         Point::At(_) => Some("that moment".to_string()),
     };
-    for target in resolved(store, timeline, candidates, &breaks, point).await? {
+    for target in resolved(store, timeline, candidates, point).await? {
         if let Some(found) = breaks.iter().find(|found| found.has(target)) {
             return Err(found.refusal(&format!("position {}", target.0), &breaks, &positions));
         }
@@ -471,6 +481,8 @@ pub async fn assemble(
                     return Err(found.refusal("that moment", &breaks, &positions));
                 }
             }
+            // After the breaks have had the moment: see `moment_hole`.
+            moment_hole(store, timeline, &positions, target, moment).await?;
         }
         match assembled(
             store,

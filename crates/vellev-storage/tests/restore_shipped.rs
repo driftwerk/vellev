@@ -1166,6 +1166,38 @@ async fn a_moment_below_a_break_whose_after_has_no_link_is_refused() {
     );
 }
 
+/// A break is settled before a hole above a moment (DW-668). Positions 3 (the
+/// checkpoint), 4, 6 and 7 are shipped and 5 is gone, with a break after 5 and
+/// before 7. Dated 3 at :00, 4 at :10, 6 at :100 and 7 at :30, and asked for
+/// :40. The halving over 3, 4, 6, 7 (dated :00, :10, :100, :30): the middle is
+/// 6, at :100, after the moment, so the top is 6's place; then 4, at :10, is
+/// at or before it, so it settles above 4 and reaches 4, with 6 as the next
+/// link. `unbroken` does not refuse it: nothing is at 5, so no moment is known
+/// to be before the histories parted, but the first link at or above 7 is
+/// dated :30, and the moment is not before it. The check of the breaks does:
+/// 4 is at or below 5, and that link is at or before the moment, so the moment
+/// is in the lost history or the new, and it is refused in the break's words.
+/// The hole at 5, with the log at 4 below it, is not told as a lost file.
+#[tokio::test]
+async fn a_moment_a_break_refuses_is_not_told_as_a_hole_above_it() {
+    let (cluster, writer) = written().await;
+    writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    for (position, seconds) in [(3, 0), (4, 10), (6, 100), (7, 30)] {
+        dated(&backup, &timeline, position, ten_oclock(seconds)).await;
+    }
+    backup.delete(&timeline.link(LogPosition(5))).await.unwrap();
+    broken(&backup, &timeline, 5, 7).await;
+    let reason = told(
+        assemble(&backup, &timeline, Point::At(ten_oclock(40)))
+            .await
+            .unwrap_err(),
+    );
+    assert!(reason.contains("is not covered"), "{reason}");
+    assert!(!reason.contains("cleared or lost"), "{reason}");
+}
+
 /// A moment asked for while nothing is shipped from the break's `before` on
 /// is refused, and the refusal names no position that has no link (DW-1285).
 #[tokio::test]
