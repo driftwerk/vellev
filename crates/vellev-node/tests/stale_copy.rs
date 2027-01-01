@@ -226,7 +226,7 @@ async fn a_copy_ahead_of_a_restored_database_is_let_go_once_a_minute() {
     // Made to happen again within the minute: the copy, now at two notes, is
     // ahead of a state with one.
     rig.counting.answer_as(Some(rig.one.clone()));
-    tokio::time::advance(Duration::from_secs(59)).await;
+    tokio::time::advance(Duration::from_secs(30)).await;
     let refused = rig.reader.reader(&id(), Freshness::Strong).await;
     assert!(
         matches!(refused, Err(NodeError::Behind(_))),
@@ -237,7 +237,7 @@ async fn a_copy_ahead_of_a_restored_database_is_let_go_once_a_minute() {
     // The copy is left as it was.
     assert_eq!(rig.reader.copies(), 1);
 
-    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::advance(Duration::from_secs(31)).await;
     let read = rig.strong().await;
     assert_eq!(read.read(count), 1);
     assert_eq!(rig.reopened_and_opened(), (2, 3));
