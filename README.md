@@ -1837,6 +1837,12 @@ port never serves metrics. Unset, no metrics are served.
   each counted as at least 64 KiB.
 - `vellev_tenant_opens_total{kind}`: tenants opened as their `writer` or as
   a `copy` to read from.
+- `vellev_read_copy_reopened_total`: copies a node keeps for reads that it let
+  go because they were ahead of what the coordinator says is committed, as
+  after the coordinator's database was restored to an earlier time and
+  written on from there. The next read opens the copy afresh. At most one for
+  each tenant in a minute; a read that needs the committed state, within the
+  minute of one, is answered with a 503.
 - `vellev_reads_in_flight` and `vellev_reads_waiting`: reads holding a
   turn, and waiting for one, now.
 - `vellev_reads_in_flight_at_start`: a histogram with one observation for

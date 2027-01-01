@@ -3,9 +3,18 @@
 //! (DW-1190). Made from `Bounded`'s impl, so it passes on every method of
 //! the trait. A test can hold the next `committed_held` after it has read
 //! its answer (`hold_next_held`), to move a lease while a read waits.
+//!
+//! The answers of `committed` can also be scripted (DW-1190): `answer_as`
+//! has every one say the state it is given, as a coordinator restored to an
+//! earlier time does, and `script_committed` gives the next few calls a step
+//! each, to answer with an earlier state or to run something between two
+//! answers.
 
 #![allow(dead_code, unused_imports)]
 
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,6 +41,10 @@ pub struct Counting {
     holder: AtomicUsize,
     held: AtomicUsize,
     hold: Mutex<Option<Hold>>,
+    /// What every `committed` says while it is set.
+    restored: Mutex<Option<Committed>>,
+    /// What the next calls of `committed` do, one step each.
+    script: Mutex<VecDeque<Step>>,
 }
 
 /// A stop armed after the next `committed_held` has answered: the call
@@ -42,6 +55,30 @@ struct Hold {
     release: Arc<Notify>,
 }
 
+/// Something a test runs inside a call of `committed`.
+pub type Run = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+/// What one call of `committed` does.
+pub enum Step {
+    /// Say this, and ask nothing.
+    Say(Committed),
+    /// Run this first, then answer as a call with no step does.
+    Before(Run),
+    /// Answer as a call with no step does, then run this, then return the
+    /// answer: what it was answered with has by then been moved past.
+    After(Run),
+}
+
+impl std::fmt::Debug for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Step::Say(_) => "Say",
+            Step::Before(_) => "Before",
+            Step::After(_) => "After",
+        })
+    }
+}
+
 impl Counting {
     pub fn over(inner: Arc<dyn Coordinator>) -> Self {
         Self {
@@ -50,7 +87,20 @@ impl Counting {
             holder: AtomicUsize::new(0),
             held: AtomicUsize::new(0),
             hold: Mutex::new(None),
+            restored: Mutex::new(None),
+            script: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Have every `committed` say `state`, as a coordinator restored to an
+    /// earlier time does, or, with none, ask `inner` again.
+    pub fn answer_as(&self, state: Option<Committed>) {
+        *self.restored.lock().unwrap() = state;
+    }
+
+    /// Give the next calls of `committed` a step each, in this order.
+    pub fn script_committed(&self, steps: Vec<Step>) {
+        self.script.lock().unwrap().extend(steps);
     }
 
     /// Hold the next `committed_held` after it has read its answer, and
@@ -78,6 +128,16 @@ impl Counting {
     /// Calls of `committed_held` so far.
     pub fn held_calls(&self) -> usize {
         self.held.load(Ordering::SeqCst)
+    }
+
+    /// What a call of `committed` with no step answers: what `answer_as` was
+    /// given, or what `inner` says.
+    async fn answered(&self, key: &PartitionKey) -> Result<Option<Committed>> {
+        let restored = self.restored.lock().unwrap().clone();
+        match restored {
+            Some(state) => Ok(Some(state)),
+            None => self.inner.committed(key).await,
+        }
     }
 
     /// Every read of the committed state or the holder, however asked.
@@ -132,7 +192,20 @@ impl Coordinator for Counting {
 
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>> {
         self.committed.fetch_add(1, Ordering::SeqCst);
-        self.inner.committed(key).await
+        let step = self.script.lock().unwrap().pop_front();
+        match step {
+            None => self.answered(key).await,
+            Some(Step::Say(state)) => Ok(Some(state)),
+            Some(Step::Before(run)) => {
+                run().await;
+                self.answered(key).await
+            }
+            Some(Step::After(run)) => {
+                let said = self.answered(key).await;
+                run().await;
+                said
+            }
+        }
     }
 
     async fn committed_held(
