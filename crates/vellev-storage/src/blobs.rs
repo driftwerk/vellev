@@ -1272,6 +1272,16 @@ impl ObjectBlobs {
         }
     }
 
+    /// As [`Self::deleting_in_bulk`] with bulk delete off: one request a
+    /// key, and what is asked to be asked still asked before each, which a
+    /// capped client needs whether or not it deletes in bulk.
+    pub fn deleting_singly(self) -> Self {
+        Self {
+            bulk: Some(Arc::new(AtomicBool::new(false))),
+            ..self
+        }
+    }
+
     /// One request for all of `keys`. Any key refused fails the call.
     async fn delete_in_one(&self, keys: &[String]) -> Result<()> {
         let paths: Vec<_> = keys
@@ -1292,22 +1302,22 @@ impl ObjectBlobs {
                 store: "S3",
                 source: "the reply to a bulk delete could not be read".into(),
             })?;
-            let refused = replies
-                .iter()
-                .filter(|reply| !matches!(reply, Ok(_) | Err(object_store::Error::NotFound { .. })))
-                .count();
-            if refused > 0 {
+            let mut refused: Vec<_> = replies
+                .drain(..)
+                .filter_map(|reply| match reply {
+                    Ok(_) | Err(object_store::Error::NotFound { .. }) => None,
+                    Err(error) => Some(error),
+                })
+                .collect();
+            for error in &refused {
                 tracing::warn!(
-                    refused,
+                    refused = refused.len(),
                     of = keys.len(),
-                    "a bulk delete was refused for keys"
+                    %error,
+                    "a bulk delete was refused for a key"
                 );
             }
-            let first = replies.drain(..).find_map(|reply| match reply {
-                Ok(_) | Err(object_store::Error::NotFound { .. }) => None,
-                Err(error) => Some(error),
-            });
-            first.map_or(Ok(()), Err)
+            refused.pop().map_or(Ok(()), Err)
         };
         bounded(StoreOp::Delete, named, within, answered).await
     }

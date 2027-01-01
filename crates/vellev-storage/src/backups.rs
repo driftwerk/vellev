@@ -1224,7 +1224,7 @@ impl Backups {
             tracing::warn!(tenant = %home.tenant, "the backup records changed while they were pruned; nothing is pruned this pass");
             return Ok(0);
         }
-        self.delete(&home.tenant, &forgotten, held).await?;
+        self.forget_each(&home.tenant, &forgotten, held).await?;
         for key in &forgotten {
             memory.records.remove(key);
         }
@@ -1286,9 +1286,27 @@ impl Backups {
         Ok(gone.filter_map(|(key, gone)| gone.then_some(key)).collect())
     }
 
-    /// Delete `keys` of `tenant`'s backups, [`DELETED_AT_ONCE`] at a time
-    /// and together, each batch once `held` is renewed, and each key while
-    /// it still is.
+    /// Delete the records a prune forgets: one request a key, never a bulk
+    /// delete, whose reply may leave out a key it did not delete, and the
+    /// files those records list are deleted next (DW-1113). A batch of
+    /// [`DELETED_AT_ONCE`] once `held` is renewed, each key while it still
+    /// is.
+    async fn forget_each(&self, tenant: &TenantId, keys: &[String], held: &dyn Held) -> Result<()> {
+        for batch in keys.chunks(DELETED_AT_ONCE) {
+            if !held.held().await? {
+                return Err(StorageError::Unheld(tenant.clone()));
+            }
+            let deletes = batch.iter().map(|key| async move {
+                still(held, tenant)?;
+                self.store.delete(key).await
+            });
+            futures::future::try_join_all(deletes).await?;
+        }
+        Ok(())
+    }
+
+    /// Delete `keys` of `tenant`'s backups, [`DELETED_AT_ONCE`] at a time,
+    /// each batch as one call, once `held` is renewed and while it still is.
     async fn delete(&self, tenant: &TenantId, keys: &[String], held: &dyn Held) -> Result<()> {
         delete(self.store.as_ref(), tenant, keys, held).await
     }

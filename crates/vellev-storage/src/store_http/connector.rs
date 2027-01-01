@@ -110,7 +110,8 @@ impl StoreConnector {
 struct Timed {
     body: Incoming,
     ends: Pin<Box<tokio::time::Sleep>>,
-    permit: Option<Permit>,
+    /// Never read: dropping it is what gives the permit back.
+    _permit: Option<Permit>,
 }
 
 impl Body for Timed {
@@ -123,13 +124,13 @@ impl Body for Timed {
     ) -> Poll<Option<Result<Frame<Bytes>, HttpError>>> {
         if std::future::Future::poll(self.ends.as_mut(), cx).is_ready() {
             let late = io::Error::from(io::ErrorKind::TimedOut);
-            self.permit = None;
+            self._permit = None;
             return Poll::Ready(Some(Err(failed(HttpErrorKind::Timeout, late))));
         }
         let next = Pin::new(&mut self.body).poll_frame(cx);
         let ended = matches!(next, Poll::Ready(None | Some(Err(_))));
         if ended || self.body.is_end_stream() {
-            self.permit = None;
+            self._permit = None;
         }
         next.map(|frame| {
             frame.map(|frame| frame.map_err(|error| failed(HttpErrorKind::Interrupted, error)))
@@ -221,7 +222,11 @@ impl HttpService for Routed {
         Ok(response.map(|body| {
             let permit = Some(permit).filter(|_| !body.is_end_stream());
             let ends = Box::pin(tokio::time::sleep_until(ends));
-            HttpResponseBody::new(Timed { body, ends, permit })
+            HttpResponseBody::new(Timed {
+                body,
+                ends,
+                _permit: permit,
+            })
         }))
     }
 }

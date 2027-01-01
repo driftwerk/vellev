@@ -201,11 +201,16 @@ impl Pool {
             let refused = io::Error::other("given up unsent: the right to send it was lost");
             return Err(failed(HttpErrorKind::Unknown, refused));
         }
-        let response = conn
-            .sender
-            .send_request(request)
-            .await
-            .map_err(|error| failed(HttpErrorKind::Interrupted, error))?;
+        let sent = conn.sender.try_send_request(request).await;
+        let response = sent.map_err(|mut error| {
+            // Handed back whole, it never left: as on a connection the store
+            // had closed while it sat idle. The library tries such again.
+            let kind = match error.take_message() {
+                Some(_) => HttpErrorKind::Request,
+                None => HttpErrorKind::Interrupted,
+            };
+            failed(kind, error.into_error())
+        })?;
         self.put_back(conn);
         Ok(response)
     }

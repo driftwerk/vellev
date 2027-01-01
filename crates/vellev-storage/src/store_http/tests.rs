@@ -120,7 +120,7 @@ impl Stand {
         let unavailable = delete
             && self
                 .unavailable
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_less)
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, one_less)
                 .is_ok();
         let (status, body) = if unavailable {
             (503, String::new())
@@ -134,17 +134,33 @@ impl Stand {
                          <Message>no</Message></Error></DeleteResult>"
                     ),
                 ),
-                (None, None) => (200, "<DeleteResult></DeleteResult>".to_string()),
+                // The library reads no reply that names nothing.
+                (None, None) => (
+                    200,
+                    "<DeleteResult><Deleted><Key>k</Key></Deleted></DeleteResult>".to_string(),
+                ),
             }
         } else if line.starts_with("DELETE ") {
             (204, String::new())
+        } else if line.starts_with("GET ") && !line.contains("list-type=") {
+            // The library asks for a range, and takes nothing but one.
+            (206, "x".to_string())
         } else {
             (200, "x".to_string())
         };
+        let range = match status {
+            206 => "Content-Range: bytes 0-0/1\r\n",
+            _ => "",
+        };
+        let length = body.len();
+        // A HEAD's reply gives the length and no body.
+        let body = match line.starts_with("HEAD ") {
+            true => "",
+            false => body.as_str(),
+        };
         format!(
-            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nETag: \"1\"\r\n\
-             Last-Modified: Fri, 01 Jan 2027 00:00:00 GMT\r\n\r\n{body}",
-            body.len()
+            "HTTP/1.1 {status} X\r\nContent-Length: {length}\r\n{range}ETag: \"1\"\r\n\
+             Last-Modified: Fri, 01 Jan 2027 00:00:00 GMT\r\n\r\n{body}"
         )
     }
 }
@@ -528,7 +544,9 @@ async fn a_list_is_ranked_by_the_tenant_of_its_prefix() {
     assert!(stand.asked()[0].0.contains("list-type="));
 }
 
-#[tokio::test]
+// Threads, so that a take can be given up between the grant's look and its
+// send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn takes_given_up_as_they_are_granted_lose_no_permit() {
     let share = Share::new(2, 1);
     let takes = (0..2_000).map(|n| {
@@ -660,6 +678,32 @@ async fn a_shipper_s_put_goes_through_while_every_other_permit_is_held() {
         .await
         .expect("the kept permit served it")
         .unwrap();
+}
+
+/// With bulk delete off, the right is still asked as each delete is sent.
+#[tokio::test]
+async fn a_right_lost_while_a_delete_waits_sends_nothing_with_bulk_off() {
+    let stand = Arc::new(Stand::default());
+    let host = stand.clone().serve().await;
+    let (reads, other) = (side(1, 0), side(1, 0));
+    let blobs = store(&host, &reads, &other, false).deleting_singly();
+    let taken = other.share.take("b".to_string(), false).await;
+    let right = Arc::new(Right(AtomicBool::new(true), AtomicUsize::new(0)));
+    let deleting = {
+        let (blobs, right) = (blobs.clone(), right.clone());
+        tokio::spawn(async move {
+            let keys = keys(16);
+            blobs
+                .delete_many(&keys, &tenant(), Some(right.as_ref()))
+                .await
+        })
+    };
+    until(|| other.share.waiting() >= 1).await;
+    right.0.store(false, Ordering::SeqCst);
+    drop(taken);
+    let deleted = tokio::time::timeout(Duration::from_secs(60), deleting);
+    assert!(deleted.await.unwrap().unwrap().is_err());
+    assert_eq!((stand.bulk(), stand.singles()), (0, 0));
 }
 
 /// A right that says yes once.

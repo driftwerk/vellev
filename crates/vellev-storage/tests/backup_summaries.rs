@@ -34,7 +34,7 @@ impl Held for Always {
     }
 }
 
-/// Held for so many keys, and no more.
+/// Held by the clock so many times it is asked, and no more.
 struct Limited(AtomicUsize);
 
 #[async_trait]
@@ -586,11 +586,12 @@ async fn a_pass_that_loses_its_claim_and_the_next_delete_only_what_none_lists() 
     }
     let lost = kept
         .backups
-        .prune(&cleaned(), &kept.owner, LONG, &Limited(AtomicUsize::new(5)))
+        .prune(&cleaned(), &kept.owner, LONG, &Limited(AtomicUsize::new(1)))
         .await;
     assert!(matches!(lost, Err(StorageError::Unheld(_))), "{lost:?}");
+    // One batch of files went, and no more.
     let left = kept.store.inner.list(&kept.data()).await.unwrap().len();
-    assert!(left > 30, "{left} files left");
+    assert!(left > 20, "{left} files left");
 
     kept.prune(&kept.another(), LONG).await.unwrap();
     let left = kept.store.inner.list(&kept.data()).await.unwrap();
