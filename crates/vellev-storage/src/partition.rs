@@ -3365,6 +3365,7 @@ impl Writer {
             // unreadable as any other. A segment or its vectors damaged so
             // fail the restore whatever their stamp says.
             let stamp = read.as_deref().ok().and_then(crate::format::stamp);
+            self.copy_stamped(&index, stamp)?;
             match read.and_then(|frame| rekeyed_index(&index, &frame, &meta.key, &names.segment)) {
                 Ok(rekeyed) => {
                     self.copy_stamped(&index, stamp)?;
