@@ -252,9 +252,10 @@ async fn two_reads_that_find_a_copy_ahead_at_once_let_it_go_once() {
     assert_eq!(held.read(count), 4);
 
     rig.counting.answer_as(Some(rig.two.clone()));
+    let tenant = id();
     let (first, second) = tokio::join!(
-        rig.reader.reader(&id(), Freshness::Strong),
-        rig.reader.reader(&id(), Freshness::Strong),
+        rig.reader.reader(&tenant, Freshness::Strong),
+        rig.reader.reader(&tenant, Freshness::Strong),
     );
     let (first, second) = (first.unwrap(), second.unwrap());
     assert_eq!(first.read(count), 2);
