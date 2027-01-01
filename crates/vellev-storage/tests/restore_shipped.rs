@@ -1348,3 +1348,862 @@ async fn a_moment_before_the_oldest_link_is_refused_saying_so() {
         "{reason}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A history whose old logs were cleared (DW-668). Nothing clears logs today,
+// so these tests clear them as the planned clean-up would: the links of logs
+// below a start `S`, and the frames spilled beside them, and nothing else.
+// Every link of a checkpoint and every file stays. Where a test says what a
+// restore gave before the clean-up, that is the answer it must still give for
+// what the clean-up leaves whole.
+
+const NINE: [u8; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+const TEN: [u8; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+
+/// What a restore holds of `objects` when notes 1 to `count` were written.
+fn notes_to(count: usize, objects: &[u8]) -> Vec<Option<i64>> {
+    objects
+        .iter()
+        .map(|object| (usize::from(*object) <= count).then_some(i64::from(*object)))
+        .collect()
+}
+
+/// Letters that do not compress, as a title that makes a log's frame big.
+fn noise(seed: u64, length: usize) -> String {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from(b'a' + (state % 26) as u8)
+        })
+        .collect()
+}
+
+/// Note `object`, with a title of 4,000 letters when `fat`, so that the frame
+/// of its log is above a part of 1,000 bytes and is spilled beside its link.
+fn note_of(object: u8, fat: bool) -> Mutation {
+    let Mutation::Upsert {
+        collection,
+        id,
+        mut properties,
+        vector,
+        only_if_version,
+    } = upsert("notes", object, i64::from(object))
+    else {
+        unreachable!("an upsert")
+    };
+    if fat {
+        properties.insert("title".into(), json!(noise(u64::from(object), 4000)));
+    }
+    Mutation::Upsert {
+        collection,
+        id,
+        properties,
+        vector,
+        only_if_version,
+    }
+}
+
+/// Ten seconds on, and then a commit of note `object`.
+async fn write_note(cluster: &Cluster, writer: &Writer, object: u8, fat: bool) {
+    cluster.clock.advance(Duration::from_secs(10));
+    writer.commit(vec![note_of(object, fat)]).await.unwrap();
+}
+
+/// Ten seconds on, and then a checkpoint.
+async fn checkpoint(cluster: &Cluster, writer: &Writer) -> LogPosition {
+    cluster.clock.advance(Duration::from_secs(10));
+    writer.flush().await.unwrap()
+}
+
+/// How many notes are held at each position of [`checkpointed`].
+const NOTES_A: [usize; 13] = [0, 1, 2, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9];
+
+fn notes_a(position: u64) -> usize {
+    NOTES_A[position as usize]
+}
+
+/// A partition of three checkpoints, each ten seconds after the commit before
+/// it: 1 makes the collection and writes note 1, 2 writes note 2, 3 is a
+/// checkpoint; 4 and 5 write notes 3 and 4, 6 is a checkpoint; 7 to 9 write
+/// notes 5 to 7, 10 is a checkpoint; 11 and 12 write notes 8 and 9.
+async fn checkpointed(fat: bool) -> (Cluster, Writer) {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer
+        .commit(vec![create("notes"), note_of(1, fat)])
+        .await
+        .unwrap();
+    write_note(&cluster, &writer, 2, fat).await;
+    assert_eq!(checkpoint(&cluster, &writer).await, LogPosition(3));
+    for object in [3, 4] {
+        write_note(&cluster, &writer, object, fat).await;
+    }
+    assert_eq!(checkpoint(&cluster, &writer).await, LogPosition(6));
+    for object in [5, 6, 7] {
+        write_note(&cluster, &writer, object, fat).await;
+    }
+    assert_eq!(checkpoint(&cluster, &writer).await, LogPosition(10));
+    for object in [8, 9] {
+        write_note(&cluster, &writer, object, fat).await;
+    }
+    assert_eq!(cluster.committed().await.log_position, LogPosition(12));
+    (cluster, writer)
+}
+
+/// A checkpoint built while two commits went on, which it replays: flushing
+/// is held at its segment until `during` are committed.
+async fn flushed_while_writing(
+    cluster: &Cluster,
+    paused: &Paused,
+    stored: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+    writer: &Arc<Writer>,
+    during: [u8; 2],
+) -> LogPosition {
+    cluster.clock.advance(Duration::from_secs(10));
+    paused.armed.store(true, Ordering::SeqCst);
+    let flushing = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.flush().await }
+    });
+    loop {
+        match stored.recv().await {
+            Some("stored") => break,
+            Some(_) => {}
+            None => panic!("the flush never stored its segment"),
+        }
+    }
+    paused.armed.store(false, Ordering::SeqCst);
+    for object in during {
+        write_note(cluster, writer, object, false).await;
+    }
+    paused.release.notify_one();
+    flushing.await.unwrap().unwrap()
+}
+
+/// How many notes are held at each position of [`replaying`].
+const NOTES_B: [usize; 14] = [0, 1, 2, 2, 3, 4, 5, 5, 6, 7, 8, 9, 9, 10];
+
+/// A partition whose checkpoints at 7 and 12 replay logs, as a checkpoint
+/// built while commits go on does: 1 makes the collection and writes note 1,
+/// 2 writes note 2, 3 is a checkpoint, 4 writes note 3; the checkpoint at 7 was
+/// built from 4 while 5 and 6 (notes 4 and 5) were committed, and replays
+/// them; 8 and 9 write notes 6 and 7; the checkpoint at 12 was built from 9
+/// while 10 and 11 (notes 8 and 9) were committed, and replays them; 13 writes
+/// note 10. The receiver of the store's events is given back, to be kept for
+/// as long as the store is used: it reports each listing, and a store with no
+/// one listening fails on it.
+async fn replaying() -> (Cluster, tokio::sync::mpsc::UnboundedReceiver<&'static str>) {
+    let mut cluster = Cluster::new().await;
+    let (paused, mut stored) = Paused::new(&mut cluster, "/segment/");
+    let writer = Arc::new(cluster.writer().await);
+    writer
+        .commit(vec![create("notes"), note_of(1, false)])
+        .await
+        .unwrap();
+    write_note(&cluster, &writer, 2, false).await;
+    assert_eq!(checkpoint(&cluster, &writer).await, LogPosition(3));
+    write_note(&cluster, &writer, 3, false).await;
+    let seven = flushed_while_writing(&cluster, &paused, &mut stored, &writer, [4, 5]).await;
+    assert_eq!(seven, LogPosition(7));
+    write_note(&cluster, &writer, 6, false).await;
+    write_note(&cluster, &writer, 7, false).await;
+    let twelve = flushed_while_writing(&cluster, &paused, &mut stored, &writer, [8, 9]).await;
+    assert_eq!(twelve, LogPosition(12));
+    write_note(&cluster, &writer, 10, false).await;
+    assert_eq!(cluster.committed().await.log_position, LogPosition(13));
+    (cluster, stored)
+}
+
+/// Shipping begun at the checkpoint at `base`, and all that is committed
+/// shipped.
+async fn shipped_from(cluster: &Cluster, backup: &Arc<dyn Blobs>, base: u64) -> Timeline {
+    let now = cluster.committed().await.incarnation;
+    let rows = cluster
+        .coordinator
+        .commits_after(&cluster.key, now, LogPosition(0), 1_000)
+        .await
+        .unwrap();
+    let row = rows
+        .into_iter()
+        .find(|row| row.position == LogPosition(base) && row.head.0.contains("/manifest/"))
+        .expect("a checkpoint at the base");
+    let c = &cluster.coordinator;
+    c.hold_for_shipping(&cluster.key, now, row.position)
+        .await
+        .unwrap();
+    let shipping = ShipBase {
+        position: row.position,
+        checkpoint: row.head.clone(),
+        checkpoint_at: row.position,
+    };
+    c.record_base(&cluster.key, now, &shipping).await.unwrap();
+    let shipper = Shipper::new(
+        cluster.blobs.clone(),
+        backup.clone(),
+        cluster.coordinator.clone(),
+        cluster.key.clone(),
+        lineage(),
+        cluster_id(),
+    );
+    let batch = shipper.ship_batch(now, 100).await.unwrap();
+    assert!(
+        matches!(batch, Batch::Shipped { stalled: None, .. }),
+        "{batch:?}"
+    );
+    shipper.timeline(now)
+}
+
+/// When each of `positions` was committed, by its link.
+async fn commit_times(
+    backup: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    positions: std::ops::RangeInclusive<u64>,
+) -> BTreeMap<u64, chrono::DateTime<chrono::Utc>> {
+    let mut times = BTreeMap::new();
+    for position in positions {
+        let key = timeline.link(LogPosition(position));
+        let link = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
+        times.insert(position, link.header.committed_at);
+    }
+    times
+}
+
+/// What the planned clean-up removes: the link of each of `positions`, every
+/// one a log, and the frame beside it where that is spilled. Nothing else.
+/// How many frames were spilled.
+async fn cleared(backup: &Arc<dyn Blobs>, timeline: &Timeline, positions: &[u64]) -> usize {
+    let mut spilled = 0;
+    for position in positions {
+        let key = timeline.link(LogPosition(*position));
+        let link = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
+        assert!(
+            matches!(link.header.head, link::Head::Log),
+            "position {position} is a checkpoint, which a clean-up keeps"
+        );
+        if matches!(link.header.body, link::Body::Spilled) {
+            backup
+                .delete(&timeline.frame(&link.header.key))
+                .await
+                .unwrap();
+            spilled += 1;
+        }
+        backup.delete(&key).await.unwrap();
+    }
+    spilled
+}
+
+/// The reason of a refusal as not shipped; anything else, a state restored or
+/// another error, fails the test saying which.
+fn said_not_shipped(
+    what: &str,
+    asked: vellev_storage::Result<vellev_storage::restore_shipped::Assembled>,
+) -> String {
+    match asked {
+        Err(StorageError::NotShipped { reason }) => reason,
+        Err(other) => panic!("{what}: wanted a refusal as not shipped, got the error {other:?}"),
+        Ok(assembled) => panic!(
+            "{what}: wanted a refusal as not shipped, got position {} restored",
+            assembled.position.0
+        ),
+    }
+}
+
+/// What `assemble` says of `point`: the position it restores, or the kind of
+/// its refusal.
+async fn answer(
+    backup: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    point: Point,
+) -> Result<u64, &'static str> {
+    match assemble(backup, timeline, point).await {
+        Ok(assembled) => Ok(assembled.position.0),
+        Err(StorageError::NotShipped { .. }) => Err("not shipped"),
+        Err(StorageError::Missing { .. }) => Err("missing"),
+        Err(StorageError::Corrupt { .. }) => Err("corrupt"),
+        Err(_) => Err("another error"),
+    }
+}
+
+/// A partition whose primary was lost, restored to the newest that was
+/// shipped, and the run based again at what the restore committed.
+struct Restarted {
+    writer: Writer,
+    shipper: Shipper,
+    incarnation: vellev_storage::coordinator::Incarnation,
+    restored: LogPosition,
+}
+
+impl Restarted {
+    async fn ship_on(&self) {
+        let batch = self
+            .shipper
+            .ship_batch(self.incarnation, 100)
+            .await
+            .unwrap();
+        assert!(
+            matches!(batch, Batch::Shipped { stalled: None, .. }),
+            "{batch:?}"
+        );
+    }
+}
+
+/// A minute passes, the primary is lost, the newest shipped is put back as a
+/// commit of the new primary, and the run is based again at it.
+async fn restarted(cluster: &Cluster, backup: &Arc<dyn Blobs>, timeline: &Timeline) -> Restarted {
+    let incarnation = cluster.committed().await.incarnation;
+    cluster.clock.advance(Duration::from_secs(60));
+    let lost = primary_lost(cluster);
+    let (lease, at) = lost.lease().await;
+    let writer = Writer::open_lost(lost.blobs.clone(), lost.coordinator.clone(), lease, &at)
+        .await
+        .unwrap();
+    let assembled = assemble(backup, timeline, Point::Latest).await.unwrap();
+    let restore = Restore {
+        request: RequestId::generate(),
+        asked: [0; 32],
+        from: assembled.position,
+        from_at: assembled.committed_at,
+    };
+    let ready = writer
+        .restore_from(
+            assembled.source.clone(),
+            Some(&assembled.head),
+            restore,
+            None,
+            &Always,
+        )
+        .await
+        .unwrap();
+    let restored = ready.commit().await.unwrap();
+    let shipper = Shipper::new(
+        lost.blobs.clone(),
+        backup.clone(),
+        lost.coordinator.clone(),
+        lost.key.clone(),
+        lineage(),
+        cluster_id(),
+    );
+    let based = shipper.rebase(incarnation, restored).await.unwrap();
+    assert!(
+        matches!(&based, Begin::Based(base) if base.checkpoint_at == restored),
+        "{based:?}"
+    );
+    Restarted {
+        writer,
+        shipper,
+        incarnation,
+        restored,
+    }
+}
+
+/// 1. By moment, a cleared log between (17.8). The checkpoints at 3, 6 and 10
+/// are kept and the logs between them are cleared, as a clean-up to `S` = 10
+/// does. A moment after the commit at 6 is in history that was cleared, and
+/// the checkpoint at 6 is not its last commit: it may not be answered with it.
+/// The link at 10, the next, names a commit before it, 9, that is gone.
+#[tokio::test]
+async fn a_moment_after_a_kept_checkpoint_whose_logs_were_cleared_is_refused_not_answered_with_it()
+{
+    let (cluster, _writer) = checkpointed(true).await;
+    let backup = backup_of(1000);
+    let timeline = shipped_from(&cluster, &backup, 3).await;
+    let at = commit_times(&backup, &timeline, 3..=12).await;
+    let between = at[&8] + chrono::Duration::seconds(5);
+
+    // Whole, the last commit at that moment is 8, and that is restored.
+    let whole = assemble(&backup, &timeline, Point::At(between))
+        .await
+        .unwrap();
+    assert_eq!(whole.position, LogPosition(8));
+    assert_eq!(
+        restored_of(&whole, &NINE).await,
+        notes_to(notes_a(8), &NINE)
+    );
+
+    let spilled = cleared(&backup, &timeline, &[4, 5, 7, 8, 9]).await;
+    assert!(spilled > 0, "the frames of logs were spilled, and are gone");
+
+    for (what, moment) in [
+        ("at 7", at[&7]),
+        ("between 8 and 9", between),
+        ("at 9", at[&9]),
+        ("after 9", at[&9] + chrono::Duration::seconds(5)),
+    ] {
+        let reason = said_not_shipped(what, assemble(&backup, &timeline, Point::At(moment)).await);
+        assert!(reason.contains("cleared"), "{what}: {reason}");
+    }
+
+    // What the clean-up leaves whole is answered as it was: a kept checkpoint
+    // that replays nothing by its own position, and what is at or above 10.
+    for position in [3, 6, 10, 11, 12] {
+        let kept = assemble(&backup, &timeline, Point::Position(LogPosition(position)))
+            .await
+            .unwrap();
+        assert_eq!(
+            restored_of(&kept, &NINE).await,
+            notes_to(notes_a(position), &NINE),
+            "position {position}"
+        );
+    }
+    let above = assemble(
+        &backup,
+        &timeline,
+        Point::At(at[&11] + chrono::Duration::seconds(5)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(above.position, LogPosition(11));
+}
+
+/// 2. By moment, a run that starts again with no gap (17.12 A). Restore at 6,
+/// a new base at 7 whose link names nothing before it and declares no gap, the
+/// logs 4 to 6 cleared, the checkpoint at 3 kept. A moment between 6 and 7 may
+/// not be answered with the checkpoint at 3: `next.before` is `None` and there
+/// is no gap, so nothing in the link at 7 says 4 to 6 were committed.
+#[tokio::test]
+async fn a_moment_between_a_restores_last_commit_and_the_base_after_it_is_refused_once_logs_are_cleared(
+) {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let restarted = restarted(&cluster, &backup, &timeline).await;
+    assert_eq!(restarted.restored, LogPosition(7));
+    cluster.clock.advance(Duration::from_secs(10));
+    restarted
+        .writer
+        .commit(vec![upsert("notes", 6, 6)])
+        .await
+        .unwrap();
+    restarted.ship_on().await;
+    let key = timeline.link(LogPosition(7));
+    let base = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
+    assert_eq!((base.header.before, base.header.gap), (None, None));
+
+    let at = commit_times(&backup, &timeline, 3..=8).await;
+    let between = at[&6] + chrono::Duration::seconds(5);
+    assert!(between < at[&7], "a minute passed before the restore");
+    // Whole, the last commit at that moment is 6.
+    let whole = assemble(&backup, &timeline, Point::At(between))
+        .await
+        .unwrap();
+    assert_eq!(whole.position, LogPosition(6));
+    assert_eq!(
+        restored_of(&whole, &[1, 2, 3, 4, 5, 6]).await,
+        notes_to(5, &[1, 2, 3, 4, 5, 6])
+    );
+
+    cleared(&backup, &timeline, &[4, 5, 6]).await;
+    let reason = said_not_shipped(
+        "a moment between 6 and 7",
+        assemble(&backup, &timeline, Point::At(between)).await,
+    );
+    assert!(reason.contains("cleared"), "{reason}");
+
+    // The checkpoint at 3 by its position, and the run from 7, are as they were.
+    let kept = assemble(&backup, &timeline, Point::Position(LogPosition(3)))
+        .await
+        .unwrap();
+    assert_eq!(
+        restored_of(&kept, &[1, 2, 3, 4, 5, 6]).await,
+        notes_to(2, &[1, 2, 3, 4, 5, 6])
+    );
+    let latest = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    assert_eq!(latest.position, LogPosition(8));
+}
+
+/// 3. By position, a kept checkpoint that replays cleared logs (17.12 B). The
+/// checkpoint at 7 was built while 5 and 6 were committed, and replays them;
+/// they are cleared with the rest below `S` = 10. Its state is not there to be
+/// had: it is refused as not shipped, as history cleared, not reported as a
+/// link missing or damaged.
+#[tokio::test]
+async fn a_kept_checkpoint_that_replays_cleared_logs_is_refused_by_position_as_cleared() {
+    let (cluster, _stored) = replaying().await;
+    let backup = a_backup();
+    let timeline = shipped_from(&cluster, &backup, 3).await;
+
+    let whole = assemble(&backup, &timeline, Point::Position(LogPosition(7)))
+        .await
+        .unwrap();
+    assert_eq!(whole.checkpoint, Some(LogPosition(7)));
+    assert_eq!(restored_of(&whole, &TEN).await, notes_to(NOTES_B[7], &TEN));
+
+    cleared(&backup, &timeline, &[4, 5, 6, 8, 9]).await;
+    let reason = said_not_shipped(
+        "position 7",
+        assemble(&backup, &timeline, Point::Position(LogPosition(7))).await,
+    );
+    assert!(reason.contains("cleared"), "{reason}");
+
+    // A kept checkpoint that replays nothing is answered.
+    let empty = assemble(&backup, &timeline, Point::Position(LogPosition(3)))
+        .await
+        .unwrap();
+    assert_eq!(restored_of(&empty, &TEN).await, notes_to(NOTES_B[3], &TEN));
+}
+
+/// 4. Inside what the oldest whole checkpoint replays (17.12 B). The
+/// checkpoint at 12 replays 10 and 11, which are kept, so `S` = 10 and it is
+/// whole. The walk from 10 or 11 goes below 10, to a log that was cleared. By
+/// position, or by a moment at or between the two, they are refused as
+/// cleared, not reported as a link missing. What is at or above 12 is
+/// answered.
+#[tokio::test]
+async fn what_the_oldest_whole_checkpoint_replays_is_refused_as_cleared_by_position_and_by_moment()
+{
+    let (cluster, _stored) = replaying().await;
+    let backup = a_backup();
+    let timeline = shipped_from(&cluster, &backup, 3).await;
+    let at = commit_times(&backup, &timeline, 3..=13).await;
+
+    cleared(&backup, &timeline, &[4, 5, 6, 8, 9]).await;
+    for position in [10, 11] {
+        let reason = said_not_shipped(
+            &format!("position {position}"),
+            assemble(&backup, &timeline, Point::Position(LogPosition(position))).await,
+        );
+        assert!(reason.contains("cleared"), "position {position}: {reason}");
+    }
+    for (what, moment) in [
+        ("at 10", at[&10]),
+        ("between 10 and 11", at[&10] + chrono::Duration::seconds(5)),
+        ("at 11", at[&11]),
+        ("between 11 and 12", at[&11] + chrono::Duration::seconds(5)),
+    ] {
+        let reason = said_not_shipped(what, assemble(&backup, &timeline, Point::At(moment)).await);
+        assert!(reason.contains("cleared"), "{what}: {reason}");
+    }
+
+    // The checkpoint that replays them, and what is after it, are answered.
+    for position in [12, 13] {
+        let kept = assemble(&backup, &timeline, Point::Position(LogPosition(position)))
+            .await
+            .unwrap();
+        assert_eq!(
+            restored_of(&kept, &TEN).await,
+            notes_to(NOTES_B[position as usize], &TEN),
+            "position {position}"
+        );
+    }
+    let latest = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    assert_eq!(latest.position, LogPosition(13));
+    assert_eq!(
+        restored_of(&latest, &TEN).await,
+        notes_to(NOTES_B[13], &TEN)
+    );
+}
+
+/// 5. A kept base whose gap names a log that was cleared (17.12 B). Commits 7
+/// and 8 were lost with the primary; the run was based again at the restore's
+/// checkpoint, 9, which declares a gap after 6. Once `S` has moved above it
+/// (the checkpoint at 12), the logs 4 to 6 and 10 to 11 are cleared, and the
+/// gap guard no longer keeps 6. The walk then finds 3 as the newest link below
+/// 9, not 6: today that is told as a damaged link. It is history that was
+/// cleared, and refused as not shipped.
+#[tokio::test]
+async fn a_kept_base_whose_gap_names_a_cleared_log_is_refused_as_cleared_not_as_damaged() {
+    let (cluster, writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    writer.commit(vec![upsert("notes", 6, 6)]).await.unwrap();
+    writer.commit(vec![upsert("notes", 7, 7)]).await.unwrap();
+    let restarted = restarted(&cluster, &backup, &timeline).await;
+    assert_eq!(restarted.restored, LogPosition(9));
+    for object in [8, 9] {
+        restarted
+            .writer
+            .commit(vec![upsert("notes", object, i64::from(object))])
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        restarted.writer.flush().await.unwrap(),
+        LogPosition(12),
+        "the checkpoint that becomes the floor"
+    );
+    restarted
+        .writer
+        .commit(vec![upsert("notes", 10, 10)])
+        .await
+        .unwrap();
+    restarted.ship_on().await;
+    let key = timeline.link(LogPosition(9));
+    let base = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
+    assert_eq!(
+        base.header.gap,
+        Some(link::Gap {
+            after: LogPosition(6)
+        })
+    );
+
+    // Whole, the base at 9 is answered, with what the restore put back.
+    let whole = assemble(&backup, &timeline, Point::Position(LogPosition(9)))
+        .await
+        .unwrap();
+    assert_eq!(whole.position, LogPosition(9));
+    assert_eq!(restored_of(&whole, &TEN).await, notes_to(5, &TEN));
+
+    cleared(&backup, &timeline, &[4, 5, 6, 10, 11]).await;
+    let reason = said_not_shipped(
+        "position 9",
+        assemble(&backup, &timeline, Point::Position(LogPosition(9))).await,
+    );
+    assert!(reason.contains("cleared"), "{reason}");
+
+    // The floor and what follows it are answered.
+    let latest = assemble(&backup, &timeline, Point::Latest).await.unwrap();
+    assert_eq!(latest.position, LogPosition(13));
+}
+
+/// 6. Nothing is refused that is answered today, on a whole history (every
+/// position, a moment at and after each commit, `Latest`), with the states
+/// restored.
+#[tokio::test]
+async fn nothing_is_refused_of_a_whole_history_that_is_answered_today() {
+    let (cluster, _writer) = checkpointed(false).await;
+    let backup = a_backup();
+    let timeline = shipped_from(&cluster, &backup, 3).await;
+    let at = commit_times(&backup, &timeline, 3..=12).await;
+    for position in 1..=13u64 {
+        let expected = match (3..=12).contains(&position) {
+            true => Ok(position),
+            false => Err("not shipped"),
+        };
+        assert_eq!(
+            answer(&backup, &timeline, Point::Position(LogPosition(position))).await,
+            expected,
+            "position {position}"
+        );
+    }
+    for position in 3..=12u64 {
+        for (what, moment) in [
+            ("at", at[&position]),
+            ("after", at[&position] + chrono::Duration::seconds(5)),
+        ] {
+            assert_eq!(
+                answer(&backup, &timeline, Point::At(moment)).await,
+                Ok(position),
+                "a moment {what} the commit at {position}"
+            );
+        }
+    }
+    assert_eq!(
+        answer(
+            &backup,
+            &timeline,
+            Point::At(at[&3] - chrono::Duration::seconds(1))
+        )
+        .await,
+        Err("not shipped")
+    );
+    assert_eq!(answer(&backup, &timeline, Point::Latest).await, Ok(12));
+    for position in 3..=12u64 {
+        let assembled = assemble(&backup, &timeline, Point::Position(LogPosition(position)))
+            .await
+            .unwrap();
+        assert_eq!(
+            restored_of(&assembled, &NINE).await,
+            notes_to(notes_a(position), &NINE),
+            "position {position}"
+        );
+    }
+}
+
+/// 6, with a gap: `shipped_with_a_gap`, the link at 6 starting the run again
+/// and declaring 4 and 5 lost.
+#[tokio::test]
+async fn nothing_is_refused_of_a_history_with_a_gap_that_is_answered_today() {
+    let (backup, timeline, times) = shipped_with_a_gap(3).await;
+    for (position, expected) in [
+        (1, Err("not shipped")),
+        (2, Err("not shipped")),
+        (3, Ok(3)),
+        (4, Err("not shipped")),
+        (5, Err("not shipped")),
+        (6, Err("not shipped")),
+        (7, Err("not shipped")),
+    ] {
+        assert_eq!(
+            answer(&backup, &timeline, Point::Position(LogPosition(position))).await,
+            expected,
+            "position {position}"
+        );
+    }
+    let five = chrono::Duration::seconds(5);
+    for (what, moment, expected) in [
+        ("at 3", times[0], Ok(3)),
+        ("after 3", times[0] + five, Err("not shipped")),
+        ("at 6", times[3], Err("not shipped")),
+        ("after 6", times[3] + five, Err("not shipped")),
+        (
+            "before 3",
+            times[0] - chrono::Duration::seconds(1),
+            Err("not shipped"),
+        ),
+    ] {
+        assert_eq!(
+            answer(&backup, &timeline, Point::At(moment)).await,
+            expected,
+            "a moment {what}"
+        );
+    }
+    assert_eq!(answer(&backup, &timeline, Point::Latest).await, Ok(3));
+}
+
+/// 6, with a break after 4 and before 7: 5 and 6 are refused as where the
+/// histories parted, and so is a moment after the commit at 4 and before the
+/// new base.
+#[tokio::test]
+async fn nothing_is_refused_of_a_history_with_a_break_that_is_answered_today() {
+    let (cluster, _writer) = checkpointed(false).await;
+    let backup = a_backup();
+    let timeline = shipped_from(&cluster, &backup, 3).await;
+    let at = commit_times(&backup, &timeline, 3..=12).await;
+    broken(&backup, &timeline, 4, 7).await;
+    for position in 1..=13u64 {
+        let expected = match position {
+            3 | 4 | 7..=12 => Ok(position),
+            _ => Err("not shipped"),
+        };
+        assert_eq!(
+            answer(&backup, &timeline, Point::Position(LogPosition(position))).await,
+            expected,
+            "position {position}"
+        );
+    }
+    let five = chrono::Duration::seconds(5);
+    for position in 3..=12u64 {
+        for (what, moment) in [("at", at[&position]), ("after", at[&position] + five)] {
+            let expected = match (position, what) {
+                (3, _) | (4, "at") | (7..=12, _) => Ok(position),
+                _ => Err("not shipped"),
+            };
+            assert_eq!(
+                answer(&backup, &timeline, Point::At(moment)).await,
+                expected,
+                "a moment {what} the commit at {position}"
+            );
+        }
+    }
+    assert_eq!(answer(&backup, &timeline, Point::Latest).await, Ok(12));
+}
+
+/// 6, with a base that directly follows the run before it: a restore at 6, the
+/// base at 7, nothing lost, no gap and no break.
+#[tokio::test]
+async fn nothing_is_refused_of_a_run_whose_base_follows_the_run_before_that_is_answered_today() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let restarted = restarted(&cluster, &backup, &timeline).await;
+    assert_eq!(restarted.restored, LogPosition(7));
+    cluster.clock.advance(Duration::from_secs(10));
+    restarted
+        .writer
+        .commit(vec![upsert("notes", 6, 6)])
+        .await
+        .unwrap();
+    restarted.ship_on().await;
+    let at = commit_times(&backup, &timeline, 3..=8).await;
+    for position in 1..=9u64 {
+        let expected = match (3..=8).contains(&position) {
+            true => Ok(position),
+            false => Err("not shipped"),
+        };
+        assert_eq!(
+            answer(&backup, &timeline, Point::Position(LogPosition(position))).await,
+            expected,
+            "position {position}"
+        );
+    }
+    for position in 3..=8u64 {
+        for (what, moment) in [
+            ("at", at[&position]),
+            ("after", at[&position] + chrono::Duration::seconds(5)),
+        ] {
+            assert_eq!(
+                answer(&backup, &timeline, Point::At(moment)).await,
+                Ok(position),
+                "a moment {what} the commit at {position}"
+            );
+        }
+    }
+    assert_eq!(answer(&backup, &timeline, Point::Latest).await, Ok(8));
+    for (position, count) in [(6, 5), (7, 5), (8, 6)] {
+        let assembled = assemble(&backup, &timeline, Point::Position(LogPosition(position)))
+            .await
+            .unwrap();
+        assert_eq!(
+            restored_of(&assembled, &[1, 2, 3, 4, 5, 6]).await,
+            notes_to(count, &[1, 2, 3, 4, 5, 6]),
+            "position {position}"
+        );
+    }
+}
+
+/// 7. Real damage is told as damage. A clean-up only ever leaves a state in
+/// which every log below some position is gone and every log at or above it
+/// is there. A log link lost with another log link present below it is not
+/// that: it is not explained as cleared, by position or by a moment. Here 8 is
+/// lost from a history that was never cleared, and 7 is there.
+#[tokio::test]
+async fn a_log_lost_from_a_history_that_was_not_cleared_is_told_as_lost_not_as_cleared() {
+    let (cluster, _writer) = checkpointed(false).await;
+    let backup = a_backup();
+    let timeline = shipped_from(&cluster, &backup, 3).await;
+    let at = commit_times(&backup, &timeline, 3..=12).await;
+    backup.delete(&timeline.link(LogPosition(8))).await.unwrap();
+
+    // Above it, the walk reaches the hole: a link missing, as today.
+    assert_eq!(
+        answer(&backup, &timeline, Point::Position(LogPosition(9))).await,
+        Err("missing")
+    );
+    // A moment in it: the last commit then was 8, which cannot be had, and 7
+    // is not given for it. It is told as the link that is missing.
+    let moment = at[&8] + chrono::Duration::seconds(5);
+    let asked = assemble(&backup, &timeline, Point::At(moment)).await;
+    match asked {
+        Err(StorageError::Missing { key }) => {
+            assert_eq!(key, timeline.link(LogPosition(8)));
+        }
+        Err(other) => panic!("wanted the link at 8 told as missing, got {other:?}"),
+        Ok(assembled) => panic!(
+            "wanted the link at 8 told as missing, got position {} restored",
+            assembled.position.0
+        ),
+    }
+    // What is not above the hole is answered as it was.
+    assert_eq!(
+        answer(&backup, &timeline, Point::Position(LogPosition(7))).await,
+        Ok(7)
+    );
+}
+
+/// 7, a file. A clean-up deletes no file: one lost from a history that was
+/// cleared is a lost file, told as missing when it is read, and the point
+/// asked for is answered as before.
+#[tokio::test]
+async fn a_checkpoint_file_lost_from_a_cleared_history_is_still_told_as_missing() {
+    let (cluster, _writer) = checkpointed(false).await;
+    let backup = a_backup();
+    let timeline = shipped_from(&cluster, &backup, 3).await;
+    cleared(&backup, &timeline, &[4, 5, 7, 8, 9]).await;
+    let key = timeline.link(LogPosition(6));
+    let link = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
+    let file = link.header.files.first().expect("a file of the checkpoint");
+    backup.delete(&timeline.file(&file.key)).await.unwrap();
+
+    let assembled = assemble(&backup, &timeline, Point::Position(LogPosition(6)))
+        .await
+        .unwrap();
+    assert_eq!(assembled.position, LogPosition(6));
+    let read = assembled.source.get(&file.key).await;
+    assert!(
+        matches!(read, Err(StorageError::Missing { .. })),
+        "{read:?}"
+    );
+}
