@@ -79,7 +79,8 @@ finds the copy ahead again within that minute is answered with a 503 (`this
 node has not caught up with tenant ... as far as asked`), and is to be sent
 again; reads that ask for no more than the node has are answered as before, and
 are corrected within `follow_every`, a second by default, as the node follows
-the tenant. Each copy let go is logged as a warning, and
+the tenant, or, if a copy of that tenant was already let go in the last
+minute, once that minute is over. Each copy let go is logged as a warning, and
 `vellev_read_copy_reopened_total` counts them. This is a safety net. The steps
 in `docs/runbook.md` after a restore are still all of them.
 
