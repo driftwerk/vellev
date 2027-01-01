@@ -38,6 +38,22 @@
 //! checkpoint file is there and whole: that is found as each is read, which
 //! fails the restore and goes on to no older point.
 //!
+//! A hole, told as cleared or lost (DW-668). Where a link or the spilled
+//! frame of a log a point rests on is gone, the links listed below its
+//! position are read, newest first, 32 at most. One that is a log means
+//! what is gone was lost, and the store's own `Missing` is returned, naming
+//! the link or the frame. None means the clean-up of old logs, which keeps
+//! every link of a checkpoint and deletes a log's frame before its link,
+//! cannot be told from a loss, and the point is refused as not shipped,
+//! "cleared or lost". A moment is told the same where the link just before
+//! the first above it is not there, so that an older commit is never given
+//! for it. The frame of a checkpoint that is gone stays `Missing`: nothing
+//! clears one. `Latest` is not told this way, and reads no link more.
+//! Limits: a commit that was cleared with the very same time as the
+//! checkpoint below it cannot be seen, and is answered with that
+//! checkpoint; and only 32 links are read, so a log further below a hole
+//! than that is not found, and the hole is told as cleared or lost.
+//!
 //! `Latest` is the newest position whose history is unbroken, which is the
 //! newest shipped if all is there, and otherwise the last that is: the
 //! caller is told both.
@@ -212,11 +228,58 @@ async fn unbroken(
     Ok(())
 }
 
+/// How many of the links below a hole are read to tell whether it was
+/// cleared or lost.
+const HOLE_LOOKS: usize = 32;
+
+/// The position a link `key` is of, if it is a link of `timeline`.
+fn link_position(timeline: &Timeline, key: &str) -> Option<LogPosition> {
+    let prefix = format!("{}links/", timeline.prefix());
+    let name = key.strip_prefix(&prefix)?.strip_suffix(".link")?;
+    let position = LogPosition(name.parse().ok()?);
+    (timeline.link(position) == key).then_some(position)
+}
+
+/// What to say of `asked` (a position or a moment) when the link at `p`, or
+/// the frame beside it, is gone, and `missing` says so. Whether it was lost
+/// or cleared is told by the links listed below `p`, newest first, up to
+/// [`HOLE_LOOKS`] of them: the clean-up of old logs (DW-668) keeps every link
+/// of a checkpoint and leaves no log below one it has deleted, so a log
+/// present below a hole means what was gone was lost, and `missing` is
+/// returned as it is. None means it cannot be said which: refused as not
+/// shipped, as cleared or lost. A link that has gone since the listing is
+/// passed over; any other error is returned as it is.
+async fn told_hole(
+    store: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    positions: &[LogPosition],
+    asked: &str,
+    p: LogPosition,
+    missing: StorageError,
+) -> StorageError {
+    let below = positions.partition_point(|position| *position < p);
+    for position in positions[..below].iter().rev().take(HOLE_LOOKS) {
+        match link_at(store, timeline, *position).await {
+            Ok(link) if link.header.head == Head::Log => return missing,
+            Ok(_) | Err(StorageError::Missing { .. }) => {}
+            Err(error) => return error,
+        }
+    }
+    StorageError::NotShipped {
+        reason: format!(
+            "{asked} cannot be restored from the history shipped: the history before \
+             position {} was cleared or lost",
+            p.0
+        ),
+    }
+}
+
 /// Resolve `point` among `positions`, which are not empty.
 async fn resolved(
     store: &Arc<dyn Blobs>,
     timeline: &Timeline,
     positions: &[LogPosition],
+    breaks: &[Break],
     point: Point,
 ) -> Result<Vec<LogPosition>> {
     match point {
@@ -266,14 +329,49 @@ async fn resolved(
                     let reached = positions[low - 1];
                     if let Some(next) = positions.get(low) {
                         let at = link_at(store, timeline, reached).await?.header.committed_at;
-                        if let Some((first, last)) = lost_before(store, timeline, *next).await? {
-                            if first.0 == reached.0 + 1 && at < moment {
-                                return Err(StorageError::NotShipped {
-                                    reason: format!(
-                                        "a commit at or before that moment may be among positions {} to {}, which were committed and lost",
-                                        first.0, last.0
-                                    ),
-                                });
+                        let header = link_at(store, timeline, *next).await?.header;
+                        // The commit that `next` says came just before it: where
+                        // a gap is declared, the one the gap follows, and else
+                        // the one it names, and else the one before its own
+                        // position (a run's base with nothing lost).
+                        let previous = match (&header.gap, &header.before) {
+                            (Some(gap), _) => gap.after,
+                            (None, Some(before)) => before.position,
+                            (None, None) => LogPosition(next.0.saturating_sub(1)),
+                        };
+                        if previous == reached {
+                            if let Some((first, last)) = header.gap.and_then(|gap| gap.lost(*next))
+                            {
+                                if first.0 == reached.0 + 1 && at < moment {
+                                    return Err(StorageError::NotShipped {
+                                        reason: format!(
+                                            "a commit at or before that moment may be among positions {} to {}, which were committed and lost",
+                                            first.0, last.0
+                                        ),
+                                    });
+                                }
+                            }
+                        } else if previous > reached && previous < *next && at < moment {
+                            // A commit between them has no link: cleared, or
+                            // lost. Not where a break lies between the two:
+                            // `unbroken`, and the checks after this, refuse
+                            // or answer that in a break's own words.
+                            let between = breaks
+                                .iter()
+                                .any(|found| found.after >= reached && found.before <= *next);
+                            if !between {
+                                let missing = StorageError::Missing {
+                                    key: timeline.link(previous),
+                                };
+                                return Err(told_hole(
+                                    store,
+                                    timeline,
+                                    positions,
+                                    "that moment",
+                                    previous,
+                                    missing,
+                                )
+                                .await);
                             }
                         }
                     }
@@ -330,7 +428,14 @@ pub async fn assemble(
         }
     }
     let mut broken = None;
-    for target in resolved(store, timeline, candidates, point).await? {
+    // What a hole in the walk is told as, for every point but `Latest`, which
+    // looks past what is broken to the newest that is not.
+    let asked = match point {
+        Point::Latest => None,
+        Point::Position(wanted) => Some(format!("position {}", wanted.0)),
+        Point::At(_) => Some("that moment".to_string()),
+    };
+    for target in resolved(store, timeline, candidates, &breaks, point).await? {
         if let Some(found) = breaks.iter().find(|found| found.has(target)) {
             return Err(found.refusal(&format!("position {}", target.0), &breaks, &positions));
         }
@@ -367,7 +472,16 @@ pub async fn assemble(
                 }
             }
         }
-        match assembled(store, timeline, &positions, target, newest_shipped).await {
+        match assembled(
+            store,
+            timeline,
+            &positions,
+            target,
+            newest_shipped,
+            asked.as_deref(),
+        )
+        .await
+        {
             Ok(assembled) => return Ok(assembled),
             // Only the newest, by `Latest`, is looked past.
             // Only a history that is broken is looked past, never a store
@@ -546,14 +660,52 @@ pub(crate) fn restorable(
     })
 }
 
+/// The position a gap declared by `lowest` follows, if no link is there and
+/// the newest link below `lowest` is lower: what was committed at it is gone,
+/// cleared or lost. Where the newest below is higher, the gap names a position
+/// that was shipped, and [`gap_holds`] says so.
+fn gap_hole(lowest: &Header, positions: &[LogPosition]) -> Option<LogPosition> {
+    let gap = lowest.gap?;
+    let below = positions.partition_point(|position| *position < lowest.position);
+    let newest = positions[below.checked_sub(1)?];
+    (newest < gap.after).then_some(gap.after)
+}
+
+/// `target` fetched and verified. `asked` says what was asked for where a hole
+/// in the history it rests on is told as cleared or lost (see [`told_hole`]):
+/// every point but `Latest`, for which it is `None` and nothing is told.
 async fn assembled(
     store: &Arc<dyn Blobs>,
     timeline: &Timeline,
     positions: &[LogPosition],
     target: LogPosition,
     newest_shipped: LogPosition,
+    asked: Option<&str>,
 ) -> Result<Assembled> {
-    let walked = down(store, timeline, target).await?;
+    let walked = match down(store, timeline, target).await {
+        Ok(walked) => walked,
+        // A link the walk needs is gone. A checkpoint's frame that is gone
+        // is not a link's key, and stays as it is.
+        Err(StorageError::Missing { key }) => {
+            let p = link_position(timeline, &key);
+            let missing = StorageError::Missing { key };
+            return Err(match (asked, p) {
+                (Some(asked), Some(p)) => {
+                    told_hole(store, timeline, positions, asked, p, missing).await
+                }
+                _ => missing,
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some(asked) = asked {
+        if let Some(after) = gap_hole(&walked.lowest, positions) {
+            let missing = StorageError::Missing {
+                key: timeline.link(after),
+            };
+            return Err(told_hole(store, timeline, positions, asked, after, missing).await);
+        }
+    }
     gap_holds(&walked.lowest, positions)?;
     let needed = restorable(timeline, target, &walked)?;
     let links = walked.links;
@@ -561,7 +713,21 @@ async fn assembled(
     let mut kept: HashMap<String, Kept> = HashMap::new();
     for position in &needed.links {
         let link = &links[position];
-        let frame = frame_of(store, timeline, link).await?;
+        let frame = match frame_of(store, timeline, link).await {
+            Ok(frame) => frame,
+            // The spilled frame of a log is gone, and its link is there: as
+            // a clean-up cut between its two deletes leaves it, or as a loss.
+            // A checkpoint's frame is never cleared, and stays as it is.
+            Err(missing @ StorageError::Missing { .. }) if link.header.head == Head::Log => {
+                return Err(match asked {
+                    Some(asked) => {
+                        told_hole(store, timeline, positions, asked, *position, missing).await
+                    }
+                    None => missing,
+                })
+            }
+            Err(error) => return Err(error),
+        };
         kept.insert(link.header.key.clone(), Kept::Frame(frame));
     }
     for file in &needed.files {
