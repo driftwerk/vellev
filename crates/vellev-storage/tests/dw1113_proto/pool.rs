@@ -18,7 +18,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::ClientConfig;
 
-use crate::socket::Held;
+use crate::socket::{Held, Place};
 
 const MAX_BUF: usize = 64 * 1024;
 const IDLE: Duration = Duration::from_secs(90);
@@ -145,14 +145,12 @@ impl Pool {
             _ => (permit, None),
         };
         let tls = tokio_rustls::TlsConnector::from(self.tls.clone());
+        let place = Place::new(socket_permit);
         let connecting = async move {
             let tcp = TcpStream::connect((host.as_str(), port)).await?;
             tcp.set_nodelay(true)?;
             let name = ServerName::try_from(host).map_err(io::Error::other)?;
-            let held = Held {
-                tcp,
-                _permit: socket_permit,
-            };
+            let held = Held { tcp, _place: place };
             tls.connect(name, held).await
         };
         let stream = tokio::time::timeout(CONNECT_WITHIN, connecting)

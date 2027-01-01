@@ -78,7 +78,12 @@ pub async fn run(plant: Option<&str>) {
         pool.free()
     );
     println!("rule 1: client ends at the most: {states}");
-    if most > CAP || !given_back {
+    let sockets = crate::socket::MOST_OPEN.load(std::sync::atomic::Ordering::SeqCst);
+    println!("rule 1: sockets open or connecting at the client, most {sockets}");
+    if sockets > CAP {
+        println!("CLIENT COUNT OVER ({plant:?})");
+    }
+    if sockets > CAP || most > CAP || !given_back {
         println!("RULE 1 BROKEN ({plant:?})");
         std::process::exit(1);
     }

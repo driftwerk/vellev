@@ -3,16 +3,46 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::OwnedSemaphorePermit;
 
+/// Sockets this process has open or connecting, and the most it has had:
+/// counted apart from the permits, so that a fault in them shows.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+pub static MOST_OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// One socket's place. Counted out before its permit is given back.
+pub struct Place {
+    _open: Open,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Place {
+    pub fn new(permit: Option<OwnedSemaphorePermit>) -> Self {
+        MOST_OPEN.fetch_max(OPEN.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        Self {
+            _open: Open,
+            _permit: permit,
+        }
+    }
+}
+
+struct Open;
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        OPEN.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct Held {
     // Fields are dropped in this order.
     pub tcp: TcpStream,
-    pub _permit: Option<OwnedSemaphorePermit>,
+    pub _place: Place,
 }
 
 impl AsyncRead for Held {

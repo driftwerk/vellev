@@ -21,13 +21,14 @@ jobs:
       - uses: actions/checkout@v5
       - run: $RUN --no-run
       - name: Rule 1
-        run: for i in 1 2 3 4 5; do $RUN -- rule1 || failed=1; done; test -z "$failed"
+        run: for i in $(seq 20); do $RUN -- rule1 || failed=1; done; test -z "$failed"
       - name: Rule 1 fails with each plant
+        if: ${{ !cancelled() }}
         run: |
           for plant in plant-release plant-connect; do
             $RUN -- rule1 "$plant" > out.txt 2>&1 && { cat out.txt; exit 1; }
             cat out.txt
-            grep -q "RULE 1 BROKEN" out.txt
+            grep -q "CLIENT COUNT OVER" out.txt
           done
       # Optimised, as the node is built: what a connection holds is measured.
       - name: Bytes held per connection
