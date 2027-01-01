@@ -10454,9 +10454,10 @@ async fn a_backup_lacking_a_file_stays_listed_and_says_which_when_it_is_restored
     // and takes nothing of it.
     let cluster = Cluster::new();
     let node = backing_up_to(&cluster, store.clone());
-    let refused = node
-        .adopt_backup(&acme, backup.id, false, RequestId::generate())
-        .await;
+    // The same request is made again once the backup is mended: a refusal is
+    // not an answer to be given again, for either way of restoring.
+    let (adopting, restoring) = (RequestId::generate(), RequestId::generate());
+    let refused = node.adopt_backup(&acme, backup.id, false, adopting).await;
     let Err(NodeError::Storage(StorageError::BackupLacks {
         tenant,
         backup: lacking,
@@ -10466,7 +10467,9 @@ async fn a_backup_lacking_a_file_stays_listed_and_says_which_when_it_is_restored
         panic!("{refused:?}");
     };
     assert_eq!((tenant, lacking), (acme.clone(), backup.id));
-    assert!(lost.ends_with(&file), "{file} of {lost}");
+    // The key the backup lists it by, whole: the backup's own prefix and
+    // that, and no other file whose name ends alike.
+    assert_eq!(lost, format!("{}{file}", files_of(&backup)));
     let now = cluster.coordinator.identity(&acme).await.unwrap().unwrap();
     assert!(!now.committed && now.lineage != backup.lineage, "{now:?}");
 
@@ -10475,9 +10478,7 @@ async fn a_backup_lacking_a_file_stays_listed_and_says_which_when_it_is_restored
     // from the tenant's store (DW-680). Its next backup puts the file
     // back, as it mends any backup whose file it still has, and then both
     // restore from it.
-    let refused = source
-        .restore_backup(&acme, backup.id, RequestId::generate())
-        .await;
+    let refused = source.restore_backup(&acme, backup.id, restoring).await;
     assert!(
         matches!(
             refused,
@@ -10490,10 +10491,10 @@ async fn a_backup_lacking_a_file_stays_listed_and_says_which_when_it_is_restored
         .await
         .contains(&lost));
     source
-        .restore_backup(&acme, backup.id, RequestId::generate())
+        .restore_backup(&acme, backup.id, restoring)
         .await
         .unwrap();
-    node.adopt_backup(&acme, backup.id, false, RequestId::generate())
+    node.adopt_backup(&acme, backup.id, false, adopting)
         .await
         .unwrap();
     assert_eq!(notes_held(&node).await, [true, true]);
@@ -10662,7 +10663,7 @@ async fn a_restore_from_a_backup_lacking_a_file_says_which_and_commits_nothing()
     match failed {
         Err(NodeError::Storage(StorageError::BackupLacks { backup, file, .. })) => {
             assert_eq!(backup, kept.id);
-            assert!(hidden.ends_with(&file), "{hidden} {file}");
+            assert_eq!(hidden, format!("{}{file}", files_of(&kept)));
         }
         other => panic!("{other:?}"),
     }

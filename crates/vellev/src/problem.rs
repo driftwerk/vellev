@@ -265,6 +265,17 @@ impl From<&StorageError> for ApiError {
                 told
             }
             (code, root) => {
+                // A restore refused for what the backup lacks is the
+                // operator's to mend, and the answer is all that says so:
+                // no secret is in it.
+                if let StorageError::BackupLacks {
+                    tenant,
+                    backup,
+                    file,
+                } = root
+                {
+                    tracing::warn!(%tenant, %backup, file, "a restore was refused: the backup lacks a file");
+                }
                 let mut told = Self::new(code, root.to_string());
                 told.problem.limit = limit(root);
                 told.problem.version = root.stored_version();
@@ -506,6 +517,70 @@ mod tests {
             )
         );
         assert!(problem.message.contains("position 9"), "{problem:?}");
+    }
+
+    /// Everything logged while it is listened for, each line led by its level.
+    #[derive(Clone, Default)]
+    struct Warned(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warned {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!(" {}={value:?}", field.name()));
+                }
+            }
+            let mut fields = Fields(event.metadata().level().to_string());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+    }
+
+    #[test]
+    fn a_restore_refused_for_a_file_its_backup_lacks_is_logged_at_warn_by_tenant_backup_and_file() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let backup = uuid::Uuid::new_v4();
+        let lacks = StorageError::BackupLacks {
+            tenant: TenantId::new("acme").unwrap(),
+            backup,
+            file: "acme/0/segment/1.segment".into(),
+        };
+        let warned = Warned::default();
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(warned.clone()),
+            || {
+                let _ = ApiError::from(&lacks);
+            },
+        );
+        let said = warned.0.lock().unwrap().clone();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("WARN "), "{said:?}");
+        for part in ["acme", &backup.to_string(), "acme/0/segment/1.segment"] {
+            assert!(said[0].contains(part), "{part} not in {said:?}");
+        }
+        // A refusal that is not this one logs nothing at all.
+        let other = Warned::default();
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(other.clone()),
+            || {
+                // Answered as a conflict too, by the same arm, and not this
+                // refusal.
+                let _ = ApiError::from(StorageError::CollectionExists(
+                    CollectionName::new("notes").unwrap(),
+                ));
+            },
+        );
+        let logged = other.0.lock().unwrap().clone();
+        assert!(logged.is_empty(), "{logged:?}");
     }
 
     #[test]
