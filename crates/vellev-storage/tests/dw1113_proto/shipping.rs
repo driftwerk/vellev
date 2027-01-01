@@ -183,12 +183,12 @@ struct Took {
     shipper_waited: Duration,
 }
 
-/// The whole workload against a backup store of `cap` read and `cap` other
-/// connections.
-async fn once(cap: usize) -> Took {
+/// The whole workload against a backup store of `read_cap` read and
+/// `other_cap` other connections.
+async fn once(read_cap: usize, other_cap: usize) -> Took {
     let standin = Standin::start(20, LINK, OWN);
-    let reads = Pool::new(cap, standin.tls.clone(), Plant::None);
-    let other = Pool::new(cap, standin.tls.clone(), Plant::None);
+    let reads = Pool::new(read_cap, standin.tls.clone(), Plant::None);
+    let other = Pool::new(other_cap, standin.tls.clone(), Plant::None);
     let connector = crate::connector::Routed {
         reads: reads.clone(),
         other: other.clone(),
@@ -252,7 +252,7 @@ async fn once(cap: usize) -> Took {
         failed.extend(reader.await.expect("a reader"));
     }
     println!(
-        "shipping: caps {cap}: whole {whole:?}, shipper {shipper:?}, {} failed {:?}",
+        "shipping: caps {read_cap} read, {other_cap} other: whole {whole:?}, shipper {shipper:?}, {} failed {:?}",
         failed.len(),
         failed.first()
     );
@@ -262,7 +262,10 @@ async fn once(cap: usize) -> Took {
     assert!(rest.iter().any(|w| w.part), "the copies uploaded no part");
     let shipper_waited = said("shipper, other", own);
     said("rest, other", rest);
-    said("all, reads", reads.stats.waits.lock().unwrap().clone());
+    let got = reads.stats.waits.lock().unwrap().clone();
+    let (own_got, rest_got): (Vec<Wait>, Vec<Wait>) = got.into_iter().partition(|w| w.shipper);
+    let shipper_waited = shipper_waited.max(said("shipper, reads", own_got));
+    said("rest, reads", rest_got);
     println!(
         "shipping:   most under way: other {}, reads {}",
         other.stats.most_under_way.load(Ordering::SeqCst),
@@ -278,8 +281,8 @@ async fn once(cap: usize) -> Took {
 
 pub async fn run() {
     // As designed, and with room to see how many are wanted at once.
-    let four = once(4).await;
-    let room = once(1000).await;
+    let four = once(4, 4).await;
+    let room = once(1000, 1000).await;
     let whole = four.whole.as_secs_f64() / room.whole.as_secs_f64();
     let shipper = four.shipper.as_secs_f64() / room.shipper.as_secs_f64();
     let too_few = four.failed > room.failed
@@ -299,4 +302,7 @@ pub async fn run() {
             "is enough here"
         }
     );
+    // Not judged: which of the two the time goes to.
+    once(1000, 4).await;
+    once(4, 1000).await;
 }

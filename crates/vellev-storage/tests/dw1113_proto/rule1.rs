@@ -17,7 +17,9 @@ const CAP: usize = 8;
 const ASKED: usize = 600;
 /// How long after the last request the stand-in may still count more than
 /// the cap.
-const SETTLED_WITHIN: Duration = Duration::from_secs(5);
+/// Forty clean runs were at or under it by 12.2 ms; the plants that a server
+/// can see were still over after 5 s.
+const SETTLED_WITHIN: Duration = Duration::from_secs(1);
 
 pub async fn run(plant: Option<&str>) {
     let plant = match plant {
