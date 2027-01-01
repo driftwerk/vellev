@@ -2473,14 +2473,19 @@ async fn the_latest_with_a_log_lost_near_the_top_is_the_newest_before_it_as_toda
     );
 }
 
-/// How many times the link at 10 is read by `assemble` of `point`.
-async fn reads_of_link_ten(backup: &Arc<dyn Blobs>, timeline: &Timeline, point: Point) -> usize {
+/// The position `assemble` of `point` answers, and how many times it reads
+/// the link at 10.
+async fn reads_of_link_ten(
+    backup: &Arc<dyn Blobs>,
+    timeline: &Timeline,
+    point: Point,
+) -> (LogPosition, usize) {
     let spy = Spy::of(backup);
     let store: Arc<dyn Blobs> = spy.clone();
-    assemble(&store, timeline, point).await.unwrap();
+    let answered = assemble(&store, timeline, point).await.unwrap().position;
     let key = timeline.link(LogPosition(10));
     let asked = spy.asked.lock().unwrap();
-    asked.iter().filter(|read| **read == key).count()
+    (answered, asked.iter().filter(|read| **read == key).count())
 }
 
 /// 17b. `Latest` looks for no hole. With the link at 11 lost, the newest try,
@@ -2497,9 +2502,12 @@ async fn the_latest_reads_no_link_more_for_a_hole_than_the_position_it_reaches()
         .delete(&timeline.link(LogPosition(11)))
         .await
         .unwrap();
-    let latest = reads_of_link_ten(&backup, &timeline, Point::Latest).await;
-    let by_position = reads_of_link_ten(&backup, &timeline, Point::Position(LogPosition(10))).await;
-    assert_eq!(latest, by_position);
+    let (answered, latest) = reads_of_link_ten(&backup, &timeline, Point::Latest).await;
+    assert_eq!(answered, LogPosition(10));
+    let (answered, by_position) =
+        reads_of_link_ten(&backup, &timeline, Point::Position(LogPosition(10))).await;
+    assert_eq!(answered, LogPosition(10));
+    assert_eq!((latest, by_position), (1, 1));
 }
 
 /// 18. The log a base's gap names is lost, with logs below it, and the base is
@@ -2532,6 +2540,8 @@ async fn a_base_that_declares_no_gap_with_the_link_before_it_lost_is_told_as_los
     let timeline = shipped(&cluster, &backup).await;
     let restarted = restarted(&cluster, &backup, &timeline).await;
     assert_eq!(restarted.restored, LogPosition(7));
+    // The base is shipped before its link is read.
+    restarted.ship_on().await;
     let key = timeline.link(LogPosition(7));
     let base = link::decode(&key, &backup.get(&key).await.unwrap())
         .unwrap()
