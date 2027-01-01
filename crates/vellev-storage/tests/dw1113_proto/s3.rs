@@ -27,6 +27,14 @@ pub struct Store {
 }
 
 impl Store {
+    /// An empty store that answers `latency` late.
+    pub fn late_by(latency: Duration) -> Self {
+        Self {
+            latency,
+            ..Self::default()
+        }
+    }
+
     fn listed(&self, query: &HashMap<String, String>) -> Response<Out> {
         let prefix = query.get("prefix").cloned().unwrap_or_default();
         let after = query.get("start-after").cloned().unwrap_or_default();

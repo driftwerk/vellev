@@ -50,10 +50,7 @@ pub async fn serve(latency: Duration) {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let store = Arc::new(Store {
-        latency,
-        ..Store::default()
-    });
+    let store = Arc::new(Store::late_by(latency));
     let hex: String = der.iter().map(|b| format!("{b:02x}")).collect();
     println!("{port} {hex}");
     std::io::stdout().flush().unwrap();
