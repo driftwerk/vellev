@@ -25,6 +25,12 @@ use vellev_storage::coordinator::{Bounded, PostgresCoordinator};
 use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION};
 use vellev_storage::{Disk, Transfers};
 
+/// `VELLEV_TENANT_MEMORY_PERCENT` where it is not set. Measured with one
+/// tenant of one layout of segments, opened alone on a 2 GiB node (DW-1052).
+/// Two large tenants opening together are not measured, a tenant already over
+/// its share is not helped, and that it holds on larger nodes is assumed.
+pub const DEFAULT_TENANT_MEMORY_PERCENT: u8 = 25;
+
 #[derive(Clone, clap::Args)]
 pub struct Config {
     /// Postgres, for the record of who writes each tenant and how far.
@@ -303,14 +309,15 @@ pub struct Config {
     /// storage may take with its tries, or the node does not start. It is
     /// all that keeps a file a restore within the window names from being
     /// deleted, where a file is written a little before it is committed
-    /// (its upload, its copy to local disk and three tries to commit), a
-    /// restore waits up to a minute for a clean-up to settle what it
-    /// deletes, and the clocks of the node, the store and Postgres differ.
+    /// (the tries to upload it, its copy to local disk and three tries to
+    /// commit), a restore waits up to a minute for a clean-up to settle what
+    /// it deletes, and the clocks of the node, the store and Postgres differ.
     /// The least covers a node set up near its defaults and no more: raise
     /// this with `VELLEV_LEASE_SECS` and `VELLEV_DATABASE_TIMEOUT_SECS`,
     /// and with both, as one alone may change nothing, to more than one
     /// request to the store plus three times the lesser of a quarter of
-    /// the lease and the database timeout, plus some twenty seconds for
+    /// the lease and the database timeout, plus up to fifteen seconds in
+    /// which a failed upload is tried again and some twenty seconds for
     /// the file's copy to local disk, with room to spare. Nor does it
     /// cover a head file of more than one part (`VELLEV_UPLOAD_PART_MIB`),
     /// a reader still fetching a segment of several parts under a short
@@ -333,9 +340,11 @@ pub struct Config {
     #[arg(long, env = "VELLEV_TENANT_WRITES_PER_SECOND")]
     pub tenant_writes_per_second: Option<f64>,
     /// About how many megabytes the tenants a node holds may take in
-    /// memory together; past it the least recently used are let go.
-    /// Unbounded if unset. Vectors read in place from the cache directory
-    /// do not count, being the operating system's to page out.
+    /// memory together; past it the least recently used are let go. Where
+    /// only what loading took puts the node over, tenants used of late or
+    /// last are kept, and it can stay over. Unbounded if unset. Vectors read
+    /// in place from the cache directory do not count, being the operating
+    /// system's to page out.
     #[arg(long, env = "VELLEV_MEMORY_MB")]
     pub memory_mb: Option<usize>,
     /// About how many megabytes of unflushed rows the node holds across its
@@ -345,6 +354,21 @@ pub struct Config {
     /// where the cgroup has no limit. 0 for no bound.
     #[arg(long, env = "VELLEV_UNFLUSHED_MB")]
     pub unflushed_mb: Option<usize>,
+    /// About how many megabytes the writes waiting for their commit may
+    /// hold on the node, from before their bodies are read: past it a write
+    /// waits a while or is refused (429), and one larger than all of it is
+    /// refused (413). Unset, a sixteenth of the smaller of the cgroup's
+    /// `memory.max` and the machine's memory, or 128 MiB where neither can
+    /// be read. 0 for no bound.
+    #[arg(long, env = "VELLEV_WAITING_WRITES_MB")]
+    pub waiting_writes_mb: Option<usize>,
+    /// The least speed, in KiB a second, at which the body of any request
+    /// but a query must arrive while the node keeps a bound on waiting
+    /// writes: one that has taken longer than ten seconds and what has
+    /// arrived of it at this
+    /// speed is refused (408). 0 for no least speed.
+    #[arg(long, env = "VELLEV_LEAST_BODY_KIB_PER_SECOND", default_value_t = 256)]
+    pub least_body_kib_per_second: usize,
     /// The share, from 0 to 1, of vector searches that are run again,
     /// exactly, in the background, and the nearest ten each found compared:
     /// the recall of real queries, reported per tenant and collection (see
@@ -373,6 +397,14 @@ pub struct Config {
     /// cgroup has no limit.
     #[arg(long, env = "VELLEV_MEMORY_HARD_LINE_PERCENT", default_value_t = 85, value_parser = hard_line_percent)]
     pub memory_hard_line_percent: u8,
+    /// The most one tenant's data may take in memory, loaded and unflushed,
+    /// as a percentage of the cgroup's `memory.max`: a write that would take
+    /// it past is refused with `over_capacity` (507). 1 to 99, or 0 for no
+    /// such line; none either where the cgroup has no limit. It limits one
+    /// tenant's size, and is no promise that a node can open what it holds:
+    /// see [`DEFAULT_TENANT_MEMORY_PERCENT`].
+    #[arg(long, env = "VELLEV_TENANT_MEMORY_PERCENT", default_value_t = DEFAULT_TENANT_MEMORY_PERCENT, value_parser = clap::value_parser!(u8).range(0..=99))]
+    pub tenant_memory_percent: u8,
     /// The tenants this node serves, by id, comma separated; `*`, the
     /// default, for every one. A request for any other is refused with
     /// `not_served_here` (421), read or write, and is sent on to no other
@@ -805,6 +837,20 @@ impl Config {
             Some(line) => tracing::info!(bytes = line.at, "the hard memory line is set"),
             None => tracing::info!("no hard memory line: it is off, or there is no memory.max"),
         }
+        match settings.waiting_bytes {
+            Some(bytes) => {
+                let source = match self.waiting_writes_mb {
+                    Some(_) => "as set",
+                    None => MemoryFiles::of_this_process().waiting_bytes().1,
+                };
+                tracing::info!(
+                    bytes,
+                    source,
+                    "the most writes waiting for their commit hold"
+                );
+            }
+            None => tracing::info!("no bound on the writes waiting for their commit"),
+        }
         Ok(Node::new(
             Arc::new(Bounded::new(Arc::new(coordinator), within)),
             blobs,
@@ -901,6 +947,15 @@ impl Config {
                 Some(megabytes) => Some(megabytes.saturating_mul(1024 * 1024)),
                 None => memory.unflushed_bytes(),
             },
+            waiting_bytes: Some(match self.waiting_writes_mb {
+                Some(megabytes) => megabytes.saturating_mul(1024 * 1024),
+                None => memory.waiting_bytes().0,
+            })
+            .filter(|bytes| *bytes > 0),
+            least_body_speed: self.least_body_kib_per_second.saturating_mul(1024),
+            // Read before the line takes the files.
+            tenant_capacity: memory.tenant_capacity(self.tenant_memory_percent),
+            write_bytes: memory.write_bytes(),
             hard_line: memory.hard_line(self.memory_hard_line_percent),
             ..Settings::new(node)
         };
@@ -1717,6 +1772,25 @@ pub(crate) mod tests {
         assert_eq!(line(&[]), Some(850_000));
         assert_eq!(line(&["--memory-hard-line-percent", "60"]), Some(600_000));
         assert_eq!(line(&["--memory-hard-line-percent", "0"]), None);
+    }
+
+    #[test]
+    fn a_node_is_set_up_with_its_tenants_share_and_its_most_one_write() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("memory.max"), "2147483648\n").unwrap();
+        let files = MemoryFiles::at(dir.path().join("status"), Some(dir.path().into()));
+        let limits = |args: &[&str]| {
+            let node = NodeId::generate("node");
+            let settings = config(args).settings_reading(node, None, files.clone());
+            let settings = settings.unwrap();
+            (settings.tenant_capacity, settings.write_bytes)
+        };
+        let share = 2_147_483_648 * usize::from(DEFAULT_TENANT_MEMORY_PERCENT) / 100;
+        assert_eq!(limits(&[]), (Some(share), Some(128 << 20)));
+        assert_eq!(
+            limits(&["--tenant-memory-percent", "0"]),
+            (None, Some(128 << 20))
+        );
     }
 
     #[test]

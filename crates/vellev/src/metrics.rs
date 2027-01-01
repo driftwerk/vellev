@@ -33,6 +33,7 @@ use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
 use prometheus_client::metrics::MetricType;
 use prometheus_client::registry::Registry;
 use vellev_node::{BackupStage, Node};
+use vellev_storage::cache_counts::CacheCounts;
 use vellev_storage::failures::{CoordinatorFault, CoordinatorOp, Failures, StoreFault, StoreOp};
 use vellev_storage::timings::{CommitKind, Holder, KeptFor, MergeEnd, MergePhase, Seconds, Timed};
 use vellev_storage::Work;
@@ -195,6 +196,8 @@ pub(crate) struct Sources {
     pub cache: Option<Arc<CacheWatch>>,
     /// What the cache's size limit has done, if there is one.
     pub cache_stats: Option<CacheStatsSource>,
+    /// The waits for other nodes that stop.
+    pub handovers: Arc<crate::handovers::HandOvers>,
     /// The sampler of recall, if the node samples any.
     pub recall: Option<crate::sampler::Sampler>,
     /// The node from when it is made, which may be before it is served
@@ -213,6 +216,7 @@ impl Default for Sources {
             ))),
             cache: None,
             cache_stats: None,
+            handovers: Arc::default(),
             recall: None,
             waiting: Arc::default(),
         }
@@ -710,6 +714,45 @@ fn backups(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt:
         ConstCounter::new(report.failures(stage))
             .encode(family.encode_family(&[("stage", stage.name())])?)?;
     }
+    summaries(encoder, node)
+}
+
+/// What the node remembers of backup records so as not to read them every
+/// pass (DW-1005), and where that did not help.
+fn summaries(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::fmt::Error> {
+    let counts = node.backup_summaries();
+    let counter = ConstCounter::new(0u64);
+    let mut family = encoder.encode_descriptor(
+        "backup_prune_held_back",
+        "Passes that deleted nothing for want of a sure view of the records, by why: a record listed was gone when read (gone), counted whether or not there was anything to prune; a record always kept read otherwise than before (differed), or the records listed changed while the pass ran (listing), both counted only when there was something to delete",
+        None,
+        counter.metric_type(),
+    )?;
+    for (why, count) in [
+        ("gone", counts.held_back_gone),
+        ("differed", counts.held_back_differed),
+        ("listing", counts.held_back_listing),
+    ] {
+        ConstCounter::new(count).encode(family.encode_family(&[("why", why)])?)?;
+    }
+    ConstCounter::new(counts.unfit).encode(encoder.encode_descriptor(
+        "backup_summaries_unfit",
+        "Times what was remembered of a tenant's backup records was not kept, or was dropped, for want of memory: its records are all read on its next pass",
+        None,
+        counter.metric_type(),
+    )?)?;
+    ConstCounter::new(counts.unproven).encode(encoder.encode_descriptor(
+        "backup_records_unproven",
+        "Backup records read and not remembered because the store's ETag was not their MD5: where this grows with every pass, passes read every record",
+        None,
+        counter.metric_type(),
+    )?)?;
+    gauge_of(counts.bytes).encode(encoder.encode_descriptor(
+        "backup_summary_bytes",
+        "About how many bytes the node remembers of backup records, counted in its memory budget",
+        None,
+        MetricType::Gauge,
+    )?)?;
     Ok(())
 }
 
@@ -908,6 +951,21 @@ impl Collector for Counted {
             let counter = ConstCounter::new(count.load(std::sync::atomic::Ordering::Relaxed));
             counter.encode(encoder.encode_descriptor(name, help, None, counter.metric_type())?)?;
         }
+        let mut family = encoder.encode_descriptor(
+            "hand_over_waits",
+            "Waits of a write for a node that was stopping to let its tenant go, by how each ended: let_go, or given up as the time was up (timed_out), too much waited already (no_room) or this node was stopping too (stopping); a caller that stopped waiting is not counted, and a write that waits for one node after another is counted for each",
+            None,
+            MetricType::Counter,
+        )?;
+        for (outcome, count) in self.sources.handovers.ended() {
+            ConstCounter::new(count).encode(family.encode_family(&[("outcome", outcome)])?)?;
+        }
+        gauge_of(self.sources.handovers.waiting_bytes()).encode(encoder.encode_descriptor(
+            "hand_over_waiting_bytes",
+            "Bytes of the bodies of writes that wait now for a node that is stopping to let their tenant go, each counted as at least 64 KiB",
+            None,
+            MetricType::Gauge,
+        )?)?;
         if let Some(stats) = self
             .sources
             .cache_stats
@@ -1023,6 +1081,32 @@ impl Collector for Counted {
                 )?;
             }
         }
+        // As the cache's other series, only of a node that has one.
+        if self.sources.cache.is_some() {
+            let cache = CacheCounts::process();
+            for (name, help, count) in [
+                (
+                    "cache_copy_failures",
+                    "Copies of files (links of one to a new name among them) the cache failed to make on local disk, as the disk refused (full, or a directory it may not write) or did not answer in time; merges' vectors as they are gathered or read back to go up are counted apart, in merge_spill_failures. A turn to write a copy that is not had is left out, and files not copied for want of room are in cache_writes_skipped",
+                    cache.copies_failed(),
+                ),
+                (
+                    "cache_vectors_held",
+                    "Times a segment's vectors were not read from the cache's copy, taken away each time it was fetched, as a cache with too little room may do, and were held instead: read whole into memory on a load, or as built (a merge's in the mapping of the file it was gathered in)",
+                    cache.vectors_held(),
+                ),
+            ] {
+                let counter = ConstCounter::new(count);
+                counter.encode(encoder.encode_descriptor(name, help, None, counter.metric_type())?)?;
+            }
+            let waits = ConstSeconds(cache.loading_waits());
+            waits.encode(encoder.encode_descriptor(
+                "cache_loading_wait_seconds",
+                "How long each wait for a turn to read or write a whole large file on local disk took, however it ended: with a turn, told to ask again, or given up by whoever waited",
+                None,
+                waits.metric_type(),
+            )?)?;
+        }
         if let Some(recall) = &self.sources.recall {
             recall.encode(&mut encoder)?;
         }
@@ -1048,6 +1132,15 @@ impl Collector for Counted {
         let Some(node) = self.node.get() else {
             return Ok(());
         };
+        if let Some(ledger) = node.ledger() {
+            let held = gauge_of(ledger.held_for_bodies());
+            held.encode(encoder.encode_descriptor(
+                "write_bodies_being_read_bytes",
+                "Bytes of the bound on waiting writes held for bodies still being read. Much of the bound held so for long means writes arrive slowly",
+                None,
+                held.metric_type(),
+            )?)?;
+        }
         // As the last sweep found the node, which reading holds no tenant
         // for: a sweep lets go only what nothing else holds.
         let census = node.census();
@@ -1072,12 +1165,12 @@ impl Collector for Counted {
         for (name, help, value) in [
             (
                 "tenants_resident_bytes",
-                "About how many bytes the tenants this node holds take in memory together, as the node reckons them for its memory budget, by how it reckons them (rows: from each row's size), as the last sweep found them: the figure it held to the budget",
+                "About how many bytes the tenants this node holds take in memory together, as the last sweep counted them: each from its rows' sizes, put right by what opening it took. Tenants being opened, abandoned merges and what is kept of backup records are not in it. The memory budget is held to this with those added, and to what the rows alone come to. Its label by=\"rows\" says what it starts from: it is not the rows alone",
                 holding.resident,
             ),
             (
                 "tenant_resident_largest_bytes",
-                "About how many bytes the one tenant this node holds that takes the most takes, reckoned as for the memory budget, as the last sweep found it",
+                "About how many bytes the one tenant this node holds that takes the most takes, counted as in tenants_resident_bytes, from its rows' sizes put right by what opening it took, as the last sweep found it",
                 holding.largest,
             ),
         ] {
@@ -1093,6 +1186,20 @@ impl Collector for Counted {
                 gauge.metric_type(),
             )?)?;
         }
+        let counter = ConstCounter::new(node.replays_without_lots());
+        counter.encode(encoder.encode_descriptor(
+            "replays_without_lots",
+            "Openings of a tenant that replayed its backlog without building lots, as starts that built them ended early three times within a day: if such an open kills the node, start it with more memory. A node killed soon after may not have been scraped: the warning in its log, which names the tenant, is the reliable sign",
+            None,
+            counter.metric_type(),
+        )?)?;
+        let gauge = gauge_of(node.opens_abandoned_bytes());
+        gauge.encode(encoder.encode_descriptor(
+            "opens_abandoned_bytes",
+            "About how many bytes are held by openings of tenants given up for getting no further, whose work has not ended: while they leave no room, tenants with a backlog are not opened",
+            None,
+            gauge.metric_type(),
+        )?)?;
         if let Some(budget) = node.memory_budget() {
             let gauge = gauge_of(budget);
             gauge.encode(encoder.encode_descriptor(
@@ -1105,7 +1212,7 @@ impl Collector for Counted {
         let gauge = ConstGauge::new(i64::try_from(node.unsettled()).unwrap_or(i64::MAX));
         gauge.encode(encoder.encode_descriptor(
             "tenants_unsettled",
-            "Tenants this node writes for with a flush or merge due or under way",
+            "Tenants this node writes for with a flush or merge due or under way; a merge there is no room for stays due until there is, with no time limit (for memory, see vellev_merges_skipped_total{reason=\"no_room_in_memory\"})",
             None,
             gauge.metric_type(),
         )?)?;
@@ -1207,6 +1314,13 @@ impl Collector for Counted {
         for (outcome, count) in [("opened", opened), ("failed", failed)] {
             ConstCounter::new(count).encode(family.encode_family(&[("outcome", outcome)])?)?;
         }
+        let counter = ConstCounter::new(node.opens_given_up_for_a_copy());
+        counter.encode(encoder.encode_descriptor(
+            "opens_given_up_for_a_copy",
+            "Writers not opened as the node's copy of the tenant was still in use",
+            None,
+            counter.metric_type(),
+        )?)?;
         let merges = node.merges();
         let counter = ConstCounter::new(node.sweeps());
         counter.encode(encoder.encode_descriptor(
@@ -1262,6 +1376,14 @@ impl Collector for Counted {
         gauge.encode(encoder.encode_descriptor(
             "tenants_spared_bytes",
             "About how many bytes the tenants sweeps are keeping for a merge or a busy building lock hold",
+            None,
+            gauge.metric_type(),
+        )?)?;
+        let over = node.over_budget();
+        let gauge = ConstGauge::new(i64::try_from(over).unwrap_or(i64::MAX));
+        gauge.encode(encoder.encode_descriptor(
+            "memory_over_budget",
+            "Bytes the last sweep left the node over its memory budget with nothing more it would let go: the more of its tenants' rows' reckoning, and what their loads took with the loads under way, each with abandoned merges; 0 within it. Tenants in use or kept for a merge stay, as do, when only loads put it over, those used of late or last. A load ending mid-sweep counts twice that once, which can also let go tenants: alert only on several sweeps in a row",
             None,
             gauge.metric_type(),
         )?)?;
@@ -1445,6 +1567,41 @@ impl Collector for Counted {
                 "Writes refused as the node had no memory for them",
                 flushing.full,
             ),
+            (
+                "writes_held_at_memory_line",
+                "Those of writes_held_for_memory refused as the whole node's memory was at its line, whatever their own tenant held",
+                flushing.full_at_line,
+            ),
+            (
+                "writes_held_for_vectors",
+                "Writes refused while as many waited for their vectors to be made as may",
+                flushing.vectors_full,
+            ),
+            (
+                "writes_held_for_unflushable",
+                "Writes refused as rows that could not be flushed, their tenant's flushes failing or its hold out, held as much as they may",
+                flushing.unflushable,
+            ),
+            (
+                "writes_over_capacity",
+                "Writes refused for good as their tenant's data would not fit its share of the node",
+                flushing.over_capacity,
+            ),
+            (
+                "writes_held_for_own_writes",
+                "Writes refused for now as they would fit their tenant's share of the node but for its writes not yet flushed or still being made",
+                flushing.own_writes,
+            ),
+            (
+                "writes_held_for_dead_rows",
+                "Writes refused for now while rows deleted or replaced take their tenant past its share of the node",
+                flushing.full_of_dead,
+            ),
+            (
+                "writes_never_fitting",
+                "Writes refused for good as their tenant holds dead rows that no merge on this node can give back",
+                flushing.never_fit,
+            ),
         ] {
             let counter = ConstCounter::new(count);
             counter.encode(encoder.encode_descriptor(
@@ -1502,6 +1659,36 @@ pub(crate) async fn timed<F: Future>(stage: Stage, future: F) -> F::Output {
     let output = future.await;
     record(stage, began.elapsed());
     output
+}
+
+/// A stage a request goes through in more than one part, as one that takes
+/// its reader again once its text is embedded: recorded once, the parts
+/// added up, when this is dropped.
+pub(crate) struct InParts {
+    stage: Stage,
+    took: Option<Duration>,
+}
+
+impl InParts {
+    pub(crate) fn of(stage: Stage) -> Self {
+        Self { stage, took: None }
+    }
+
+    /// `future`, as one part of the stage; not if it is dropped unfinished.
+    pub(crate) async fn timed<F: Future>(&mut self, future: F) -> F::Output {
+        let began = Instant::now();
+        let output = future.await;
+        *self.took.get_or_insert(Duration::ZERO) += began.elapsed();
+        output
+    }
+}
+
+impl Drop for InParts {
+    fn drop(&mut self) {
+        if let Some(took) = self.took {
+            record(self.stage, took);
+        }
+    }
 }
 
 /// Record what a read of the request on this task did, and that the read

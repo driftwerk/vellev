@@ -70,10 +70,23 @@ impl ApiError {
         Self::new(Code::Unavailable, message)
     }
 
+    /// Whether what was asked had no effect, and may be asked again.
+    pub(crate) fn is_unavailable(&self) -> bool {
+        self.problem.code == Code::Unavailable
+    }
+
     /// This failure, with word of how long to wait before asking again.
     pub fn after(self, wait: std::time::Duration) -> Self {
         Self {
             retry_after: Some(wait),
+            ..self
+        }
+    }
+
+    /// This failure, with `wait` to wait where it has none of its own.
+    pub(crate) fn or_after(self, wait: std::time::Duration) -> Self {
+        Self {
+            retry_after: self.retry_after.or(Some(wait)),
             ..self
         }
     }
@@ -278,9 +291,13 @@ impl From<NodeError> for ApiError {
             NodeError::BackingUp(_)
             | NodeError::Restoring(_)
             | NodeError::NotLost(_)
+            | NodeError::NotRestartable(_)
             | NodeError::Keyed(_) => Self::new(Code::Conflict, error.to_string()),
             NodeError::Purging { wait, .. } => {
                 Self::new(Code::Purging, error.to_string()).after(wait)
+            }
+            NodeError::Opening { wait, .. } | NodeError::CopyHeld { wait, .. } => {
+                Self::unavailable(error.to_string()).after(wait)
             }
             NodeError::Reused { .. } => {
                 Self::refused(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
@@ -294,6 +311,8 @@ impl From<NodeError> for ApiError {
             | NodeError::DatabaseUnchecked(_)
             | NodeError::Busy
             | NodeError::Lost(_)
+            | NodeError::OpenStalled(_)
+            | NodeError::OpenRefused(_)
             | NodeError::MergeStopped(_)
             | NodeError::ClaimLost(_)
             | NodeError::Behind(_) => Self::unavailable(error.to_string()),
@@ -304,18 +323,22 @@ impl From<NodeError> for ApiError {
             }
             NodeError::Limited { wait, .. }
             | NodeError::Backlogged { wait, .. }
-            | NodeError::Full { wait, .. } => Self {
+            | NodeError::Full { wait, .. }
+            | NodeError::WaitingFull { wait, .. }
+            | NodeError::OwnWrites { wait, .. } => Self {
                 retry_after: Some(wait),
                 ..Self::new(Code::Limited, error.to_string())
             },
-            NodeError::TooLarge { limit, .. } => {
+            NodeError::OverCapacity { .. } => Self::new(Code::OverCapacity, error.to_string()),
+            NodeError::TooLarge { limit, .. } | NodeError::WriteTooLarge { limit, .. } => {
                 let message = error.to_string();
                 let mut error = Self::new(Code::TooLarge, message);
                 error.problem.limit = Some(Limit::new(Bounded::HeldBytes, limit as u64));
                 error
             }
             NodeError::Storage(error) => error.into(),
-            NodeError::KeyLookup(error) => error.as_ref().into(),
+            NodeError::OpenFailed(error) => error.as_ref().into(),
+            NodeError::KeyLookup(error) | NodeError::LoadFailed(error) => error.as_ref().into(),
             NodeError::KeyLookupPanicked => {
                 Self::new(Code::Internal, "the node failed to serve the request")
             }
@@ -344,6 +367,13 @@ mod tests {
     use vellev_embed::EmbedError;
     use vellev_storage::Refusal;
 
+    use vellev_core::{Bm25, Collection, Distance, Embedding, EmbeddingProvider, NodeId};
+    use vellev_embed::Embedders;
+    use vellev_node::{Node, OpeningHeld};
+    use vellev_storage::blobs::{Blobs, Listed, ObjectBlobs};
+    use vellev_storage::coordinator::MemoryCoordinator;
+    use vellev_storage::Mutation;
+
     use super::*;
 
     fn told(error: impl Into<ApiError>) -> (StatusCode, Code) {
@@ -364,6 +394,35 @@ mod tests {
         );
     }
 
+    /// DW-1214. A read told of the load it waited on is answered as the one
+    /// that loaded: by what failed, with no time to wait.
+    #[test]
+    fn a_failed_load_is_answered_as_the_storage_error_it_is() {
+        let answered = |error| {
+            let ApiError {
+                status,
+                problem,
+                retry_after,
+            } = NodeError::LoadFailed(Arc::new(error)).into();
+            (status, problem.code, retry_after)
+        };
+        let unfetched = StorageError::Blob {
+            key: "acme/0/log/1".into(),
+            source: "connection reset".into(),
+        };
+        assert_eq!(
+            answered(unfetched),
+            (StatusCode::SERVICE_UNAVAILABLE, Code::Unavailable, None)
+        );
+        let gone = StorageError::Missing {
+            key: "acme/0/log/1".into(),
+        };
+        assert_eq!(
+            answered(gone),
+            (StatusCode::INTERNAL_SERVER_ERROR, Code::Internal, None)
+        );
+    }
+
     /// What a node at capacity says of a write (DW-1052): that it may be
     /// sent again, and when.
     #[test]
@@ -371,6 +430,7 @@ mod tests {
         let refused = NodeError::Full {
             tenant: TenantId::new("code").unwrap(),
             wait: std::time::Duration::from_secs(1),
+            why: "the node has no memory for more writes now",
         };
         let ApiError {
             status,
@@ -730,5 +790,110 @@ mod tests {
             missing(StorageError::Closed.into()),
             (StatusCode::SERVICE_UNAVAILABLE, None)
         );
+    }
+
+    /// The error the lookup is made to fail with.
+    type Failure = fn(String) -> StorageError;
+
+    /// A store that fails its reads while told to, or says the files read
+    /// are not there.
+    #[derive(Debug)]
+    struct Failing {
+        inner: Arc<dyn Blobs>,
+        with: std::sync::Mutex<Option<Failure>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Blobs for Failing {
+        async fn put(&self, key: &str, bytes: bytes::Bytes) -> vellev_storage::Result<()> {
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> vellev_storage::Result<bytes::Bytes> {
+            let with = *self.with.lock().unwrap();
+            match with {
+                Some(failure) => Err(failure(key.to_string())),
+                None => self.inner.get(key).await,
+            }
+        }
+        async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// Callers that share an opening that fails are answered as one that
+    /// opens alone is: no write of theirs was begun, so none is uncertain.
+    #[tokio::test]
+    async fn a_failed_opening_is_answered_the_same_shared_or_alone() {
+        let unreachable: fn(String) -> StorageError = |key| StorageError::Blob {
+            key,
+            source: "the store did not answer".into(),
+        };
+        let missing: fn(String) -> StorageError = |key| StorageError::Missing { key };
+        for (failure, expected) in [(unreachable, Code::Unavailable), (missing, Code::Internal)] {
+            let coordinator = Arc::new(MemoryCoordinator::default());
+            let memory = Arc::new(object_store::memory::InMemory::new());
+            let store = Arc::new(Failing {
+                inner: Arc::new(ObjectBlobs::new(memory)),
+                with: Default::default(),
+            });
+            let node = || {
+                let settings = vellev_node::Settings {
+                    warm: None,
+                    ..vellev_node::Settings::new(NodeId::generate("node"))
+                };
+                Node::new(
+                    coordinator.clone(),
+                    store.clone(),
+                    Arc::new(Embedders::new(Default::default())),
+                    settings,
+                )
+            };
+            let acme = TenantId::new("acme").unwrap();
+            let first = node();
+            first.create_tenant(&acme).await.unwrap();
+            let held = first.tenant(&acme).await.unwrap();
+            let notes = Collection {
+                name: CollectionName::new("notes").unwrap(),
+                properties: vec![],
+                embedding: Embedding {
+                    provider: EmbeddingProvider::None,
+                    model: "stand-in".into(),
+                    dimensions: 2,
+                    query_prefix: None,
+                    document_prefix: None,
+                    properties: vec![],
+                },
+                distance: Distance::Cosine,
+                bm25: Bm25::default(),
+                access_rule: None,
+                backup: true,
+            };
+            // Committed, and in no segment: what the next to open reads.
+            held.write(vec![Mutation::CreateCollection(Box::new(notes))])
+                .await
+                .unwrap();
+            first.shutdown().await;
+            *store.with.lock().unwrap() = Some(failure);
+
+            let alone = node().tenant(&acme).await.expect_err("it opened");
+            let alone = told(alone);
+            assert_eq!(alone.1, expected);
+
+            let shared = node();
+            shared.hold_openings(OpeningHeld::Waiting);
+            let caller = || {
+                let (node, acme) = (shared.clone(), acme.clone());
+                tokio::spawn(async move { node.tenant(&acme).await.expect_err("it opened") })
+            };
+            let callers = [caller(), caller()];
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            shared.hold_openings(OpeningHeld::Not);
+            for caller in callers {
+                assert_eq!(told(caller.await.unwrap()), alone);
+            }
+        }
     }
 }

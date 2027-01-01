@@ -580,7 +580,7 @@ async fn a_clean_that_gives_way_while_deleting_is_not_done_with() {
     let all = deleted_at_once(60).await;
     let (cluster, slow, writer) = much_to_delete(60).await;
     slow.delete_millis.store(1_000, Ordering::SeqCst);
-    let (cut, flushed) = tokio::join!(writer.clean_giving_way(Duration::ZERO), async {
+    let (cut, flushed) = tokio::join!(writer.clean_yielding(Duration::ZERO, &|| false), async {
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         writer.flush().await
     });
@@ -591,7 +591,10 @@ async fn a_clean_that_gives_way_while_deleting_is_not_done_with() {
     assert!(writer.holds_walk_turn().await);
 
     slow.delete_millis.store(0, Ordering::SeqCst);
-    let rest = writer.clean_giving_way(Duration::ZERO).await.unwrap();
+    let rest = writer
+        .clean_yielding(Duration::ZERO, &|| false)
+        .await
+        .unwrap();
     assert_eq!(cut + rest, all);
     assert!(!writer.clean_unfinished());
     assert!(!writer.holds_walk_turn().await);
@@ -629,7 +632,7 @@ async fn giving_way_after_a_full_lot_leaves_the_clean_unfinished() {
         writer.commit(vec![written(n)]).await.unwrap();
     }
     slow.read_millis.store(5_000, Ordering::SeqCst);
-    let (second, flushed) = tokio::join!(writer.clean_giving_way(Duration::ZERO), async {
+    let (second, flushed) = tokio::join!(writer.clean_yielding(Duration::ZERO, &|| false), async {
         tokio::time::sleep(Duration::from_secs(1)).await;
         writer.flush().await
     });

@@ -1693,6 +1693,9 @@ impl Held for Claimed {
     async fn held(&self) -> vellev_storage::Result<bool> {
         Ok(true)
     }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
     fn still(&self) -> bool {
         true
     }
@@ -2660,7 +2663,7 @@ async fn a_clean_gives_way_to_a_merge_at_its_commit() {
     let lock = writer.building_when_free().await;
     // The lock is queued for in turn: the clean first, which one poll puts
     // there, then the merge.
-    let mut cleaning = Box::pin(writer.clean_giving_way(Duration::ZERO));
+    let mut cleaning = Box::pin(writer.clean_yielding(Duration::ZERO, &|| false));
     assert!(futures::poll!(&mut cleaning).is_pending());
     gate.release.notify_one();
     until(60, "the merge never came for the lock", || {

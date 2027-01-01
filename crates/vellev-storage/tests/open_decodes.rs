@@ -190,3 +190,40 @@ async fn an_open_given_up_leaves_no_slot_held() {
     comes("a slot was kept", || decodes.held().is_empty()).await;
     ended(open(&one)).await;
 }
+
+/// DW-1214. A copy's load that has ended with decodes still running has not
+/// let go of what it is to be freed with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_load_given_up_is_not_freed_while_its_decodes_run() {
+    let _alone = ALONE.lock().await;
+    let decodes = Decodes::shared();
+    decodes.set_slots(2);
+    let (one, _) = segmented().await;
+    let gone = Arc::new(tokio::sync::watch::Sender::new(()));
+    let freed = gone.subscribe();
+    decodes.hold(true);
+    let load = tokio::spawn({
+        let (key, blobs) = (one.key.clone(), one.blobs.clone());
+        let coordinator = one.coordinator.clone();
+        async move {
+            let committed = coordinator.committed(&key).await.unwrap().unwrap();
+            vellev_storage::Follower::open_closing(
+                key,
+                blobs,
+                coordinator,
+                &committed,
+                Some(1),
+                &gone,
+            )
+            .await
+            .map(drop)
+        }
+    });
+    comes("the load never filled the slots", || decodes.held() == [2]).await;
+    load.abort();
+    assert!(load.await.unwrap_err().is_cancelled());
+    a_while().await;
+    assert!(freed.has_changed().is_ok(), "freed while its decodes ran");
+    decodes.hold(false);
+    comes("never freed", || freed.has_changed().is_err()).await;
+}

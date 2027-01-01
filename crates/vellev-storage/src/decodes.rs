@@ -24,6 +24,8 @@ pub struct Decodes {
     /// What opens may fetch beyond their own, shared between them: one
     /// segment's files for each slot.
     spare: Semaphore,
+    /// Slots let go: what one waiting for a slot watches.
+    moved: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -54,6 +56,7 @@ impl Drop for Slot {
             state.put_back(self.open);
             self.decodes.grant(&mut state);
         });
+        self.decodes.moved.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -83,6 +86,7 @@ impl Decodes {
                 let_go: Condvar::new(),
                 opens: AtomicU64::new(0),
                 spare: Semaphore::new(cores),
+                moved: AtomicU64::new(0),
             })
         })
     }
@@ -98,11 +102,14 @@ impl Decodes {
     /// failed lets its leaves go at once, while what it is decoding keeps
     /// its files until it ends: at most one segment more for each slot.
     pub(crate) async fn fetching<'a>(&'a self, own: &'a Semaphore) -> Option<SemaphorePermit<'a>> {
-        tokio::select! {
-            biased;
-            permit = own.acquire() => permit.ok(),
-            permit = self.spare.acquire() => permit.ok(),
-        }
+        crate::account::while_others_get_on(&self.moved, async {
+            tokio::select! {
+                biased;
+                permit = own.acquire() => permit.ok(),
+                permit = self.spare.acquire() => permit.ok(),
+            }
+        })
+        .await
     }
 
     /// A number for an open, by which its slots are counted.
@@ -124,7 +131,9 @@ impl Decodes {
             });
             slot
         };
-        slot.await.ok()
+        crate::account::while_others_get_on(&self.moved, slot)
+            .await
+            .ok()
     }
 
     /// Give each free slot to the first waiting open that may hold another.

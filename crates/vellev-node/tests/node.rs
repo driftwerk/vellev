@@ -18,9 +18,9 @@ use vellev_core::{
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{
-    BackupStage, ClaimClock, Freshness, Node, NodeError, Reader, RequestBounds, Served, Settings,
-    ShippedPoint, Tenant, LET_GO_FLUSH_WITHIN, LOOKED_OVER_EVERY, RELEASES_AT_ONCE, RELEASE_WITHIN,
-    REMEMBERED, WORST_BACKUPS,
+    BackupStage, ClaimClock, Freshness, Marked, Node, NodeError, OpeningHeld, Reader,
+    RequestBounds, Served, Settings, ShippedPoint, Tenant, LET_GO_FLUSH_WITHIN, LOOKED_OVER_EVERY,
+    RELEASES_AT_ONCE, RELEASE_WITHIN, REMEMBERED, WORST_BACKUPS,
 };
 use vellev_storage::backups::{Backup, Backups, DELETED_AT_ONCE};
 use vellev_storage::blobs::{Blobs, CachedBlobs, Listed, ObjectBlobs};
@@ -30,7 +30,9 @@ use vellev_storage::coordinator::{
     Restored, TenantKey, Versions, MAX_BACKUP_HOLD,
 };
 use vellev_storage::format::{decode_head, Head};
-use vellev_storage::{Batch, Mutation, Outcome, Refused, State, StorageError, Transfers, Writer};
+use vellev_storage::{
+    Batch, Mutation, Outcome, Receipt, Refused, State, StorageError, Transfers, Writer,
+};
 
 const LEASE: Duration = Duration::from_secs(30);
 
@@ -40,6 +42,17 @@ enum Fault {
     Fails,
     /// The next write fails, and then they go right again.
     FailsOnce,
+    /// Every write is refused for permission, which is not tried again.
+    Refused,
+    /// The next write is refused for permission, and then they go right
+    /// again.
+    RefusedOnce,
+    /// The next write lands and reports an error, and then they go right
+    /// again.
+    LandsThenFailsOnce,
+    /// Every write fails until then, as of a store that throttles for a
+    /// while, and goes right from then on.
+    FailsUntil(tokio::time::Instant),
     NeverAnswers,
     /// Each write waits for a permit from [`Store::gate`], then goes right.
     Gated,
@@ -67,6 +80,10 @@ struct Store {
     slow_under: std::sync::Mutex<Option<(&'static str, Duration)>>,
     /// How long each delete takes, when deletes are to be slow.
     slow_deleting: std::sync::Mutex<Option<Duration>>,
+    /// Whether a read of a segment file takes a day, and how many have
+    /// been asked for so.
+    segments_stuck: AtomicBool,
+    segments_waited_for: AtomicUsize,
     /// The prefixes whose cached copies were dropped.
     forgotten: std::sync::Mutex<Vec<String>>,
     /// When each vectors file was asked to be written, right or wrong:
@@ -74,11 +91,17 @@ struct Store {
     vectors_written: std::sync::Mutex<Vec<tokio::time::Instant>>,
     /// Permits for [`Fault::Gated`] writes, none to begin with.
     gate: tokio::sync::Semaphore,
+    /// How many writes have come to the gate.
+    gated: AtomicUsize,
     /// Whether the next write of a file of a merge's panics.
     merged_panics: AtomicBool,
     /// How many writes of a segment were asked for, right or wrong: as a
     /// flush comes to them once its vectors are up.
     segments_written: AtomicUsize,
+    /// How many writes of a log file were asked for, right or wrong.
+    logs_written: AtomicUsize,
+    /// Set for the write under way to report an error once it has landed.
+    failing_once_landed: AtomicBool,
     /// How many listings were asked for: cleaning up lists the tenant.
     listings: AtomicUsize,
     /// How many deletes were asked for.
@@ -108,12 +131,22 @@ impl Store {
         if key.ends_with(".segment") {
             self.segments_written.fetch_add(1, Ordering::SeqCst);
         }
+        if key.ends_with(".log") {
+            self.logs_written.fetch_add(1, Ordering::SeqCst);
+        }
         let fault = {
             let mut faulty = self.faulty.lock().unwrap();
             let fault = faulty
                 .filter(|(kind, _)| key.ends_with(&format!(".{kind}")))
                 .map(|(_, fault)| fault);
-            if let Some(Fault::FailsOnce | Fault::Panics | Fault::GatedFailsOnce) = fault {
+            if let Some(
+                Fault::FailsOnce
+                | Fault::RefusedOnce
+                | Fault::LandsThenFailsOnce
+                | Fault::Panics
+                | Fault::GatedFailsOnce,
+            ) = fault
+            {
                 *faulty = None;
             }
             fault
@@ -130,9 +163,27 @@ impl Store {
             std::future::pending::<()>().await;
         }
         if let Some(Fault::Gated | Fault::GatedFailsOnce) = fault {
+            self.gated.fetch_add(1, Ordering::SeqCst);
             self.gate.acquire().await.expect("gate open").forget();
         }
-        let failed = fault.is_some_and(|fault| !matches!(fault, Fault::Gated | Fault::Panics));
+        if let Some(Fault::Refused | Fault::RefusedOnce) = fault {
+            return Err(StorageError::Blob {
+                key: key.into(),
+                source: Box::new(object_store::Error::PermissionDenied {
+                    path: key.into(),
+                    source: "refused, as a test asks".into(),
+                }),
+            });
+        }
+        if let Some(Fault::LandsThenFailsOnce) = fault {
+            self.failing_once_landed.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        let failed = fault.is_some_and(|fault| match fault {
+            Fault::Gated | Fault::Panics => false,
+            Fault::FailsUntil(until) => tokio::time::Instant::now() < until,
+            _ => true,
+        });
         if self.failing.load(Ordering::SeqCst) || failed {
             return Err(StorageError::Blob {
                 key: key.into(),
@@ -147,7 +198,14 @@ impl Store {
 impl Blobs for Store {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         self.written(key).await?;
-        self.inner.put(key, bytes).await
+        self.inner.put(key, bytes).await?;
+        if self.failing_once_landed.swap(false, Ordering::SeqCst) {
+            return Err(StorageError::Blob {
+                key: key.into(),
+                source: "its answer was lost".into(),
+            });
+        }
+        Ok(())
     }
     /// Goes wrong as a write of the same file whole does.
     async fn put_parts(
@@ -168,6 +226,10 @@ impl Blobs for Store {
             if key.starts_with(prefix) {
                 tokio::time::sleep(delay).await;
             }
+        }
+        if key.ends_with(".segment") && self.segments_stuck.load(Ordering::SeqCst) {
+            self.segments_waited_for.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
         }
         let once = self.failing_once.swap(false, Ordering::SeqCst);
         if self.unreadable.load(Ordering::SeqCst) || once {
@@ -230,11 +292,16 @@ impl Cluster {
                 slow: std::sync::Mutex::new(None),
                 slow_under: std::sync::Mutex::new(None),
                 slow_deleting: std::sync::Mutex::new(None),
+                segments_stuck: AtomicBool::new(false),
+                segments_waited_for: AtomicUsize::new(0),
                 forgotten: std::sync::Mutex::default(),
                 vectors_written: std::sync::Mutex::default(),
                 gate: tokio::sync::Semaphore::new(0),
+                gated: AtomicUsize::new(0),
                 merged_panics: AtomicBool::new(false),
                 segments_written: AtomicUsize::new(0),
+                logs_written: AtomicUsize::new(0),
+                failing_once_landed: AtomicBool::new(false),
                 listings: AtomicUsize::new(0),
                 deletes: AtomicUsize::new(0),
                 holding_a_delete: AtomicBool::new(false),
@@ -513,6 +580,122 @@ async fn a_tenant_is_written_by_one_node_until_it_lets_go_or_its_hold_runs_out()
     ));
     back.write(vec![note(5, "ant", None)]).await.unwrap();
     assert_eq!(back.read(count), 3);
+}
+
+/// A store that throttles for a few seconds costs a write time, not the
+/// tenant its writer (DW-1170).
+#[tokio::test]
+async fn a_log_put_that_fails_for_five_seconds_is_tried_until_it_lands() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    cluster.store.fault(Some(("log", Fault::FailsUntil(until))));
+    acme.write(vec![note(2, "hen", None)])
+        .await
+        .expect("acknowledged once the store takes the file");
+    assert!(tokio::time::Instant::now() >= until);
+    assert!(Arc::ptr_eq(
+        &acme,
+        &node.tenant(&tenant("acme")).await.unwrap()
+    ));
+    acme.write(vec![note(3, "owl", None)]).await.unwrap();
+    assert_eq!(acme.read(count), 3);
+}
+
+/// The put is tried again, the tries end within the lease, and the writer
+/// then closes (DW-1170).
+#[tokio::test]
+async fn a_log_put_that_keeps_failing_closes_the_writer_within_the_lease() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+
+    let before = cluster.store.logs_written.load(Ordering::SeqCst);
+    cluster.store.fault(Some(("log", Fault::Fails)));
+    let failed = tokio::time::timeout(LEASE, acme.write(vec![note(2, "hen", None)]))
+        .await
+        .expect("given up within the lease");
+    assert!(failed.is_err());
+    cluster.store.fault(None);
+    let tries = cluster.store.logs_written.load(Ordering::SeqCst) - before;
+    assert!(tries > 1, "{tries} tries");
+    let closed = acme.write(vec![note(2, "hen", None)]).await.unwrap_err();
+    assert!(
+        matches!(&closed, NodeError::Storage(error) if matches!(error.root(), StorageError::Closed)),
+        "{closed}"
+    );
+}
+
+/// A store that refuses whoever asks is not asked again (DW-1170).
+#[tokio::test]
+async fn a_log_put_refused_for_permission_is_not_tried_again() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+
+    let before = cluster.store.logs_written.load(Ordering::SeqCst);
+    cluster.store.fault(Some(("log", Fault::Refused)));
+    let failed = tokio::time::timeout(
+        Duration::from_secs(5),
+        acme.write(vec![note(2, "hen", None)]),
+    )
+    .await
+    .expect("given up at once");
+    assert!(failed.is_err());
+    cluster.store.fault(None);
+    assert_eq!(
+        cluster.store.logs_written.load(Ordering::SeqCst),
+        before + 1
+    );
+    let closed = acme.write(vec![note(2, "hen", None)]).await.unwrap_err();
+    assert!(
+        matches!(&closed, NodeError::Storage(error) if matches!(error.root(), StorageError::Closed)),
+        "{closed}"
+    );
+}
+
+/// The next try writes the same file over the one that landed (DW-1170).
+#[tokio::test]
+async fn a_log_put_that_landed_and_reported_an_error_is_acknowledged() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    node.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = node.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+
+    let before = cluster.store.logs_written.load(Ordering::SeqCst);
+    cluster
+        .store
+        .fault(Some(("log", Fault::LandsThenFailsOnce)));
+    acme.write(vec![note(2, "hen", None)])
+        .await
+        .expect("acknowledged by the try after the one that landed");
+    assert_eq!(
+        cluster.store.logs_written.load(Ordering::SeqCst),
+        before + 2
+    );
+    assert!(Arc::ptr_eq(
+        &acme,
+        &node.tenant(&tenant("acme")).await.unwrap()
+    ));
+    acme.write(vec![note(3, "owl", None)]).await.unwrap();
+    assert_eq!(acme.read(count), 3);
 }
 
 #[tokio::test]
@@ -899,7 +1082,7 @@ async fn a_writer_lost_to_a_failed_flush_is_replaced_on_the_next_call() {
         &node.tenant(&tenant("acme")).await.unwrap()
     ));
 
-    cluster.store.fault(Some(("manifest", Fault::Fails)));
+    cluster.store.fault(Some(("manifest", Fault::Refused)));
     assert!(acme.flush().await.is_err());
     cluster.store.fault(None);
 
@@ -1115,7 +1298,7 @@ async fn a_restore_asked_for_again_after_a_try_that_failed_is_made_on_the_tenant
     // The first try reads slowly and then fails as it commits, closing the
     // writer, while the second waits for it.
     *cluster.store.slow.lock().unwrap() = Some(Duration::from_millis(25));
-    cluster.store.fault(Some(("manifest", Fault::FailsOnce)));
+    cluster.store.fault(Some(("manifest", Fault::RefusedOnce)));
     let restoring = || {
         let (node, acme) = (node.clone(), acme.clone());
         tokio::spawn(async move { node.restore(&acme, point, request).await })
@@ -1213,7 +1396,7 @@ async fn a_restore_that_fails_as_it_commits_has_the_tenant_opened_afresh() {
         .unwrap();
     opened.write(vec![note(2, "hen", None)]).await.unwrap();
 
-    cluster.store.fault(Some(("manifest", Fault::Fails)));
+    cluster.store.fault(Some(("manifest", Fault::Refused)));
     assert!(node
         .restore(&acme, Point::Position(kept.position), RequestId::generate())
         .await
@@ -1286,7 +1469,7 @@ async fn a_merge_stopped_by_a_write_that_closed_the_writer_is_counted_as_the_lea
     let cluster = Cluster::new();
     let node = cluster.node();
     let (opened, _, request) = merged_by_a_request(&node, &tenant("acme")).await;
-    cluster.store.fault(Some(("log", Fault::Fails)));
+    cluster.store.fault(Some(("log", Fault::Refused)));
     assert!(opened.write(vec![note(7, "owl", None)]).await.is_err());
     cluster.store.fault(None);
     assert_eq!(node.merges().stopped, LEASE_LOST);
@@ -1301,7 +1484,7 @@ async fn a_merge_stopped_by_a_restore_that_closed_the_writer_is_counted_as_the_l
     let node = cluster.node();
     let acme = tenant("acme");
     let (_opened, kept, request) = merged_by_a_request(&node, &acme).await;
-    cluster.store.fault(Some(("manifest", Fault::Fails)));
+    cluster.store.fault(Some(("manifest", Fault::Refused)));
     assert!(node
         .restore(&acme, Point::Position(kept.position), RequestId::generate())
         .await
@@ -2145,38 +2328,81 @@ async fn acquire_gated(
 }
 
 /// Review of 31452e7, M1: a node that has shut down renews no lease. An
-/// opening held in `Writer::open`, its lease acquired, is not waited for by
-/// shutdown, and once shutdown returns its lease is renewed no more: it runs
-/// out at its TTL.
+/// opening held in its reads of the store, its lease acquired, is not waited
+/// for by shutdown, and once shutdown returns its lease is renewed no more: it
+/// runs out at its TTL. Here it is held sizing what it has to replay.
 #[tokio::test(start_paused = true)]
 async fn a_stuck_opening_s_lease_is_renewed_no_more_once_shutdown_returns() {
+    stuck_opening_s_lease(HeldIn::Sizing).await;
+}
+
+/// As above, held in `Writer::open`: sizing reads no segment file, and the
+/// load does.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_load_s_lease_is_renewed_no_more_once_shutdown_returns() {
+    stuck_opening_s_lease(HeldIn::Load).await;
+}
+
+enum HeldIn {
+    Sizing,
+    Load,
+}
+
+async fn stuck_opening_s_lease(held_in: HeldIn) {
     let cluster = Cluster::new();
     let stuck = tenant("stuck");
-    let first = cluster.node();
+    // For a load to read a segment, the tenant has to be flushed into one: a
+    // shutdown flushes nothing.
+    let first = match held_in {
+        HeldIn::Sizing => cluster.node(),
+        HeldIn::Load => cluster.node_with(1),
+    };
     first.create_tenant(&stuck).await.unwrap();
     let held = first.tenant(&stuck).await.unwrap();
     held.write(vec![schema(EmbeddingProvider::None)])
         .await
         .unwrap();
     held.write(ten_notes(0)).await.unwrap();
+    if let HeldIn::Load = held_in {
+        until("the flush", || held.read(State::unflushed) == 0).await;
+    }
     drop(held);
     first.shutdown().await;
     let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
     let node = node_over_budget(&cluster, &coordinator, |settings| {
         settings.memory = None;
+        // Whoever asked waits on: the opening is seen to go on by its caller.
+        settings.open_answer_within = Duration::from_secs(24 * 60 * 60);
     });
     let opening = acquire_gated(&coordinator, &node, stuck).await;
-    // Its reads take a day: it holds its lease in Writer::open.
-    *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(24 * 60 * 60));
+    // Its reads take a day: it holds its lease.
+    match held_in {
+        HeldIn::Sizing => {
+            *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(24 * 60 * 60));
+        }
+        HeldIn::Load => cluster.store.segments_stuck.store(true, Ordering::SeqCst),
+    }
     coordinator.acquire_gate.add_permits(1);
     until("the opening's lease", || {
         coordinator.acquires_waiting.load(Ordering::SeqCst) == 0
     })
     .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
+    if let HeldIn::Load = held_in {
+        until("the load's read of a segment", || {
+            cluster.store.segments_waited_for.load(Ordering::SeqCst) > 0
+        })
+        .await;
+    }
     assert!(
         !given_up(&cluster, "stuck").await,
         "the opening holds no lease"
+    );
+    let loading = cluster.store.segments_waited_for.load(Ordering::SeqCst) > 0;
+    assert_eq!(
+        loading,
+        matches!(held_in, HeldIn::Load),
+        "where the opening is held"
     );
     let bound = RELEASE_WITHIN + Duration::from_secs(1);
     tokio::time::timeout(bound, node.shutdown())
@@ -2188,7 +2414,9 @@ async fn a_stuck_opening_s_lease_is_renewed_no_more_once_shutdown_returns() {
         tokio::time::sleep(Duration::from_secs(1)).await;
         cluster.clock.advance(Duration::from_secs(1));
     }
-    assert!(!opening.is_finished(), "the opening ended");
+    if opening.is_finished() {
+        panic!("the opening ended: {:?}", opening.await);
+    }
     assert_eq!(
         coordinator.lease_renewals.load(Ordering::SeqCst),
         renewed,
@@ -2475,13 +2703,12 @@ async fn a_hold_lost_between_a_compact_s_merges_refuses_the_next() {
     );
 }
 
-/// Review of 93df871, L1: a compact's clean looks at the hold before each
-/// `Writer::clean` call, not only before it cleans. With more files to
-/// delete than one call does, the hold lost during the first call, the
-/// clean deletes no more once that call is done, and the compact is
-/// refused.
+/// Review of 93df871, L1, and DW-1083: a compact's clean looks at the hold
+/// before each lot it deletes, not only before it cleans. With more files to
+/// delete than one call does, the hold lost during the first lot, the clean
+/// deletes no more once that lot is done, and the compact is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_hold_lost_while_a_compact_cleans_ends_the_clean_after_its_call() {
+async fn a_hold_lost_while_a_compact_cleans_ends_the_clean_after_its_lot() {
     let LostTenant {
         cluster,
         coordinator,
@@ -2521,8 +2748,8 @@ async fn a_hold_lost_while_a_compact_cleans_ends_the_clean_after_its_call() {
         .unwrap();
     assert_eq!(
         cluster.store.deletes.load(Ordering::SeqCst) - deleted,
-        at_once,
-        "the clean went on past its call"
+        Writer::CLEANED_IN_A_LOT,
+        "the clean went on past its lot"
     );
     assert!(
         matches!(compacted, Err(NodeError::Storage(StorageError::Closed))),
@@ -2941,6 +3168,8 @@ async fn a_node_notices_that_another_took_its_tenant() {
 #[derive(Debug)]
 struct Unrenewing {
     inner: Arc<MemoryCoordinator>,
+    /// While true, releases of leases wait.
+    lease_releases_held: tokio::sync::watch::Sender<bool>,
     failing: AtomicBool,
     /// Renewals of leases are refused, as a lease another node took is.
     refusing: AtomicBool,
@@ -2993,6 +3222,12 @@ struct Unrenewing {
     /// How many renewals of a claim are answered before the rest are
     /// refused, if any are to be.
     renewals_refused_after: std::sync::Mutex<Option<usize>>,
+    /// Once so many renewals have been asked for, each after finds the
+    /// claim on a backup another's.
+    disowned_after: std::sync::Mutex<Option<usize>>,
+    /// Whether, once a claim has been found another's, asking which tenant
+    /// of a name there is fails.
+    unknown_once_disowned: AtomicBool,
     /// Whether each renewal and release of a claim on a backup first looks
     /// for the claim having lapsed meanwhile, by taking it with an id of
     /// no one's.
@@ -3038,6 +3273,12 @@ struct Unrenewing {
     most_lease_releases_in_flight: AtomicUsize,
     /// Whether commits fail as a backend would, none of them landing.
     commits_failing: AtomicBool,
+    /// Whether the next look at what is committed waits for a permit from
+    /// [`Self::committed_gate`], and then finds nothing.
+    committed_vanishes: AtomicBool,
+    /// How many looks have come to wait so.
+    committed_waiting: AtomicUsize,
+    committed_gate: tokio::sync::Semaphore,
     /// What happens once, just after a claim on a backup is next taken.
     backup_claimed: Hook,
     /// How many claims on backups were asked for.
@@ -3087,6 +3328,7 @@ impl Unrenewing {
     fn new(inner: Arc<MemoryCoordinator>) -> Self {
         Self {
             inner,
+            lease_releases_held: Default::default(),
             failing: AtomicBool::new(false),
             refusing: AtomicBool::new(false),
             history_forgotten: AtomicUsize::new(0),
@@ -3103,6 +3345,8 @@ impl Unrenewing {
             renewals_failing: AtomicUsize::new(0),
             renewals_refused: AtomicBool::new(false),
             renewals_refused_after: std::sync::Mutex::new(None),
+            disowned_after: std::sync::Mutex::new(None),
+            unknown_once_disowned: AtomicBool::new(false),
             watching: AtomicBool::new(false),
             lapsed: AtomicBool::new(false),
             disowning_on_commit: AtomicBool::new(false),
@@ -3124,6 +3368,9 @@ impl Unrenewing {
             lease_releases_in_flight: AtomicUsize::new(0),
             most_lease_releases_in_flight: AtomicUsize::new(0),
             commits_failing: AtomicBool::new(false),
+            committed_vanishes: AtomicBool::new(false),
+            committed_waiting: AtomicUsize::new(0),
+            committed_gate: tokio::sync::Semaphore::new(0),
             backup_claimed: Hook::default(),
             claims: AtomicUsize::new(0),
             acquires_wait: AtomicBool::new(false),
@@ -3237,6 +3484,8 @@ impl Coordinator for Unrenewing {
         if self.lease_releases_hang.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
+        let mut held = self.lease_releases_held.subscribe();
+        held.wait_for(|held| !held).await.expect("its own sender");
         self.inner.release(lease).await
     }
     async fn commit(&self, lease: &Lease, commit: Commit) -> Result<Committed, CoordinatorError> {
@@ -3282,7 +3531,19 @@ impl Coordinator for Unrenewing {
         self.inner.holder(key).await
     }
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {
+        if self.committed_vanishes.swap(false, Ordering::SeqCst) {
+            self.committed_waiting.fetch_add(1, Ordering::SeqCst);
+            let permit = self.committed_gate.acquire().await;
+            permit.expect("committed gate").forget();
+            return Ok(None);
+        }
         self.inner.committed(key).await
+    }
+    async fn committed_held(
+        &self,
+        key: &PartitionKey,
+    ) -> Result<Option<(Committed, Option<NodeId>)>, CoordinatorError> {
+        self.inner.committed_held(key).await
     }
     async fn cleaned(
         &self,
@@ -3546,6 +3807,11 @@ impl Coordinator for Unrenewing {
         &self,
         tenant: &TenantId,
     ) -> Result<Option<vellev_storage::coordinator::Identity>, CoordinatorError> {
+        let after = *self.disowned_after.lock().unwrap();
+        let disowned = after.is_some_and(|after| self.renewals.load(Ordering::SeqCst) > after);
+        if disowned && self.unknown_once_disowned.load(Ordering::SeqCst) {
+            return Err(CoordinatorError::Backend("connection reset".into()));
+        }
         self.inner.identity(tenant).await
     }
 
@@ -3555,29 +3821,21 @@ impl Coordinator for Unrenewing {
 
     async fn adopt_on_commit(
         &self,
-        key: &PartitionKey,
-        generation: vellev_storage::coordinator::Generation,
+        lease: &Lease,
         adoption: &vellev_storage::coordinator::Adoption,
     ) -> Result<bool, CoordinatorError> {
-        let noted = self
-            .inner
-            .adopt_on_commit(key, generation, adoption)
-            .await?;
+        let noted = self.inner.adopt_on_commit(lease, adoption).await?;
         let raced = noted && self.adoptions_raced.load(Ordering::SeqCst);
         if raced && self.adoptions_noted.fetch_add(1, Ordering::SeqCst) == 1 {
-            *self.commit_waits_for_giving_up.lock().unwrap() = Some(generation);
+            *self.commit_waits_for_giving_up.lock().unwrap() = Some(lease.generation);
             self.second_adoption_noted.notify_one();
         }
         self.adoption_noted.run().await;
         Ok(noted)
     }
 
-    async fn adopt_no_more(
-        &self,
-        key: &PartitionKey,
-        generation: vellev_storage::coordinator::Generation,
-    ) -> Result<(), CoordinatorError> {
-        let given_up = self.inner.adopt_no_more(key, generation).await;
+    async fn adopt_no_more(&self, lease: &Lease) -> Result<(), CoordinatorError> {
+        let given_up = self.inner.adopt_no_more(lease).await;
         self.adoption_given_up.notify_one();
         given_up
     }
@@ -3668,7 +3926,10 @@ impl Coordinator for Unrenewing {
         self.watch_lapse(tenant).await?;
         self.renewal_let_through().await?;
         let renewed = self.inner.renew_backup(tenant, claim, hold).await?;
-        Ok(renewed && !self.disowning.load(Ordering::SeqCst))
+        let asked = self.renewals.load(Ordering::SeqCst);
+        let after = *self.disowned_after.lock().unwrap();
+        let disowned = after.is_some_and(|after| asked > after);
+        Ok(renewed && !disowned && !self.disowning.load(Ordering::SeqCst))
     }
 
     async fn release_backup(
@@ -4174,7 +4435,7 @@ async fn a_reader_says_whether_anything_costly_was_done_to_give_it() {
 }
 
 #[tokio::test]
-async fn a_copy_one_read_failed_to_open_is_opened_and_kept_by_the_read_waiting_on_it() {
+async fn a_copy_load_that_fails_fails_the_read_waiting_on_it_and_the_next_opens() {
     let cluster = Cluster::new();
     let (writing, reading) = (cluster.node(), cluster.reading_node());
     writing.create_tenant(&tenant("acme")).await.unwrap();
@@ -4188,22 +4449,23 @@ async fn a_copy_one_read_failed_to_open_is_opened_and_kept_by_the_read_waiting_o
     };
 
     // Two reads come for a tenant not yet open, and the store fails the
-    // first thing it is asked for: one read's opening fails, and the
-    // other, which waited on it, opens the copy itself.
+    // first thing it is asked for: the load fails, and the read that
+    // waited on it is told the same, rather than loading in its turn
+    // (DW-1214).
     *cluster.store.slow.lock().unwrap() = Some(Duration::from_millis(50));
     cluster.store.failing_once.store(true, Ordering::SeqCst);
     let (one, other) = tokio::join!(read(&reading), read(&reading));
     *cluster.store.slow.lock().unwrap() = None;
-    let (failed, opened) = match (one, other) {
-        (Err(failed), Ok(opened)) | (Ok(opened), Err(failed)) => (failed, opened),
-        (one, other) => panic!("one of the two fails: {one:?}, {other:?}"),
-    };
-    assert!(matches!(failed, NodeError::Storage(_)), "{failed}");
-    assert!(opened.worked(), "the opening is its own, taken over or not");
-    assert_eq!(counted(&opened), 1);
+    for told in [one, other] {
+        assert!(matches!(told, Err(NodeError::LoadFailed(_))), "{told:?}");
+    }
+    assert_eq!(reading.copies(), 0);
 
-    // The copy it opened is the one the node keeps: the next read finds
-    // it there, and opens nothing.
+    // The next opens the copy, and it is the one the node keeps: the read
+    // after finds it there, and opens nothing.
+    let opened = read(&reading).await.unwrap();
+    assert!(opened.worked());
+    assert_eq!(counted(&opened), 1);
     assert_eq!(reading.copies(), 1);
     let next = read(&reading).await.unwrap();
     assert!(!next.worked());
@@ -6056,7 +6318,10 @@ async fn pruning_stops_once_a_renewal_finds_the_claim_lost() {
         .await
         .unwrap();
     let first = node.back_up(&tenant("acme")).await.unwrap();
-    coordinator.disowning.store(true, Ordering::SeqCst);
+    // The next renewal confirms the claim before the record; the one after,
+    // before the first delete, finds it lost.
+    let confirming = coordinator.renewals.load(Ordering::SeqCst) + 1;
+    *coordinator.disowned_after.lock().unwrap() = Some(confirming);
     let second = node.back_up(&tenant("acme")).await.unwrap();
     assert_eq!(
         node.backups(&tenant("acme")).await.unwrap(),
@@ -7767,8 +8032,7 @@ async fn a_look_over_stops_deleting_a_lineage_once_the_tenant_of_its_name_takes_
             keys: Vec::new(),
             restore_window: None,
         };
-        let key = acme();
-        let noted = coordinator.adopt_on_commit(&key, lease.generation, &adoption);
+        let noted = coordinator.adopt_on_commit(&lease, &adoption);
         assert!(noted.await.unwrap());
         let restored = Commit {
             after: None,
@@ -7990,16 +8254,17 @@ async fn a_claim_renewed_slowly_before_a_delete_is_held_from_when_that_was_asked
     let first = node.back_up(&tenant("acme")).await.unwrap();
 
     // The next backup prunes the first: the claim is renewed before the
-    // delete, answered five seconds after it was asked, and never again;
-    // and the delete takes longer than the claim lasts.
+    // record is written and again before the delete, each answered five
+    // seconds after it was asked, and never again; and the delete takes
+    // longer than the claim lasts.
     tokio::time::pause();
     *store.deletes.lock().unwrap() = hold() * 2;
-    coordinator.renewals_answered.store(1, Ordering::SeqCst);
+    coordinator.renewals_answered.store(2, Ordering::SeqCst);
     let started = tokio::time::Instant::now();
     let second = node.back_up(&tenant("acme")).await.unwrap();
     took_about(
         started.elapsed(),
-        hold() - hold() / 3,
+        Duration::from_secs(5) + hold() - hold() / 3,
         "pruning stops a margin before the claim, renewed when asked, runs out",
     );
     *store.deletes.lock().unwrap() = Duration::ZERO;
@@ -8007,6 +8272,63 @@ async fn a_claim_renewed_slowly_before_a_delete_is_held_from_when_that_was_asked
         node.backups(&tenant("acme")).await.unwrap(),
         [first, second]
     );
+}
+
+/// DW-1244: a backup asks the coordinator for its claim before it records
+/// itself complete, and one that cannot, the coordinator failing or not
+/// answering as `knobs` say, fails and records nothing.
+async fn not_recorded_unconfirmed(knobs: impl FnOnce(&Unrenewing)) {
+    let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let store = Arc::new(SlowStore::new(Duration::ZERO));
+    let node = backing_up_through(&cluster, coordinator.clone(), store.clone()).await;
+    tokio::time::pause();
+    knobs(&coordinator);
+
+    let ended = node.back_up(&tenant("acme")).await;
+
+    assert!(ended.is_err(), "{ended:?}");
+    let records = store.list("_backups/acme/records/").await.unwrap();
+    assert!(records.is_empty(), "{records:?}");
+}
+
+#[tokio::test]
+async fn a_backup_whose_confirmation_fails_is_not_recorded_as_complete() {
+    not_recorded_unconfirmed(|coordinator| {
+        coordinator
+            .renewals_failing
+            .store(usize::MAX, Ordering::SeqCst);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_backup_whose_confirmation_goes_unanswered_is_not_recorded_as_complete() {
+    not_recorded_unconfirmed(|coordinator| {
+        coordinator.renewals_answered.store(0, Ordering::SeqCst);
+    })
+    .await;
+}
+
+/// The confirmation finds the claim another's, and whether the tenant was
+/// removed cannot be asked: the claim lost is what is said.
+#[tokio::test]
+async fn a_claim_found_lost_is_said_when_a_removal_cannot_be_checked() {
+    let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let store = Arc::new(SlowStore::new(Duration::ZERO));
+    let node = backing_up_through(&cluster, coordinator.clone(), store.clone()).await;
+    let asked = coordinator.renewals.load(Ordering::SeqCst);
+    *coordinator.disowned_after.lock().unwrap() = Some(asked);
+    coordinator
+        .unknown_once_disowned
+        .store(true, Ordering::SeqCst);
+
+    let ended = node.back_up(&tenant("acme")).await;
+
+    assert!(matches!(ended, Err(NodeError::ClaimLost(_))), "{ended:?}");
+    let records = store.list("_backups/acme/records/").await.unwrap();
+    assert!(records.is_empty(), "{records:?}");
 }
 
 /// A store one kind of request to which, once told, takes `long`.
@@ -8939,10 +9261,7 @@ async fn a_look_over_of_a_tenant_that_took_its_purged_lineage_up_again_lists_not
         keys: Vec::new(),
         restore_window: None,
     };
-    let key = acme();
-    let noted = cluster
-        .coordinator
-        .adopt_on_commit(&key, lease.generation, &adoption);
+    let noted = cluster.coordinator.adopt_on_commit(&lease, &adoption);
     assert!(noted.await.unwrap());
     let restored = Commit {
         after: None,
@@ -9016,6 +9335,11 @@ struct ScratchDatabase {
 impl ScratchDatabase {
     /// One made through `admin`, the URL of a database that is there.
     async fn made_through(admin: &str) -> Self {
+        assert_eq!(
+            tokio::runtime::Handle::current().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread,
+            "dropping a database blocks the test's thread, so its tasks need another"
+        );
         let name = format!(
             "vellev_scratch_{}_{}",
             Utc::now().timestamp(),
@@ -9064,13 +9388,49 @@ impl Drop for ScratchDatabase {
     }
 }
 
+/// A login under way when a test's database is dropped, as a task its node
+/// left behind can have: Postgres drops no database while it waits for the
+/// answer to a login, for up to its `authentication_timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_login_under_way_does_not_hold_up_the_drop_of_a_database() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Ok(url) = std::env::var("VELLEV_TEST_DATABASE_URL") else {
+        eprintln!("VELLEV_TEST_DATABASE_URL is not set; skipping a Postgres node test");
+        return;
+    };
+    let database = ScratchDatabase::made_through(&url).await;
+    let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    let mut login = tokio::net::TcpStream::connect((options.get_host(), options.get_port()))
+        .await
+        .unwrap();
+    let asked = format!("user\0{}\0\0", options.get_username());
+    login.write_i32(8 + asked.len() as i32).await.unwrap();
+    login.write_i32(3 << 16).await.unwrap();
+    login.write_all(asked.as_bytes()).await.unwrap();
+    // The kind of the answer, its length, and what it asks for: 0 is nothing.
+    assert_eq!(login.read_u8().await.unwrap(), b'R');
+    login.read_i32().await.unwrap();
+    assert_ne!(login.read_i32().await.unwrap(), 0, "no password asked for");
+    tokio::spawn(async move {
+        // Long enough for the drop to have begun, on a slow runner too.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(login);
+    });
+
+    let began = std::time::Instant::now();
+    drop(database);
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(30), "{took:?}");
+}
+
 /// The adoption path end to end on the Postgres coordinator, as the node
 /// tests otherwise run it on the memory one alone: adopt with keys, the
 /// request made again answered as it was and the other way refused,
 /// back up under the lineage, restore its own, refuse a second adoption,
 /// and purge only what this cluster took. Skipped without
 /// `VELLEV_TEST_DATABASE_URL`, on a scratch database of its own.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn adoption_runs_end_to_end_on_postgres() {
     let Ok(url) = std::env::var("VELLEV_TEST_DATABASE_URL") else {
         eprintln!("VELLEV_TEST_DATABASE_URL is not set; skipping a Postgres node test");
@@ -13734,4 +14094,1182 @@ async fn a_clean_cut_short_while_deleting_is_not_counted_done() {
     assert!(acme.compact(Duration::ZERO).await.unwrap() > 0);
     assert!(acme.cleaned_ago() < Duration::from_secs(1));
     node.shutdown().await;
+}
+
+/// DW-1214. A copy's poller whose look finds it should let the copy go, after
+/// a writer has taken the copy out, goes on: the writer may give up and put
+/// it back, and it must then still be followed.
+#[tokio::test]
+async fn a_copy_put_back_is_followed_though_its_poller_meant_to_let_it_go() {
+    let cluster = Cluster::new();
+    let acme = tenant("acme");
+    let first = cluster.node();
+    first.create_tenant(&acme).await.unwrap();
+    let written = first.tenant(&acme).await.unwrap();
+    written
+        .write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    drop(written);
+    first.shutdown().await;
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let settings = Settings {
+        warm: None,
+        copy_waited_for_from: Some(0),
+        copy_let_go_within: Duration::from_secs(1),
+        reads_held_off_for: Duration::from_millis(100),
+        follow_every: Duration::from_millis(20),
+        follow_idle: Duration::from_secs(4),
+        ..cluster.settings()
+    };
+    let node = Node::new(
+        coordinator.clone(),
+        cluster.store.clone(),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        settings,
+    );
+    let held = node.reader(&acme, Freshness::Eventual).await.unwrap();
+    coordinator.committed_vanishes.store(true, Ordering::SeqCst);
+    until("the poller's look", || {
+        coordinator.committed_waiting.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let opening = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        async move { node.tenant(&acme).await.map(|_| ()) }
+    });
+    until("the copy taken out", || node.copies() == 0).await;
+    coordinator.committed_gate.add_permits(1);
+    let refused = opening.await.unwrap();
+    assert!(
+        matches!(refused, Err(NodeError::CopyHeld { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(node.copies(), 1, "the copy was not put back");
+    drop(held);
+    // Only its poller lets an idle copy go.
+    // This wait must outlast `follow_idle`, which `until` hardly does.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while node.copies() != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the idle copy was never let go");
+}
+
+/// Two nodes of a cluster that keep marks of its database (DW-997), over a
+/// coordinator a test can have refuse a commit or lose its answer. No timed
+/// round is started: rounds are run by hand.
+struct Marking {
+    cluster: Cluster,
+    coordinator: Arc<Unrenewing>,
+    a: Node,
+    b: Node,
+    probes: AtomicUsize,
+}
+
+impl Marking {
+    async fn new() -> Self {
+        let cluster = Cluster::new();
+        let coordinator = Arc::new(Unrenewing::slow(
+            cluster.coordinator.clone(),
+            Duration::ZERO,
+        ));
+        let backups: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+        let node = || {
+            Node::new(
+                coordinator.clone(),
+                cluster.store.clone(),
+                Arc::new(Embedders::new(EmbedSettings::default())),
+                Settings {
+                    marks: Some(cluster.store.clone()),
+                    backups: Some(backups.clone()),
+                    ..cluster.settings()
+                },
+            )
+        };
+        let (a, b) = (node(), node());
+        let marking = Self {
+            cluster,
+            coordinator,
+            a,
+            b,
+            probes: AtomicUsize::new(0),
+        };
+        marking.no_alarm().await;
+        marking
+    }
+
+    /// A round and a check on each node find the database sound. The check
+    /// is the one an acquire makes, of a tenant made for it.
+    async fn no_alarm(&self) {
+        for node in [&self.a, &self.b] {
+            assert_eq!(node.mark_round().await, Marked::Sound);
+            let probe = self.probes.fetch_add(1, Ordering::SeqCst);
+            let probe = tenant(&format!("probe-{probe}"));
+            node.create_tenant(&probe).await.unwrap();
+            node.tenant(&probe).await.unwrap();
+            assert_eq!(node.ending(), None);
+            assert!(!node.database_behind());
+        }
+        // Sound by the marks, which are being put: not for want of any.
+        let (mark, _) = self.cluster.coordinator.mark().await.unwrap().unwrap();
+        let listed = self.cluster.store.list("_database-mark/").await.unwrap();
+        let greatest = format!("/{mark:020}");
+        assert!(listed.iter().any(|file| file.key.ends_with(&greatest)));
+    }
+
+    /// `acme` on the first node, with one note written.
+    async fn acme(&self) -> Arc<Tenant> {
+        let acme = tenant("acme");
+        self.a.create_tenant(&acme).await.unwrap();
+        let opened = self.a.tenant(&acme).await.unwrap();
+        opened
+            .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+            .await
+            .unwrap();
+        opened
+    }
+}
+
+/// The control for what follows: these nodes do notice a mark past their
+/// database's.
+#[tokio::test]
+async fn the_marking_nodes_do_notice_a_database_behind() {
+    let marking = Marking::new().await;
+    let cluster = marking.cluster.coordinator.cluster().await.unwrap();
+    let name = format!("_database-mark/{cluster}/{:020}", 1_u64 << 40);
+    marking
+        .cluster
+        .store
+        .put(&name, Bytes::new())
+        .await
+        .unwrap();
+    for (node, probe) in [(&marking.a, "behind-a"), (&marking.b, "behind-b")] {
+        // By the check an acquire makes, and then by a round.
+        node.create_tenant(&tenant(probe)).await.unwrap();
+        let refused = node.tenant(&tenant(probe)).await;
+        assert!(
+            matches!(refused, Err(NodeError::DatabaseBehind)),
+            "{refused:?}"
+        );
+        assert_eq!(node.mark_round().await, Marked::Behind);
+    }
+}
+
+/// DW-997: a commit that fails raises no alarm. One refused as fenced is the
+/// taken-over lease's, below.
+#[tokio::test(start_paused = true)]
+async fn a_failed_commit_raises_no_alarm_about_the_database() {
+    let marking = Marking::new().await;
+    let opened = marking.acme().await;
+    let failing = &marking.coordinator.commits_failing;
+    failing.store(true, Ordering::SeqCst);
+    assert!(opened.write(vec![note(2, "hen", None)]).await.is_err());
+    marking.no_alarm().await;
+    failing.store(false, Ordering::SeqCst);
+    marking.no_alarm().await;
+}
+
+/// DW-997: nor does a commit that lands with its answer lost.
+#[tokio::test(start_paused = true)]
+async fn a_commit_whose_answer_is_lost_raises_no_alarm_about_the_database() {
+    let marking = Marking::new().await;
+    let opened = marking.acme().await;
+    marking.coordinator.lose_answers.store(1, Ordering::SeqCst);
+    // What the caller is told is not what is asked here.
+    let _ = opened.write(vec![note(2, "hen", None)]).await;
+    assert_eq!(marking.coordinator.lose_answers.load(Ordering::SeqCst), 0);
+    marking.no_alarm().await;
+}
+
+/// DW-997: nor does a restore from a backup that staged its copies and was
+/// then refused.
+#[tokio::test]
+async fn a_restore_given_up_after_staging_raises_no_alarm_about_the_database() {
+    let marking = Marking::new().await;
+    let opened = marking.acme().await;
+    let acme = tenant("acme");
+    opened.flush().await.unwrap();
+    let backup = marking.a.back_up(&acme).await.unwrap();
+    opened.write(vec![note(2, "hen", None)]).await.unwrap();
+
+    let refusing = &marking.coordinator.refused_restores;
+    refusing.store(true, Ordering::SeqCst);
+    let files = || async { marking.cluster.store.list("acme/").await.unwrap().len() };
+    let before = files().await;
+    let refused = marking
+        .a
+        .restore_backup(&acme, backup.id, RequestId::generate())
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(files().await > before, "copies were staged and left");
+    marking.no_alarm().await;
+}
+
+/// DW-997: nor does a flush that fails at its manifest.
+#[tokio::test]
+async fn a_failed_flush_raises_no_alarm_about_the_database() {
+    let marking = Marking::new().await;
+    let opened = marking.acme().await;
+    let store = &marking.cluster.store;
+    store.fault(Some(("manifest", Fault::Refused)));
+    assert!(opened.flush().await.is_err());
+    store.fault(None);
+    marking.no_alarm().await;
+    let reopened = marking.a.tenant(&tenant("acme")).await.unwrap();
+    reopened.write(vec![note(2, "hen", None)]).await.unwrap();
+    marking.no_alarm().await;
+}
+
+/// DW-997: nor does a lease run out and taken by another node, the first
+/// never told to stop and still writing.
+#[tokio::test]
+async fn a_lease_taken_over_without_a_shutdown_raises_no_alarm_about_the_database() {
+    let marking = Marking::new().await;
+    let opened = marking.acme().await;
+    marking.cluster.clock.advance(LEASE * 2);
+    let theirs = marking.b.tenant(&tenant("acme")).await.unwrap();
+    theirs.write(vec![note(2, "hen", None)]).await.unwrap();
+    let refused = opened.write(vec![note(3, "owl", None)]).await.unwrap_err();
+    assert!(
+        matches!(&refused, NodeError::Storage(error) if matches!(
+            error.root(),
+            StorageError::Coordinator(CoordinatorError::Fenced { .. })
+        )),
+        "{refused:?}"
+    );
+    marking.no_alarm().await;
+    assert_eq!(theirs.read(count), 2);
+}
+
+/// DW-997: nor do those in any order. Each seed is one fixed order.
+#[tokio::test]
+async fn a_random_run_of_ordinary_failures_raises_no_alarm_about_the_database() {
+    let mut done = [0_u32; 7];
+    let mut written = 0_u32;
+    for seed in 1..=8_u64 {
+        let marking = Marking::new().await;
+        marking.acme().await;
+        let nodes = [&marking.a, &marking.b];
+        let acme = tenant("acme");
+        let mut random = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for step in 0..40_u64 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            let node = nodes[usize::try_from(random % 2).unwrap()];
+            let what = usize::try_from((random >> 8) % 7).unwrap();
+            // The steps chosen: one on a node that cannot open the tenant
+            // reaches no fault.
+            done[what] += 1;
+            let write = || async {
+                match node.tenant(&acme).await {
+                    Ok(opened) => opened
+                        .write(vec![note(step + 2, "hen", None)])
+                        .await
+                        .is_ok(),
+                    Err(_) => false,
+                }
+            };
+            match what {
+                0 => written += u32::from(write().await),
+                1 => {
+                    let failing = &marking.coordinator.commits_failing;
+                    failing.store(true, Ordering::SeqCst);
+                    write().await;
+                    failing.store(false, Ordering::SeqCst);
+                }
+                2 => {
+                    marking.coordinator.lose_answers.store(1, Ordering::SeqCst);
+                    write().await;
+                    marking.coordinator.lose_answers.store(0, Ordering::SeqCst);
+                }
+                3 => {
+                    if let Ok(opened) = node.tenant(&acme).await {
+                        let store = &marking.cluster.store;
+                        store.fault(Some(("manifest", Fault::Refused)));
+                        let _ = opened.flush().await;
+                        store.fault(None);
+                    }
+                }
+                4 => marking.cluster.clock.advance(LEASE * 2),
+                // Every write of the store fails, the mark's among them.
+                5 => {
+                    let failing = &marking.cluster.store.failing;
+                    failing.store(true, Ordering::SeqCst);
+                    let found = node.mark_round().await;
+                    assert!(matches!(found, Marked::Unread(_)), "{found:?}");
+                    failing.store(false, Ordering::SeqCst);
+                }
+                _ => assert_eq!(node.mark_round().await, Marked::Sound),
+            }
+            for node in nodes {
+                assert_eq!(node.mark_round().await, Marked::Sound, "{seed}/{step}");
+                assert_eq!(node.ending(), None, "{seed}/{step}: {what}");
+            }
+        }
+        marking.no_alarm().await;
+    }
+    assert!(done.iter().all(|times| *times > 0), "{done:?}");
+    assert!(written > 0, "writes did go through between the failures");
+}
+
+/// A restore that shares the opening of a tenant whose files are lost, and
+/// is told it failed, still puts the tenant back.
+#[tokio::test]
+async fn a_restore_that_shared_a_failed_opening_puts_back_lost_files() {
+    let cluster = Cluster::new();
+    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let settings = || Settings {
+        backups: Some(backup.clone()),
+        backups_scheduled: false,
+        shipping: true,
+        ..cluster.settings()
+    };
+    let node = cluster.node_from(settings());
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    node.begin_shipping().await.unwrap();
+    node.ship_due().await.unwrap();
+    drop(opened);
+    node.shutdown().await;
+    for file in cluster.store.list("acme/").await.unwrap() {
+        cluster.store.delete(&file.key).await.unwrap();
+    }
+
+    let node = cluster.node_from(settings());
+    node.hold_openings(OpeningHeld::Waiting);
+    let opening = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        async move { node.tenant(&acme).await.map(|_| ()) }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let restoring = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        async move {
+            node.restore_shipped(&acme, ShippedPoint::Latest, RequestId::generate())
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    node.hold_openings(OpeningHeld::Not);
+    let failed = opening.await.unwrap();
+    assert!(
+        matches!(failed, Err(NodeError::OpenFailed(_))),
+        "the opening was not shared: {failed:?}"
+    );
+    restoring.await.unwrap().unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    assert!(opened.read(|state| state.get(&notes(), id(1)).is_some()));
+}
+
+/// DW-1058. Once a second writer opens, even under the same node's name, a
+/// write through the first is refused, and every confirmed write is still there.
+#[tokio::test]
+async fn a_writer_is_refused_once_a_second_opens_under_the_same_nodes_name_and_loses_nothing_confirmed(
+) {
+    let cluster = Cluster::new();
+    let settings = cluster.settings();
+    let first = cluster.node_from(settings.clone());
+    first.create_tenant(&tenant("acme")).await.unwrap();
+    let older = first.tenant(&tenant("acme")).await.unwrap();
+    older
+        .write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    // Under the same node's name, as a second writer on one node is.
+    let second = cluster.node_from(settings);
+    let newer = second.tenant(&tenant("acme")).await.unwrap();
+    newer.write(vec![note(2, "hare", None)]).await.unwrap();
+    let refused = older.write(vec![note(3, "stoat", None)]).await;
+    let refused = refused.expect_err("the older writer's write was taken");
+    assert!(
+        matches!(
+            &refused,
+            NodeError::Storage(error) if matches!(
+                error.root(),
+                StorageError::Coordinator(CoordinatorError::Fenced { .. })
+            )
+        ),
+        "{refused:?}"
+    );
+    newer.write(vec![note(4, "vole", None)]).await.unwrap();
+    second.shutdown().await;
+    let after = cluster.node().tenant(&tenant("acme")).await.unwrap();
+    for (n, there) in [(1, true), (2, true), (3, false), (4, true)] {
+        let found = after.read(|state| state.get(&notes(), id(n)).is_some());
+        assert_eq!(found, there, "note {n}");
+    }
+}
+
+/// DW-1058. A node shutting down waits for the release of the lease of a
+/// writer it gave up as it opened.
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_for_the_release_of_a_writer_given_up_as_it_opened() {
+    let cluster = Cluster::new();
+    let before = cluster.node();
+    before.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = before.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    before.shutdown().await;
+
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    coordinator.lease_releases_held.send_replace(true);
+    let node = node_leasing(&cluster, coordinator.clone(), LEASE);
+    // Slow, so that the tenant is dropped with its lease taken and its load
+    // under way.
+    *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(1));
+    let caller = tokio::spawn({
+        let node = node.clone();
+        async move { node.tenant(&tenant("acme")).await }
+    });
+    let marked = async {
+        while node.replay_marks() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), marked)
+        .await
+        .expect("no replay was marked");
+    assert!(node.drop_tenant(&tenant("acme")).await.unwrap());
+    *cluster.store.slow.lock().unwrap() = None;
+    let releasing = async {
+        while coordinator.lease_releases_in_flight.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), releasing)
+        .await
+        .expect("the lease was not released");
+
+    let stopping = tokio::spawn({
+        let node = node.clone();
+        async move { node.shutdown().await }
+    });
+    // Well within the time a release is given.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!stopping.is_finished(), "shutdown did not wait");
+    coordinator.lease_releases_held.send_replace(false);
+    tokio::time::timeout(Duration::from_secs(30), stopping)
+        .await
+        .expect("shutdown did not end")
+        .unwrap();
+    assert_eq!(node.leases().released, 1);
+    let told = caller.await.unwrap();
+    assert!(matches!(told, Err(NodeError::Lost(_))), "{:?}", told.err());
+}
+
+/// Drop `acme` on `node` as its marked open loads, and make it again: the
+/// writer then opened is given up, and its release asked of `coordinator`.
+/// Returns what the open's caller is told.
+async fn remade_as_it_loads(
+    cluster: &Cluster,
+    coordinator: &Unrenewing,
+    node: &Node,
+) -> tokio::task::JoinHandle<Option<NodeError>> {
+    let acme = tenant("acme");
+    *cluster.store.slow.lock().unwrap() = Some(Duration::from_secs(1));
+    let caller = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        async move { node.tenant(&acme).await.err() }
+    });
+    let marked = async {
+        while node.replay_marks() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), marked)
+        .await
+        .expect("no replay was marked");
+    assert!(node.drop_tenant(&acme).await.unwrap());
+    *cluster.store.slow.lock().unwrap() = None;
+    let purge = cluster
+        .coordinator
+        .claim_purge(&acme, Duration::ZERO, LEASE);
+    let purge = purge.await.unwrap().expect("the tenant is to be purged");
+    let purged = cluster.coordinator.purged(&acme, purge.id, LEASE);
+    purged.await.unwrap();
+    node.create_tenant(&acme).await.unwrap();
+    let releasing = async {
+        while coordinator.lease_releases_in_flight.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), releasing)
+        .await
+        .expect("the lease was not released");
+    caller
+}
+
+/// A cluster with `acme` written and held by no node.
+async fn acme_written() -> Cluster {
+    let cluster = Cluster::new();
+    let before = cluster.node();
+    before.create_tenant(&tenant("acme")).await.unwrap();
+    let acme = before.tenant(&tenant("acme")).await.unwrap();
+    acme.write(vec![schema(EmbeddingProvider::None), note(1, "fox", None)])
+        .await
+        .unwrap();
+    before.shutdown().await;
+    cluster
+}
+
+/// DW-1058. While the release of a given-up writer's lease is pending, a read
+/// of its tenant, made again meanwhile, waits and opens no copy.
+#[tokio::test(start_paused = true)]
+async fn a_read_waits_for_the_release_of_a_writer_given_up_as_it_opened() {
+    let cluster = acme_written().await;
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    coordinator.lease_releases_held.send_replace(true);
+    let node = node_leasing(&cluster, coordinator.clone(), LEASE);
+    let caller = remade_as_it_loads(&cluster, &coordinator, &node).await;
+
+    let read = tokio::spawn({
+        let node = node.clone();
+        async move {
+            let acme = tenant("acme");
+            let read = node.reader(&acme, Freshness::Eventual);
+            read.await.map(drop)
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!read.is_finished(), "the read did not wait");
+    assert_eq!(node.copies(), 0, "a copy beside the writer");
+    coordinator.lease_releases_held.send_replace(false);
+    let read = tokio::time::timeout(Duration::from_secs(30), read).await;
+    read.expect("the read was not answered")
+        .unwrap()
+        .expect("the read was refused");
+    assert_eq!(node.copies(), 1);
+    let told = caller.await.unwrap();
+    assert!(matches!(told, Some(NodeError::Lost(_))), "{told:?}");
+}
+
+/// DW-1058. A release that is never answered holds that read off only until
+/// it is given up, after `release_within`.
+#[tokio::test(start_paused = true)]
+async fn a_read_is_answered_once_an_unanswered_release_of_a_given_up_writer_is_left() {
+    let cluster = acme_written().await;
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    coordinator
+        .lease_releases_hang
+        .store(true, Ordering::SeqCst);
+    let node = Node::new(
+        coordinator.clone(),
+        cluster.store.clone(),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        Settings {
+            lease: LEASE,
+            release_within: Duration::from_secs(2),
+            ..Settings::new(NodeId::generate("node"))
+        },
+    );
+    let caller = remade_as_it_loads(&cluster, &coordinator, &node).await;
+
+    let began = tokio::time::Instant::now();
+    let read = tokio::spawn({
+        let node = node.clone();
+        async move {
+            let acme = tenant("acme");
+            let read = node.reader(&acme, Freshness::Eventual);
+            read.await.map(drop)
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!read.is_finished(), "the read did not wait");
+    assert_eq!(node.copies(), 0, "a copy beside the writer");
+    let read = tokio::time::timeout(Duration::from_secs(30), read).await;
+    read.expect("the read was not answered")
+        .unwrap()
+        .expect("the read was refused");
+    let waited = began.elapsed();
+    assert!(waited < Duration::from_millis(2_100), "waited {waited:?}");
+    assert_eq!(node.leases().released, 0);
+    let told = caller.await.unwrap();
+    assert!(matches!(told, Some(NodeError::Lost(_))), "{told:?}");
+}
+
+/// The node's bound on what waits, in the tests below (VEL-203).
+const WAITING_AT_MOST: usize = 1 << 20;
+/// With the eighth more that the design keeps for small writes that add no
+/// rows: deletes and schema changes, not rows sent again or retries.
+const WITH_THE_RESERVE: usize = WAITING_AT_MOST + WAITING_AT_MOST / 8;
+const WRITERS: usize = 8;
+/// How many writes each tenant sends behind the one at the store.
+const BEHIND: usize = 16;
+/// The text of a row, a property or a prefix that makes a write large.
+const LARGE: usize = 16 * 1024;
+
+fn long_note(n: u64) -> Mutation {
+    note(n, &"x".repeat(LARGE), Some(vec![1.0, 0.0]))
+}
+
+/// Puts of log files are held at the store, as while it refuses them and
+/// they are tried again, one write of each of [`WRITERS`] tenants is put
+/// there, and [`BEHIND`] more are sent after it. `first` is written before
+/// any of this, and `behind` says what a tenant sends then, with the bytes
+/// of it that the node holds while it waits, at the least. Panics if more
+/// than `most` of those bytes are waiting, neither made nor refused.
+///
+/// Each refusal is the cap's own, at least one write sent behind waits, so
+/// that refusing everything does not pass, and the count ends at nothing.
+async fn waits_within_the_bound(
+    most: usize,
+    first: Option<Batch>,
+    behind: impl Fn(&Batch) -> (Batch, usize),
+) {
+    let cluster = Cluster::new();
+    let node = cluster.node_from(Settings {
+        waiting_bytes: Some(WAITING_AT_MOST),
+        ..cluster.settings()
+    });
+    let first = first.unwrap_or_else(|| vec![long_note(1)].into());
+    let mut tenants = Vec::new();
+    for t in 0..WRITERS {
+        let name = tenant(&format!("t{t}"));
+        node.create_tenant(&name).await.unwrap();
+        let opened = node.tenant(&name).await.unwrap();
+        opened
+            .write(vec![schema(EmbeddingProvider::None)])
+            .await
+            .unwrap();
+        opened.write(first.clone()).await.unwrap();
+        tenants.push(opened);
+    }
+
+    cluster.store.fault(Some(("log", Fault::Gated)));
+    let send = |opened: &Arc<Tenant>, batch: Batch| {
+        let opened = opened.clone();
+        tokio::spawn(async move { opened.write(batch).await })
+    };
+    // A small row of its own, so that each tenant has a commit at the store
+    // whatever waits behind it changes.
+    let at_the_store: Vec<_> = tenants
+        .iter()
+        .map(|opened| send(opened, vec![note(2, "hen", Some(vec![0.0, 1.0]))].into()))
+        .collect();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while cluster.store.gated.load(Ordering::SeqCst) < WRITERS {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("each tenant's log put comes to the gate");
+    let mut waiting = Vec::new();
+    for opened in &tenants {
+        for _ in 0..BEHIND {
+            let (batch, bytes) = behind(&first);
+            waiting.push((send(opened, batch), bytes));
+        }
+    }
+    let still_waiting = || -> usize {
+        waiting
+            .iter()
+            .filter(|(write, _)| !write.is_finished())
+            .map(|(_, bytes)| bytes)
+            .sum()
+    };
+    // Falls only as writes are refused, so there is no more to wait for once
+    // it is within `most`.
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut held = still_waiting();
+    while held > most && tokio::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        held = still_waiting();
+    }
+    assert!(at_the_store.iter().all(|write| !write.is_finished()));
+
+    cluster.store.fault(None);
+    cluster.store.gate.add_permits(10_000);
+    for write in at_the_store {
+        write.await.unwrap().unwrap();
+    }
+    let mut made = 0;
+    for (write, _) in waiting {
+        made += usize::from(made_or_refused_by_the_cap(write.await.unwrap()).is_none());
+    }
+    assert!(
+        held <= most,
+        "{held} bytes of writes waited on the store, over the {most} allowed"
+    );
+    assert!(made > 0, "no write sent behind was let wait");
+    assert_eq!(node.ledger().unwrap().held(), (0, 0));
+}
+
+/// Why the cap refused a write, or nothing for one made: any other end of
+/// it fails the test.
+fn made_or_refused_by_the_cap(ended: Result<Receipt, NodeError>) -> Option<String> {
+    match ended {
+        Ok(_) => None,
+        Err(NodeError::WaitingFull { why, .. }) => Some(why),
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+fn weighed(batch: Batch) -> (Batch, usize) {
+    let bytes = batch.weight().bytes;
+    (batch, bytes)
+}
+
+#[tokio::test]
+async fn deletes_waiting_on_the_store_are_held_within_the_bound() {
+    waits_within_the_bound(WITH_THE_RESERVE, None, |_| {
+        let deletes: Vec<Mutation> = (0..1_000)
+            .map(|n| Mutation::Delete {
+                collection: notes(),
+                id: id(1_000 + n),
+                only_if_version: None,
+            })
+            .collect();
+        weighed(deletes.into())
+    })
+    .await;
+}
+
+/// Counted by the text the schema carries.
+#[tokio::test]
+async fn schema_changes_waiting_on_the_store_are_held_within_the_bound() {
+    waits_within_the_bound(WITH_THE_RESERVE, None, |_| {
+        let Mutation::CreateCollection(mut large) = schema(EmbeddingProvider::None) else {
+            unreachable!()
+        };
+        large.name = CollectionName::new("large").unwrap();
+        large.embedding.query_prefix = Some("x".repeat(LARGE));
+        (vec![Mutation::CreateCollection(large)].into(), LARGE)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rows_sent_again_unchanged_are_held_within_the_bound() {
+    waits_within_the_bound(WAITING_AT_MOST, None, |first| weighed(first.clone())).await;
+}
+
+#[tokio::test]
+async fn retries_of_an_answered_request_are_held_within_the_bound() {
+    let named = Batch {
+        request: Some(RequestId::generate()),
+        mutations: vec![long_note(1)],
+    };
+    waits_within_the_bound(WAITING_AT_MOST, Some(named), |first| weighed(first.clone())).await;
+}
+
+/// One tenant's writes that wait, each small, are held within its quarter of
+/// the bound, and leave room for another tenant's.
+#[tokio::test]
+async fn one_tenants_many_small_writes_are_held_within_the_bound() {
+    const WRITES: usize = 24;
+    let quarter = WAITING_AT_MOST / 4;
+    let cluster = Cluster::new();
+    let node = cluster.node_from(Settings {
+        waiting_bytes: Some(WAITING_AT_MOST),
+        ..cluster.settings()
+    });
+    let mut tenants = Vec::new();
+    for name in ["busy", "other"] {
+        let name = tenant(name);
+        node.create_tenant(&name).await.unwrap();
+        let opened = node.tenant(&name).await.unwrap();
+        opened
+            .write(vec![schema(EmbeddingProvider::None)])
+            .await
+            .unwrap();
+        tenants.push(opened);
+    }
+    let (busy, other) = (tenants[0].clone(), tenants[1].clone());
+    let row: Batch = vec![long_note(1)].into();
+    busy.write(row.clone()).await.unwrap();
+    let bytes = row.weight().bytes;
+    let sent = WRITES * bytes;
+    assert!(
+        sent > quarter && sent < WAITING_AT_MOST,
+        "{sent} bytes sent"
+    );
+
+    cluster.store.fault(Some(("log", Fault::Gated)));
+    let send = |opened: &Arc<Tenant>, batch: Batch| {
+        let opened = opened.clone();
+        tokio::spawn(async move { opened.write(batch).await })
+    };
+    let small = |n| Batch::from(vec![note(n, "hen", Some(vec![0.0, 1.0]))]);
+    let at_the_store = send(&busy, small(2));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while cluster.store.gated.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the tenant's log put comes to the gate");
+    let waiting: Vec<_> = (0..WRITES).map(|_| send(&busy, row.clone())).collect();
+    let meanwhile = send(&other, small(3));
+    let still_waiting =
+        || -> usize { waiting.iter().filter(|write| !write.is_finished()).count() * bytes };
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut held = still_waiting();
+    while held > quarter && tokio::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        held = still_waiting();
+    }
+    assert!(!at_the_store.is_finished());
+    // The other tenant's write reaches the store too, before it is let go.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while cluster.store.gated.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the other tenant's log put comes to the gate");
+
+    cluster.store.fault(None);
+    cluster.store.gate.add_permits(10_000);
+    at_the_store.await.unwrap().unwrap();
+    meanwhile.await.unwrap().unwrap();
+    let mut made = 0;
+    for write in waiting {
+        match made_or_refused_by_the_cap(write.await.unwrap()) {
+            Some(why) => assert_eq!(
+                why,
+                "this tenant's waiting writes are at their limit, try again"
+            ),
+            None => made += 1,
+        }
+    }
+    assert!(
+        held <= quarter,
+        "{held} bytes of one tenant's writes waited on the store, over the {quarter} allowed"
+    );
+    assert!(made > 0, "no write sent behind was let wait");
+    assert_eq!(node.ledger().unwrap().held(), (0, 0));
+}
+
+/// A node with the bound, and an opened tenant of it for each of `names`,
+/// each with the schema of notes.
+async fn bounded(cluster: &Cluster, names: &[&str]) -> (Node, Vec<Arc<Tenant>>) {
+    let node = cluster.node_from(Settings {
+        waiting_bytes: Some(WAITING_AT_MOST),
+        ..cluster.settings()
+    });
+    let mut tenants = Vec::new();
+    for name in names {
+        let name = tenant(name);
+        node.create_tenant(&name).await.unwrap();
+        let opened = node.tenant(&name).await.unwrap();
+        opened
+            .write(vec![schema(EmbeddingProvider::None)])
+            .await
+            .unwrap();
+        tenants.push(opened);
+    }
+    (node, tenants)
+}
+
+/// Send a write, and wait until `puts` log puts are held at the store.
+async fn held_at_the_store(
+    cluster: &Cluster,
+    opened: &Arc<Tenant>,
+    batch: Batch,
+    puts: usize,
+) -> tokio::task::JoinHandle<Result<Receipt, NodeError>> {
+    let opened = opened.clone();
+    let write = tokio::spawn(async move { opened.write(batch).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while cluster.store.gated.load(Ordering::SeqCst) < puts {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the log put comes to the gate");
+    write
+}
+
+fn small_note(n: u64) -> Batch {
+    vec![note(n, "hen", Some(vec![0.0, 1.0]))].into()
+}
+
+#[tokio::test]
+async fn a_write_over_the_quarter_is_taken_only_alone() {
+    let cluster = Cluster::new();
+    let (node, tenants) = bounded(&cluster, &["busy", "other"]).await;
+    let (busy, other) = (&tenants[0], &tenants[1]);
+    let large: Batch = (0..20).map(long_note).collect::<Vec<_>>().into();
+    let reckoned = large.reckoned_bytes();
+    assert!(reckoned > WAITING_AT_MOST / 4 && reckoned < WAITING_AT_MOST);
+    busy.write(large.clone()).await.unwrap();
+
+    cluster.store.fault(Some(("log", Fault::Gated)));
+    let at_the_store = held_at_the_store(&cluster, busy, small_note(20), 1).await;
+    let began = tokio::time::Instant::now();
+    let why = made_or_refused_by_the_cap(busy.write(large).await).expect("refused");
+    assert!(began.elapsed() < Duration::from_secs(5), "it was let wait");
+    let limit = WAITING_AT_MOST / 4;
+    let told = reckoned.div_ceil(1024) * 1024;
+    assert!(why.contains(&format!("hold {told} bytes")), "{why}");
+    assert!(
+        why.contains(&format!("over the {limit} ")) && why.ends_with("send it in smaller batches"),
+        "{why}"
+    );
+    let meanwhile = held_at_the_store(&cluster, other, small_note(21), 2).await;
+
+    cluster.store.fault(None);
+    cluster.store.gate.add_permits(10_000);
+    at_the_store.await.unwrap().unwrap();
+    meanwhile.await.unwrap().unwrap();
+    assert_eq!(node.ledger().unwrap().held(), (0, 0));
+}
+
+#[tokio::test]
+async fn the_count_is_held_while_the_log_put_is_held() {
+    let cluster = Cluster::new();
+    let (node, tenants) = bounded(&cluster, &["busy"]).await;
+    let row: Batch = vec![long_note(1)].into();
+
+    cluster.store.fault(Some(("log", Fault::Gated)));
+    let at_the_store = held_at_the_store(&cluster, &tenants[0], row.clone(), 1).await;
+    // The commit has let its batches go by now, and not what they held.
+    let held = node.ledger().unwrap().held_by(&tenant("busy"));
+    assert!(held >= row.reckoned_bytes(), "{held}");
+
+    cluster.store.fault(None);
+    cluster.store.gate.add_permits(10_000);
+    at_the_store.await.unwrap().unwrap();
+    assert_eq!(node.ledger().unwrap().held(), (0, 0));
+}
+
+/// Tiny rows hold many times the bytes their rows take, and are charged for
+/// what they are reckoned to hold, sent again as much as the first time.
+#[tokio::test]
+async fn tiny_rows_sent_again_are_charged_what_they_are_reckoned_to_hold() {
+    let cluster = Cluster::new();
+    let (node, tenants) = bounded(&cluster, &["busy"]).await;
+    let tiny: Vec<Mutation> = (0..100)
+        .map(|n| note(n, "a", Some(vec![0.0, 1.0])))
+        .collect();
+    let tiny: Batch = tiny.into();
+    let reckoned = tiny.reckoned_bytes();
+    assert!(reckoned > 4 * tiny.weight().bytes, "{reckoned}");
+    tenants[0].write(tiny.clone()).await.unwrap();
+
+    cluster.store.fault(Some(("log", Fault::Gated)));
+    // Rows sent again unchanged make no log put of their own: a new row is
+    // held at the store, and they are sent behind it.
+    let at_the_store = held_at_the_store(&cluster, &tenants[0], small_note(200), 1).await;
+    let held_now = || node.ledger().unwrap().held_by(&tenant("busy"));
+    let before = held_now();
+    let busy = tenants[0].clone();
+    let again = tokio::spawn(async move { busy.write(tiny).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while held_now() == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the rows sent again take a permit");
+    let held = held_now() - before;
+    assert!(held >= reckoned, "{held} held of {reckoned} reckoned");
+
+    cluster.store.fault(None);
+    cluster.store.gate.add_permits(10_000);
+    at_the_store.await.unwrap().unwrap();
+    again.await.unwrap().unwrap();
+    assert_eq!(node.ledger().unwrap().held(), (0, 0));
+}
+
+#[tokio::test]
+async fn a_delete_gets_in_on_a_full_node() {
+    let cluster = Cluster::new();
+    let (node, tenants) = bounded(&cluster, &["a", "b", "c", "d", "e"]).await;
+    let ledger = node.ledger().unwrap().clone();
+    let delete: Batch = vec![Mutation::Delete {
+        collection: notes(),
+        id: id(1),
+        only_if_version: None,
+    }]
+    .into();
+    // Permits that fill the first count.
+    let quarter = WAITING_AT_MOST / 4;
+    let full: Vec<_> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|name| ledger.take(&tenant(name), quarter, true).unwrap())
+        .collect();
+    tenants[4].write(delete).await.unwrap();
+    let why = made_or_refused_by_the_cap(tenants[4].write(small_note(1)).await);
+    assert!(why.is_some(), "a row was let into a full node");
+    drop(full);
+    assert_eq!(ledger.held(), (0, 0));
+}
+
+#[tokio::test]
+async fn a_delete_whose_raise_does_not_fit_a_nearly_full_node_still_gets_in() {
+    let cluster = Cluster::new();
+    let (node, tenants) = bounded(&cluster, &["a", "b", "c", "d", "e"]).await;
+    let ledger = node.ledger().unwrap().clone();
+    let quarter = WAITING_AT_MOST / 4;
+    let full: Vec<_> = [
+        ("a", quarter),
+        ("b", quarter),
+        ("c", quarter),
+        ("d", quarter - 2048),
+    ]
+    .map(|(name, bytes)| ledger.take(&tenant(name), bytes, true).unwrap())
+    .into();
+    // Its body fits what is free, and what it comes to parsed does not.
+    let permit = ledger.arrive(&tenant("e"), 1024, true).await.unwrap();
+    let deletes: Vec<Mutation> = (0..100)
+        .map(|n| Mutation::Delete {
+            collection: notes(),
+            id: id(n),
+            only_if_version: None,
+        })
+        .collect();
+    let deletes: Batch = deletes.into();
+    assert!(deletes.reckoned_bytes() > 2048);
+    tenants[4]
+        .write_holding(deletes, Some(permit))
+        .await
+        .unwrap();
+    drop(full);
+    assert_eq!(ledger.held(), (0, 0));
+}
+
+/// Waits until nothing is held.
+async fn comes_to_nothing(node: &Node) {
+    let ledger = node.ledger().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while ledger.held() != (0, 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{:?} still held", ledger.held()));
+}
+
+/// Refused before the queue, refused by the commit, and left by its caller
+/// while queued and while committing: each way, the count ends at nothing.
+#[tokio::test]
+async fn however_a_write_ends_what_it_held_is_given_back() {
+    let cluster = Cluster::new();
+    let (node, tenants) = bounded(&cluster, &["busy"]).await;
+    let busy = &tenants[0];
+    let ledger = node.ledger().unwrap();
+
+    let large: Batch = (0..80).map(long_note).collect::<Vec<_>>().into();
+    let refused = busy.write(large).await;
+    assert!(
+        matches!(refused, Err(NodeError::WriteTooLarge { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(ledger.held(), (0, 0));
+
+    let missing: Batch = vec![Mutation::DropCollection(
+        CollectionName::new("missing").unwrap(),
+    )]
+    .into();
+    assert!(busy.write(missing).await.is_err());
+    assert_eq!(ledger.held(), (0, 0));
+
+    cluster.store.fault(Some(("log", Fault::Gated)));
+    let committing = held_at_the_store(&cluster, busy, small_note(1), 1).await;
+    let one = ledger.held_by(&tenant("busy"));
+    let queued = tokio::spawn({
+        let busy = busy.clone();
+        async move { busy.write(small_note(2)).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while ledger.held_by(&tenant("busy")) == one {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the second write is counted");
+    queued.abort();
+    committing.abort();
+    assert!(queued.await.unwrap_err().is_cancelled());
+    assert!(committing.await.unwrap_err().is_cancelled());
+    // The commit goes on without its caller, and holds what it did.
+    assert!(ledger.held_by(&tenant("busy")) >= one);
+
+    cluster.store.fault(None);
+    cluster.store.gate.add_permits(10_000);
+    comes_to_nothing(&node).await;
+}
+
+#[tokio::test]
+async fn a_commit_that_fails_or_panics_gives_back_what_its_write_held() {
+    for (name, fault) in [("failed", Fault::Fails), ("panicked", Fault::Panics)] {
+        let cluster = Cluster::new();
+        let (node, tenants) = bounded(&cluster, &[name]).await;
+        cluster.store.fault(Some(("log", fault)));
+        assert!(tenants[0].write(small_note(3)).await.is_err(), "{name}");
+        comes_to_nothing(&node).await;
+    }
+}
+
+#[tokio::test]
+async fn nested_values_are_charged_by_the_ledger_and_given_back_when_refused() {
+    let cluster = Cluster::new();
+    let (node, tenants) = bounded(&cluster, &["busy"]).await;
+    let nested: Batch = vec![Mutation::Upsert {
+        collection: notes(),
+        id: id(1),
+        properties: json!({ "title": [[{"a": "b"}, {"a": "b"}], [{"a": "b"}]] })
+            .as_object()
+            .unwrap()
+            .clone(),
+        vector: Some(vec![0.0, 1.0]),
+        only_if_version: None,
+    }]
+    .into();
+    let reckoned = nested.reckoned_bytes();
+
+    cluster.store.fault(Some(("log", Fault::Gated)));
+    let at_the_store = held_at_the_store(&cluster, &tenants[0], small_note(200), 1).await;
+    let held_now = || node.ledger().unwrap().held_by(&tenant("busy"));
+    let before = held_now();
+    let busy = tenants[0].clone();
+    let refused = tokio::spawn(async move { busy.write(nested).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while held_now() == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the nested row takes a permit");
+    let held = held_now() - before;
+    assert!(held >= reckoned, "{held} held of {reckoned} reckoned");
+
+    cluster.store.fault(None);
+    cluster.store.gate.add_permits(10_000);
+    at_the_store.await.unwrap().unwrap();
+    assert!(refused.await.unwrap().is_err(), "the writer takes it");
+    comes_to_nothing(&node).await;
+}
+
+#[tokio::test]
+async fn a_write_refused_by_the_rate_limit_gives_back_what_it_held() {
+    let cluster = Cluster::new();
+    let node = cluster.node_from(Settings {
+        waiting_bytes: Some(WAITING_AT_MOST),
+        writes_per_second: Some(1.0),
+        ..cluster.settings()
+    });
+    node.create_tenant(&tenant("busy")).await.unwrap();
+    let busy = node.tenant(&tenant("busy")).await.unwrap();
+    busy.write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    let mut refused = 0;
+    for n in 0..20 {
+        refused += usize::from(busy.write(small_note(n)).await.is_err());
+    }
+    assert!(refused > 0, "the rate limit refused nothing");
+    comes_to_nothing(&node).await;
 }
