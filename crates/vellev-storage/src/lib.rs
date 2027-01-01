@@ -66,7 +66,8 @@ pub use partition::RECLAIMED_STALE;
 pub use partition::{backlog, Backlog};
 pub use partition::{
     BuildingHeld, CaughtUp, Embedded, FlushFirst, Follower, MergeGate, MergeOutcome, MergesEnded,
-    Observer, Partition, RestoreFrom, Stood, StoppedPlanned, Stuck, Writer, GATHERED_AT_ONCE,
+    Observer, Partition, RestoreFrom, Stood, StoppedPlanned, Stuck, WalkRoom, Writer,
+    GATHERED_AT_ONCE,
 };
 pub use published::{off_the_runtime, FreesHeld};
 pub use search::{Hit, Query, DEFAULT_OVERSAMPLE};
