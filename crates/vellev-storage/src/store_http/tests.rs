@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use object_store::aws::AmazonS3Builder;
+use object_store::client::{HttpConnector, HttpRequest, HttpRequestBody};
+use object_store::ClientOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -30,6 +32,8 @@ struct Stand {
     refuse_bulk: Option<u16>,
     /// A key a bulk delete's reply lists an error for.
     refused_key: Option<&'static str>,
+    /// How many deletes, single or bulk, are answered 503 first.
+    unavailable: AtomicUsize,
 }
 
 impl Stand {
@@ -111,7 +115,16 @@ impl Stand {
     }
 
     fn reply(&self, line: &str) -> String {
-        let (status, body) = if line.contains("?delete") {
+        let delete = line.contains("?delete") || line.starts_with("DELETE ");
+        let one_less = |left: usize| left.checked_sub(1);
+        let unavailable = delete
+            && self
+                .unavailable
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_less)
+                .is_ok();
+        let (status, body) = if unavailable {
+            (503, String::new())
+        } else if line.contains("?delete") {
             match (self.refuse_bulk, self.refused_key) {
                 (Some(status), _) => (status, String::new()),
                 (None, Some(key)) => (
@@ -485,4 +498,202 @@ async fn a_bulk_delete_is_ranked_by_the_tenant_its_caller_names() {
     assert_eq!(stand.bulk(), 0);
     drop(first);
     deleting.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_list_is_ranked_by_the_tenant_of_its_prefix() {
+    let stand = Arc::new(Stand::default());
+    let host = stand.clone().serve().await;
+    let (reads, other) = (side(2, 0), side(2, 0));
+    let blobs = store(&host, &reads, &other, false);
+    let first = other.share.take("a".to_string(), false).await;
+    let second = other.share.take("b".to_string(), false).await;
+    let (told, mut next) = tokio::sync::mpsc::unbounded_channel();
+    let listing = {
+        let blobs = blobs.clone();
+        tokio::spawn(async move { blobs.list("_backups/a/data").await.map(drop) })
+    };
+    until(|| other.share.waiting() == 1).await;
+    waiting(&other.share, "c", false, &told);
+    until(|| other.share.waiting() == 2).await;
+    drop(second);
+    let (got, _permit) = tokio::time::timeout(SOON, next.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, "c", "the list is `a`'s, which holds one already");
+    drop(first);
+    // The stand-in's reply is no listing: only that it was sent matters.
+    let _ = listing.await.unwrap();
+    assert!(stand.asked()[0].0.contains("list-type="));
+}
+
+#[tokio::test]
+async fn takes_given_up_as_they_are_granted_lose_no_permit() {
+    let share = Share::new(2, 1);
+    let takes = (0..2_000).map(|n| {
+        let share = share.clone();
+        tokio::spawn(async move {
+            let take = share.take(format!("t{}", n % 5), n % 7 == 0);
+            let soon = Duration::from_micros(n % 50);
+            if let Ok(permit) = tokio::time::timeout(soon, take).await {
+                tokio::task::yield_now().await;
+                drop(permit);
+            }
+        })
+    });
+    for take in futures::future::join_all(takes).await {
+        take.unwrap();
+    }
+    assert_eq!((share.held(), share.waiting()), (0, 0));
+    // All three are there to be taken, the kept one by the shipper.
+    let all = async {
+        (
+            share.take("a".to_string(), false).await,
+            share.take("a".to_string(), false).await,
+            share.take("a".to_string(), true).await,
+        )
+    };
+    tokio::time::timeout(SOON, all)
+        .await
+        .expect("a permit was lost");
+}
+
+fn request(url: &str) -> HttpRequest {
+    http::Request::get(url)
+        .body(HttpRequestBody::from(bytes::Bytes::new()))
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pool_never_has_more_sockets_than_its_cap_with_requests_given_up() {
+    let stand = Arc::new(Stand::default());
+    let host = stand.clone().serve().await;
+    let pool = Pool::new(2, None, SOON);
+    let sends = (0..400).map(|n| {
+        let (pool, url) = (pool.clone(), format!("http://{host}/bucket/{n}"));
+        tokio::spawn(async move {
+            let sent = pool.send(request(&url), async { true });
+            // Most are given up somewhere between the wait and the reply.
+            let soon = Duration::from_micros(50 * (n % 40));
+            let _ = tokio::time::timeout(soon, sent).await;
+        })
+    });
+    for send in futures::future::join_all(sends).await {
+        send.unwrap();
+    }
+    assert!(pool.sockets.most.load(Ordering::SeqCst) <= 2);
+    // And the pool still serves.
+    let url = format!("http://{host}/bucket/after");
+    tokio::time::timeout(SOON, pool.send(request(&url), async { true }))
+        .await
+        .expect("no permit was lost")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_connect_that_fails_gives_its_permit_back() {
+    // Bound and let go, so that nothing listens there.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap();
+    drop(listener);
+    let pool = Pool::new(1, None, SOON);
+    let url = format!("http://{host}/bucket/a");
+    assert!(pool.send(request(&url), async { true }).await.is_err());
+    assert_eq!(pool.free(), 1);
+}
+
+#[tokio::test]
+async fn a_request_refused_at_the_send_is_not_sent_and_the_connection_is_kept() {
+    let stand = Arc::new(Stand::default());
+    let host = stand.clone().serve().await;
+    let pool = Pool::new(1, None, SOON);
+    let url = format!("http://{host}/bucket/a");
+    assert!(pool.send(request(&url), async { false }).await.is_err());
+    assert!(stand.asked().is_empty());
+    let reply = tokio::time::timeout(SOON, pool.send(request(&url), async { true }));
+    reply.await.unwrap().unwrap();
+    assert_eq!(stand.asked()[0].0, "GET /bucket/a");
+    assert_eq!(pool.sockets.most.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_request_for_another_host_takes_no_permit_and_no_pooled_connection() {
+    let (stand, elsewhere) = (Arc::new(Stand::default()), Arc::new(Stand::default()));
+    let host = stand.clone().serve().await;
+    let other_host = elsewhere.clone().serve().await;
+    let (reads, other) = (side(1, 0), side(1, 0));
+    let _all = (
+        reads.share.take("a".to_string(), false).await,
+        other.share.take("a".to_string(), false).await,
+    );
+    let connector = StoreConnector {
+        host,
+        before_key: "/bucket/".to_string(),
+        before_tenant: "",
+        shipper: false,
+        reads: reads.clone(),
+        other,
+        within: SOON,
+    };
+    let client = connector
+        .connect(&ClientOptions::new().with_allow_http(true))
+        .unwrap();
+    let url = format!("http://{other_host}/token");
+    tokio::time::timeout(SOON, client.execute(request(&url)))
+        .await
+        .expect("it waited for a permit")
+        .unwrap();
+    assert_eq!(elsewhere.asked()[0].0, "GET /token");
+    assert_eq!(reads.pool.sockets.most.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_shipper_s_put_goes_through_while_every_other_permit_is_held() {
+    let stand = Arc::new(Stand::default());
+    let host = stand.clone().serve().await;
+    let (reads, other) = (side(1, 1), side(1, 1));
+    let _taken = other.share.take("a".to_string(), false).await;
+    let shipper = store(&host, &reads, &other, true);
+    let put = shipper.put("_backups/b/log", bytes::Bytes::from_static(b"x"));
+    tokio::time::timeout(SOON, put)
+        .await
+        .expect("the kept permit served it")
+        .unwrap();
+}
+
+/// A right that says yes once.
+struct Once(AtomicUsize);
+
+#[async_trait::async_trait]
+impl Held for Once {
+    async fn held(&self) -> crate::Result<bool> {
+        Ok(self.0.fetch_add(1, Ordering::SeqCst) == 0)
+    }
+    async fn confirmed(&self) -> crate::Result<bool> {
+        self.held().await
+    }
+    fn still(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn a_right_lost_between_two_tries_stops_the_second() {
+    for count in [16, 1] {
+        let stand = Arc::new(Stand {
+            unavailable: AtomicUsize::new(1),
+            ..Stand::default()
+        });
+        let host = stand.clone().serve().await;
+        let (reads, other) = (side(3, 1), side(3, 1));
+        let blobs = store(&host, &reads, &other, false).deleting_in_bulk();
+        let right = Once(AtomicUsize::new(0));
+        let keys = keys(count);
+        let deleted = blobs.delete_many(&keys, &tenant(), Some(&right));
+        let deleted = tokio::time::timeout(Duration::from_secs(60), deleted);
+        assert!(deleted.await.unwrap().is_err());
+        assert_eq!(stand.asked().len(), 1, "the retry was not sent");
+        assert!(right.0.load(Ordering::SeqCst) >= 2, "it was asked again");
+    }
 }

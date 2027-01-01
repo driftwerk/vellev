@@ -48,6 +48,8 @@ pub struct Pool {
     /// Set for `https`.
     tls: Option<Arc<ClientConfig>>,
     connect_within: Duration,
+    #[cfg(test)]
+    pub(super) sockets: Arc<super::socket::Sockets>,
 }
 
 impl std::fmt::Debug for Pool {
@@ -65,6 +67,8 @@ impl Pool {
             returned: Notify::new(),
             tls,
             connect_within,
+            #[cfg(test)]
+            sockets: Arc::default(),
         })
     }
 
@@ -128,6 +132,8 @@ impl Pool {
                 .map_err(|error| failed(HttpErrorKind::Connect, error))?;
             let held = Held {
                 tcp,
+                #[cfg(test)]
+                _counted: super::socket::Counted::new(&self.sockets),
                 _permit: permit,
             };
             let Some(tls) = &self.tls else {
