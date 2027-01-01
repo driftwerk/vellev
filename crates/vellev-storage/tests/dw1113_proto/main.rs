@@ -2,7 +2,7 @@
 //! against a stand-in S3 that streams and stalls.
 //!
 //! `rule1 [plant-release|plant-connect|plant-uncounted]`,
-//! `reserve [plant-none-kept]`, `bytes`, `shipping parts|small`.
+//! `reserve [plant-none-kept]`, `bytes`, `shipping parts|small|lookover-a|lookover-b`.
 
 #[path = "../common/mod.rs"]
 mod common;

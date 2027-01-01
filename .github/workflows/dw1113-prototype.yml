@@ -46,9 +46,9 @@ jobs:
           $RUN -- reserve plant-none-kept > out.txt 2>&1 && { cat out.txt; exit 1; }
           cat out.txt
           grep -q "RESERVE BROKEN" out.txt
-      - name: Backup store, 16 MiB parts
+      - name: Backup store, A (decides), look-over with 512 deletes, release build
         if: ${{ !cancelled() }}
-        run: $RUN --release -- shipping parts
-      - name: Backup store, small files
+        run: $RUN --release -- shipping lookover-a
+      - name: Backup store, B (reported only), look-over with listings only, release build
         if: ${{ !cancelled() }}
-        run: $RUN --release -- shipping small
+        run: $RUN --release -- shipping lookover-b

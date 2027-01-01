@@ -7,14 +7,25 @@
 //! beside eight copies (four places), their purges and eight readers.
 //! `small`: small files, 20 ms late, no limit of bandwidth; a sweep over 16
 //! tenants beside a copy and a purge of each at once.
+//!
+//! `lookover`: what one node's own timers can do at once, as derived from
+//! e527010e: the sweep over 16 small tenants; one scheduled backup pass, a
+//! tenant at a time, over 8, each copied, completed and then at least 16
+//! files deleted together; and a look-over of 32 purged tenants together,
+//! each asked for and then deleted as the node does it. In `A`, which
+//! decides, each of the 32 has 16 files written late, so up to 512 deletes
+//! go together. In `B`, reported only, none has any: 96 listings. Requested
+//! backups have no bound on tenants, so no load here is a true maximum.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use uuid::Uuid;
 use vellev_core::Partition as PartitionNumber;
 use vellev_storage::backups::{Backups, Held, Owner};
+use vellev_storage::coordinator::{ClusterId, Lineage};
 use vellev_storage::shipper::{Batch, Begin, Shipper};
 
 use crate::common::*;
@@ -36,6 +47,20 @@ const READERS: usize = 8;
 const WHOLE_OVER: f64 = 1.10;
 const SHIPPER_OVER: f64 = 1.25;
 const SHIPPER_WAIT: Duration = Duration::from_secs(10);
+
+/// Tenants of a look-over, and the files each of them has in `A`.
+const LOOKED_OVER: usize = 32;
+const LATE: usize = 16;
+/// Tenants of the scheduled backup pass.
+const PASSED: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Load {
+    Parts,
+    Small,
+    /// The look-over with this many files to delete per tenant.
+    Lookover(usize),
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Shape {
@@ -160,6 +185,36 @@ async fn small(i: usize) -> Cluster {
     cluster
 }
 
+/// Where the backups keep the files of `of`.
+fn home(of: &Owner) -> String {
+    format!("_backups/{}/data/{}/{}/", of.tenant, of.lineage, of.cluster)
+}
+
+/// `n` files in the backups of `of`, that no record lists.
+async fn late(backup: &Arc<dyn Blobs>, of: &Owner, n: usize) {
+    for file in 0..n {
+        let key = format!("{}late/{file}", home(of));
+        backup.put(&key, Bytes::from_static(b"late")).await.unwrap();
+    }
+}
+
+/// A look-over of one purged tenant, as the node does it: whether anything
+/// is kept, and if so all of it purged.
+async fn looked_over(of: &Owner, backups: &Backups, expected: usize) -> Result<(), String> {
+    let any = backups.any_kept(of).await.map_err(|e| e.to_string())?;
+    let deleted = match any {
+        true => backups
+            .purge(of, &Always)
+            .await
+            .map_err(|e| e.to_string())?,
+        false => 0,
+    };
+    match deleted == expected {
+        true => Ok(()),
+        false => Err(format!("deleted {deleted}, not {expected}")),
+    }
+}
+
 async fn owner(cluster: &Cluster) -> Owner {
     let identity = cluster.coordinator.identity(&cluster.key.tenant).await;
     let id = cluster.coordinator.cluster().await.unwrap();
@@ -258,7 +313,8 @@ fn got(mut gets: Vec<Duration>, over: Duration) {
     );
 }
 
-async fn once(parts: bool, shape: Shape) -> Took {
+async fn once(load: Load, shape: Shape) -> Took {
+    let parts = load == Load::Parts;
     let standin = match parts {
         true => Standin::start(20, LINK, OWN),
         false => Standin::start(20, 0, 0),
@@ -291,11 +347,31 @@ async fn once(parts: bool, shape: Shape) -> Took {
         for i in 0..COPIED {
             kept.push(Arc::new(written(SHIPPED + i, None).await));
         }
-    } else {
+    } else if load == Load::Small {
         for i in 0..SHIPPED + COPIED {
             let cluster = Arc::new(small(i).await);
             shipped.push(cluster.clone());
             kept.push(cluster);
+        }
+    }
+    let (mut passed, mut purged) = (Vec::new(), Vec::new());
+    if let Load::Lookover(files) = load {
+        for i in 0..SHIPPED + COPIED {
+            shipped.push(Arc::new(small(i).await));
+        }
+        for i in 0..PASSED {
+            let cluster = small(100 + i).await;
+            late(&backup, &owner(&cluster).await, LATE).await;
+            passed.push(cluster);
+        }
+        for i in 0..LOOKED_OVER {
+            let of = Owner {
+                tenant: TenantId::new(format!("purged-{i}")).unwrap(),
+                lineage: Lineage(Uuid::from_u128(1 + i as u128)),
+                cluster: ClusterId(Uuid::from_u128(7)),
+            };
+            late(&backup, &of, files).await;
+            purged.push(of);
         }
     }
     reads.stats.clear();
@@ -338,15 +414,30 @@ async fn once(parts: bool, shape: Shape) -> Took {
         }))
     };
     let copies = async {
-        let all = join_all(kept.iter().map(|cluster| copied(cluster, &backups))).await;
+        let mut all = join_all(kept.iter().map(|cluster| copied(cluster, &backups))).await;
+        // The scheduled pass: a tenant at a time.
+        for cluster in &passed {
+            all.push(copied(cluster, &backups).await);
+        }
         (all, Instant::now())
     };
-    let (swept, (copies, copied_at)) = tokio::join!(sweep, copies);
+    let lookover = async {
+        let expected = match load {
+            Load::Lookover(files) => files,
+            _ => 0,
+        };
+        let looks = purged.iter().map(|of| looked_over(of, &backups, expected));
+        let all = join_all(looks).await;
+        (all, Instant::now())
+    };
+    let (swept, (copies, copied_at), (looks, looked_at)) = tokio::join!(sweep, copies, lookover);
     let whole = started.elapsed();
     done.store(true, Ordering::SeqCst);
     let (mut failed, swept_at) = swept.expect("the sweep");
     let (shipper, copies_took) = (swept_at - started, copied_at - started);
     failed.extend(copies.into_iter().filter_map(Result::err));
+    failed.extend(looks.into_iter().filter_map(Result::err));
+    let looked = looked_at - started;
     let mut gets = Vec::new();
     for reader in readers {
         let (errors, took) = reader.await.expect("a reader");
@@ -354,8 +445,8 @@ async fn once(parts: bool, shape: Shape) -> Took {
         gets.extend(took);
     }
     println!(
-        "shipping: {shape:?}: whole {whole:?}, shipper {shipper:?}, copies {copies_took:?}, {} \
-         failed {:?}",
+        "shipping: {shape:?}: whole {whole:?}, shipper {shipper:?}, copies {copies_took:?}, \
+         look-over {looked:?}, {} failed {:?}",
         failed.len(),
         failed.first()
     );
@@ -379,16 +470,18 @@ async fn once(parts: bool, shape: Shape) -> Took {
     }
 }
 
-pub async fn run(load: Option<&str>) {
-    let parts = match load {
-        Some("parts") => true,
-        Some("small") => false,
+pub async fn run(name: Option<&str>) {
+    let load = match name {
+        Some("parts") => Load::Parts,
+        Some("small") => Load::Small,
+        Some("lookover-a") => Load::Lookover(LATE),
+        Some("lookover-b") => Load::Lookover(0),
         other => panic!("no load {other:?}"),
     };
     let (mut room, mut kept) = (Vec::new(), Vec::new());
     for _ in 0..2 {
-        room.push(once(parts, Shape::Uncapped).await);
-        kept.push(once(parts, Shape::Kept).await);
+        room.push(once(load, Shape::Uncapped).await);
+        kept.push(once(load, Shape::Kept).await);
     }
     let mean = |of: fn(&Took) -> Duration| {
         room.iter().map(|t| of(t).as_secs_f64()).sum::<f64>() / room.len() as f64
@@ -401,7 +494,7 @@ pub async fn run(load: Option<&str>) {
         let whole = took.whole.as_secs_f64() / whole;
         let shipper = took.shipper.as_secs_f64() / shipper;
         println!(
-            "shipping: {load:?}: whole {whole:.2} (limit {WHOLE_OVER}), shipper {shipper:.2} \
+            "shipping: {name:?}: whole {whole:.2} (limit {WHOLE_OVER}), shipper {shipper:.2} \
              (limit {SHIPPER_OVER}), its longest wait {:?} (limit {SHIPPER_WAIT:?}), failures \
              {} against {failed}; copies {:.2}, not judged",
             took.shipper_waited,
@@ -414,5 +507,5 @@ pub async fn run(load: Option<&str>) {
             || took.shipper_waited > SHIPPER_WAIT;
     }
     let verdict = if missed { "MISSES" } else { "MEETS" };
-    println!("shipping: {load:?}: the shape {verdict} the limits");
+    println!("shipping: {name:?}: the shape {verdict} the limits");
 }
