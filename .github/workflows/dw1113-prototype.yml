@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v5
       - run: $RUN --no-run
       - name: Rule 1
-        run: $RUN -- rule1
+        run: for i in 1 2 3 4 5; do $RUN -- rule1 || failed=1; done; test -z "$failed"
       - name: Rule 1 fails with each plant
         run: |
           for plant in plant-release plant-connect; do

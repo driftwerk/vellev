@@ -72,11 +72,12 @@ pub async fn run(plant: Option<&str>) {
         task.await.expect("a task");
     }
     let given_back = crate::emptied(&pool).await;
-    let most = standin.most_open();
+    let (most, states) = standin.most_open();
     println!(
         "rule 1: cap {CAP}, most open at the stand-in {most}, places free after {} of {CAP}",
         pool.free()
     );
+    println!("rule 1: client ends at the most: {states}");
     if most > CAP || !given_back {
         println!("RULE 1 BROKEN ({plant:?})");
         std::process::exit(1);

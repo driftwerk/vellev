@@ -4,7 +4,6 @@
 
 use std::io::{BufRead, BufReader, Write as _};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,24 +14,29 @@ use tokio_rustls::rustls::{crypto::ring, ClientConfig, RootCertStore, ServerConf
 
 use crate::s3::{answer, Store};
 
-/// The connections to `port` the kernel holds as established at this end: one
-/// the client has closed has had its FIN before any later SYN.
-fn established(port: u16) -> usize {
+/// The connections to `port` the kernel holds as established at this end,
+/// each by the state of its client's end (`01` established, `04`/`05` closed
+/// by the client and not yet seen here, `--` gone).
+fn established(port: u16) -> Vec<String> {
     let local = format!(":{port:04X}");
-    ["/proc/net/tcp", "/proc/net/tcp6"]
+    let tables: String = ["/proc/net/tcp", "/proc/net/tcp6"]
         .iter()
         .filter_map(|table| std::fs::read_to_string(table).ok())
-        .map(|table| {
-            let lines = table.lines().skip(1);
-            lines
-                .filter(|line| {
-                    let fields: Vec<&str> = line.split_whitespace().collect();
-                    fields.get(1).is_some_and(|at| at.ends_with(&local))
-                        && fields.get(3) == Some(&"01")
-                })
-                .count()
+        .collect();
+    let rows: Vec<Vec<&str>> = tables
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .filter(|fields| fields.len() > 3)
+        .collect();
+    rows.iter()
+        .filter(|row| row[1].ends_with(&local) && row[3] == "01")
+        .map(|row| {
+            let client = rows
+                .iter()
+                .find(|other| other[1] == row[2] && other[2] == row[1]);
+            client.map_or("--", |other| other[3]).to_string()
         })
-        .sum()
+        .collect()
 }
 
 /// Serve until the parent closes stdin. Says `PORT CERT` on stdout, and
@@ -60,7 +64,8 @@ pub async fn serve(latency: Duration) {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
             if line == "most" {
-                println!("{}", asked.most_open.swap(0, Ordering::SeqCst));
+                let most = std::mem::take(&mut *asked.most_open.lock().unwrap());
+                println!("{} {}", most.len(), most.join(","));
                 std::io::stdout().flush().unwrap();
             }
         }
@@ -71,9 +76,13 @@ pub async fn serve(latency: Duration) {
         let Ok((tcp, _)) = listener.accept().await else {
             continue;
         };
-        store
-            .most_open
-            .fetch_max(established(port), Ordering::SeqCst);
+        let now = established(port);
+        {
+            let mut most = store.most_open.lock().unwrap();
+            if now.len() > most.len() {
+                *most = now;
+            }
+        }
         let (acceptor, store) = (acceptor.clone(), store.clone());
         tokio::spawn(async move {
             let Ok(stream) = acceptor.accept(tcp).await else {
@@ -130,12 +139,14 @@ impl Standin {
         }
     }
 
-    /// The most connections the stand-in saw open since last asked.
-    pub fn most_open(&mut self) -> usize {
+    /// The most connections the stand-in saw open since last asked, and the
+    /// state of each one's client end when it did.
+    pub fn most_open(&mut self) -> (usize, String) {
         writeln!(self.ask, "most").unwrap();
         let mut line = String::new();
         self.said.read_line(&mut line).unwrap();
-        line.trim().parse().unwrap()
+        let (most, states) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
+        (most.parse().unwrap(), states.to_string())
     }
 }
 

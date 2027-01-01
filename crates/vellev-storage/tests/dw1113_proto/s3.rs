@@ -22,7 +22,8 @@ pub struct Store {
     pub files: Mutex<BTreeMap<String, Bytes>>,
     uploads: Mutex<HashMap<String, BTreeMap<u32, Bytes>>>,
     next: AtomicUsize,
-    pub most_open: AtomicUsize,
+    /// The client ends' states at the most connections seen.
+    pub most_open: Mutex<Vec<String>>,
     pub latency: Duration,
 }
 
