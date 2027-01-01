@@ -2409,12 +2409,12 @@ async fn a_checkpoints_spilled_frame_gone_is_told_as_missing_cleared_or_not() {
         if clear {
             cleared(&backup, &timeline, &[4, 5, 7, 8, 9]).await;
         }
-        frame_gone(&backup, &timeline, 6).await;
-        let asked = assemble(&backup, &timeline, Point::Position(LogPosition(6))).await;
-        assert!(
-            matches!(asked, Err(StorageError::Missing { .. })),
-            "cleared: {clear}: {asked:?}"
+        let frame = frame_gone(&backup, &timeline, 6).await;
+        let key = missing_key(
+            &format!("position 6, cleared: {clear}"),
+            assemble(&backup, &timeline, Point::Position(LogPosition(6))).await,
         );
+        assert_eq!(key, frame, "cleared: {clear}");
     }
 }
 
@@ -2471,4 +2471,145 @@ async fn the_latest_with_a_log_lost_near_the_top_is_the_newest_before_it_as_toda
         restored_of(&latest, &NINE).await,
         notes_to(notes_a(10), &NINE)
     );
+}
+
+/// How many times the link at 10 is read by `assemble` of `point`.
+async fn reads_of_link_ten(backup: &Arc<dyn Blobs>, timeline: &Timeline, point: Point) -> usize {
+    let spy = Spy::of(backup);
+    let store: Arc<dyn Blobs> = spy.clone();
+    assemble(&store, timeline, point).await.unwrap();
+    let key = timeline.link(LogPosition(10));
+    let asked = spy.asked.lock().unwrap();
+    asked.iter().filter(|read| **read == key).count()
+}
+
+/// 17b. `Latest` looks for no hole. With the link at 11 lost, the newest try,
+/// 12, is refused for it, and 10 is the answer. By the code, `Latest` reads
+/// the link at 10 once, when it walks down from 10; `Position(10)` reads it
+/// once too. Were `Latest` told of holes, the try at 12 would read the links
+/// below 11, newest first, and the link at 10 a second time.
+#[tokio::test]
+async fn the_latest_reads_no_link_more_for_a_hole_than_the_position_it_reaches() {
+    let (cluster, _writer) = checkpointed().await;
+    let backup = a_backup();
+    let timeline = shipped_from(&cluster, &backup, 3).await;
+    backup
+        .delete(&timeline.link(LogPosition(11)))
+        .await
+        .unwrap();
+    let latest = reads_of_link_ten(&backup, &timeline, Point::Latest).await;
+    let by_position = reads_of_link_ten(&backup, &timeline, Point::Position(LogPosition(10))).await;
+    assert_eq!(latest, by_position);
+}
+
+/// 18. The log a base's gap names is lost, with logs below it, and the base is
+/// asked for by position: told as missing, naming the link at 6, and not as
+/// damaged. Before, the gap check said the base declared positions lost after
+/// 6 while 5 was the newest shipped below it, and it was `Corrupt`.
+#[tokio::test]
+async fn the_log_a_base_declares_its_gap_after_being_lost_is_told_as_lost_by_position() {
+    let (_cluster, _writer, backup, timeline, _restarted) = gapped().await;
+    backup.delete(&timeline.link(LogPosition(6))).await.unwrap();
+    let key = missing_key(
+        "position 9",
+        assemble(&backup, &timeline, Point::Position(LogPosition(9))).await,
+    );
+    assert_eq!(key, timeline.link(LogPosition(6)));
+}
+
+/// 19. A base that declares no gap, the link just before it lost, with a log
+/// below. The history of
+/// `nothing_is_refused_of_a_run_whose_base_follows_the_run_before_that_is_answered_today`:
+/// based again at 7, and the link at 6 deleted. A moment five seconds after the
+/// commit at 6 is after the commit at 5, the newest link below the hole, and
+/// before the base's (a minute on). The base says nothing is lost before it,
+/// and names nothing, so the commit before it is 6, which has no link: told as
+/// missing, naming it, and not answered with 5.
+#[tokio::test]
+async fn a_base_that_declares_no_gap_with_the_link_before_it_lost_is_told_as_lost() {
+    let (cluster, _writer) = written().await;
+    let backup = a_backup();
+    let timeline = shipped(&cluster, &backup).await;
+    let restarted = restarted(&cluster, &backup, &timeline).await;
+    assert_eq!(restarted.restored, LogPosition(7));
+    let key = timeline.link(LogPosition(7));
+    let base = link::decode(&key, &backup.get(&key).await.unwrap())
+        .unwrap()
+        .header;
+    assert_eq!(base.gap, None, "the base at 7 declares no gap");
+    assert!(
+        base.before.is_none(),
+        "the base at 7 names no commit before"
+    );
+    let at = commit_times(&backup, &timeline, 3..=6).await;
+    backup.delete(&timeline.link(LogPosition(6))).await.unwrap();
+    let moment = at[&6] + chrono::Duration::seconds(5);
+    let key = missing_key(
+        "a moment after the lost link",
+        assemble(&backup, &timeline, Point::At(moment)).await,
+    );
+    assert_eq!(key, timeline.link(LogPosition(6)));
+}
+
+/// A history made by hand for the limit of 32 links: `checkpointed`, then
+/// `k` times a log and a checkpoint, then two logs, at `h` and `h + 1`. Every
+/// log between 12 and `h` is cleared, 12 is left, and the link at `h` is lost.
+/// A clean-up that deletes the lowest first never leaves this: the log at 12
+/// would go before the ones above it. Returns `h`.
+async fn far_hole(k: u64) -> (Cluster, Writer, Arc<dyn Blobs>, Timeline, u64) {
+    let (cluster, writer) = checkpointed().await;
+    let mut position = 12;
+    for step in 0..k {
+        // Notes 20 and up, each its own.
+        write_note(&cluster, &writer, 20 + u8::try_from(step).unwrap()).await;
+        assert_eq!(
+            cluster.committed().await.log_position,
+            LogPosition(position + 1)
+        );
+        assert_eq!(
+            checkpoint(&cluster, &writer).await,
+            LogPosition(position + 2)
+        );
+        position += 2;
+    }
+    let h = position + 1;
+    for (expected, object) in [(h, 100), (h + 1, 101)] {
+        write_note(&cluster, &writer, object).await;
+        assert_eq!(
+            cluster.committed().await.log_position,
+            LogPosition(expected)
+        );
+    }
+    let backup = a_backup();
+    // One batch of 100 holds 3 to h + 1, at most 78 links.
+    let timeline = shipped_from(&cluster, &backup, 3).await;
+    commit_times(&backup, &timeline, 3..=h + 1).await;
+    let logs: Vec<u64> = (13..h).step_by(2).collect();
+    cleared(&backup, &timeline, &logs).await;
+    backup.delete(&timeline.link(LogPosition(h))).await.unwrap();
+    (cluster, writer, backup, timeline, h)
+}
+
+/// 20a. The log at 12 is the 32nd link below the hole at `h` (31 checkpoints
+/// lie between): found, so told as missing, naming the link at `h`.
+#[tokio::test]
+async fn a_log_the_32nd_link_below_a_hole_is_found_and_the_hole_is_told_as_lost() {
+    let (_cluster, _writer, backup, timeline, h) = far_hole(31).await;
+    let key = missing_key(
+        "the position above the hole",
+        assemble(&backup, &timeline, Point::Position(LogPosition(h + 1))).await,
+    );
+    assert_eq!(key, timeline.link(LogPosition(h)));
+}
+
+/// 20b. With one checkpoint more it is the 33rd, and is not read: refused as
+/// cleared or lost. Before, `Missing`.
+#[tokio::test]
+async fn a_log_the_33rd_link_below_a_hole_is_not_found_and_the_hole_is_told_as_cleared_or_lost() {
+    let (_cluster, _writer, backup, timeline, h) = far_hole(32).await;
+    let reason = said_not_shipped(
+        "the position above the hole",
+        assemble(&backup, &timeline, Point::Position(LogPosition(h + 1))).await,
+    );
+    assert!(reason.contains("cleared or lost"), "{reason}");
 }

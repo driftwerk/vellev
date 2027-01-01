@@ -40,21 +40,23 @@
 //!
 //! A hole, told as cleared or lost (DW-668). Where a link or the spilled
 //! frame of a log a point rests on is gone, the links listed below its
-//! position are read, newest first, 32 at most. One that is a log means
-//! what is gone was lost, and the store's own `Missing` is returned, naming
-//! the link or the frame. None means the clean-up of old logs, which keeps
-//! every link of a checkpoint and deletes a log's frame before its link,
-//! cannot be told from a loss, and the point is refused as not shipped,
-//! "cleared or lost". A moment is told the same where the link just before
-//! the first above it is not there, so that an older commit is never given
-//! for it; but a break is settled first, in its own words, and only a moment
-//! that `unbroken` and the checks of every break let through is looked at
-//! for a hole. The frame of a checkpoint that is gone stays `Missing`: nothing
-//! clears one. `Latest` is not told this way, and reads no link more.
-//! Limits: a commit that was cleared with the very same time as the
-//! checkpoint below it cannot be seen, and is answered with that
-//! checkpoint; and only 32 links are read, so a log further below a hole
-//! than that is not found, and the hole is told as cleared or lost.
+//! position are read, newest first, 32 at most. If one is a log, what is
+//! gone was lost, and the store's own `Missing` is returned, naming the link
+//! or the frame. If none is, a loss cannot be told from the clean-up of old
+//! logs that is planned and not built (it is to keep every link of a
+//! checkpoint, delete the lowest logs first, and a log's frame before its
+//! link), and the point is refused as not shipped, "cleared or lost". A
+//! moment is told the same where the link just before the first above it is
+//! not there, so that an older commit is never given for it; but a break is
+//! settled first, in its own words, and only a moment that `unbroken` and
+//! the checks of every break let through is looked at for a hole. The frame
+//! of a checkpoint that is gone stays `Missing`: the clean-up is never to
+//! clear one. `Latest` is not told this way, and reads no link more.
+//! Limits: a commit that is gone, cleared or lost, and has the very same
+//! time as the link just below it cannot be seen: a moment at exactly that
+//! time is answered with the link below; and only 32 links are read, so a
+//! log further below a hole than that is not found, and the hole is told as
+//! cleared or lost.
 //!
 //! `Latest` is the newest position whose history is unbroken, which is the
 //! newest shipped if all is there, and otherwise the last that is: the
@@ -245,12 +247,13 @@ fn link_position(timeline: &Timeline, key: &str) -> Option<LogPosition> {
 /// What to say of `asked` (a position or a moment) when the link at `p`, or
 /// the frame beside it, is gone, and `missing` says so. Whether it was lost
 /// or cleared is told by the links listed below `p`, newest first, up to
-/// [`HOLE_LOOKS`] of them: the clean-up of old logs (DW-668) keeps every link
-/// of a checkpoint and leaves no log below one it has deleted, so a log
-/// present below a hole means what was gone was lost, and `missing` is
-/// returned as it is. None means it cannot be said which: refused as not
-/// shipped, as cleared or lost. A link that has gone since the listing is
-/// passed over; any other error is returned as it is.
+/// [`HOLE_LOOKS`] of them: the clean-up of old logs that is planned (DW-668)
+/// is to keep every link of a checkpoint and to leave no log below one it has
+/// deleted, so a log present below a hole means what was gone was lost, and
+/// `missing` is returned as it is. If none is a log, it cannot be said which,
+/// and the point is refused as not shipped, "cleared or lost". A link that
+/// has gone since the listing is passed over; any other error is returned as
+/// it is.
 async fn told_hole(
     store: &Arc<dyn Blobs>,
     timeline: &Timeline,
@@ -286,10 +289,12 @@ async fn told_hole(
 /// is left alone: nothing after it is at or before it.
 ///
 /// Called by [`assemble`] after `unbroken` and the check of every break have
-/// let the moment through, and so no break lies between `reached` and the
-/// next link: a break whose `after` is at or above `reached` has refused the
-/// moment there, unless the moment is exactly `reached`'s own time. A declared
-/// gap at `reached` is `resolved`'s, and is not told here.
+/// let the moment through, and so, for a moment after `reached`'s commit, no
+/// break lies between `reached` and the next link: one whose `after` is at or
+/// above `reached` and below the next link has refused the moment already. A
+/// break further up may have let it through, and the rule here then applies
+/// as it does without one. A declared gap at `reached` is `resolved`'s, and
+/// is not told here.
 async fn moment_hole(
     store: &Arc<dyn Blobs>,
     timeline: &Timeline,

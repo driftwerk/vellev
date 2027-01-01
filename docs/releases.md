@@ -41,10 +41,13 @@ as there is no room for a merge.
 
 A restore from the shipped history to a moment is now refused where the
 commit it falls on, or may fall on, is missing from the backup (DW-668).
-Before, an older state could be restored without a word. If an earlier log is
-still in the backup, the missing file was lost, and the refusal names it. If
-none is, the history may have been cleared or lost, and the refusal says so.
-Ask for a position that is in the backup, or for the latest, instead.
+Before, an older state could be restored without a word. A restore to a
+position that rests on a missing log was refused before too, as missing or
+damaged, and is now told the same way. If one of the nearest 32 links below
+what is missing is a log, the file was lost, and the refusal names it. If
+not, the history may have been cleared or lost, and the refusal says so. A
+position can be in the backup and still be refused, if what it rests on is
+not: ask for the latest, or for a position from a later checkpoint on.
 
 When a node that is stopping refuses a write sent on to it, the node that
 sent it on waits up to 10 seconds for the tenant to be let go, then sends
