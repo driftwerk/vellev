@@ -51,7 +51,30 @@ pub struct Stats {
     under_way: AtomicUsize,
     pub most_waiting: AtomicUsize,
     pub most_under_way: AtomicUsize,
-    pub waits: Mutex<Vec<(Method, Duration)>>,
+    pub waits: Mutex<Vec<Wait>>,
+}
+
+impl Stats {
+    pub fn clear(&self) {
+        self.waits.lock().unwrap().clear();
+        self.most_waiting.store(0, Ordering::SeqCst);
+        self.most_under_way.store(0, Ordering::SeqCst);
+    }
+}
+
+tokio::task_local! {
+    /// Set over the shipper's sweep, to tell its requests from the rest.
+    pub static SHIPPER: ();
+}
+
+/// One request's wait for a connection.
+#[derive(Clone)]
+pub struct Wait {
+    pub method: Method,
+    pub shipper: bool,
+    /// An upload of one part.
+    pub part: bool,
+    pub waited: Duration,
 }
 
 struct Counted<'a>(&'a AtomicUsize);
@@ -236,7 +259,12 @@ impl Pool {
             let _waiting = Counted::new(&self.stats.waiting, &self.stats.most_waiting);
             self.acquire(&uri).await?
         };
-        let waited = (request.method().clone(), asked.elapsed());
+        let waited = Wait {
+            method: request.method().clone(),
+            shipper: SHIPPER.try_with(|_| ()).is_ok(),
+            part: uri.query().is_some_and(|q| q.contains("partNumber")),
+            waited: asked.elapsed(),
+        };
         self.stats.waits.lock().unwrap().push(waited);
         let response = conn
             .sender

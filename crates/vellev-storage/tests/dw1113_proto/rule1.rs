@@ -27,7 +27,7 @@ pub async fn run(plant: Option<&str>) {
         Some("plant-uncounted") => Plant::Uncounted,
         Some(other) => panic!("no plant {other}"),
     };
-    let mut standin = Standin::start(0);
+    let mut standin = Standin::start(0, 0, 0);
     let pool = Pool::new(CAP, standin.tls.clone(), plant);
     let within = Duration::from_secs(1);
     let store = std::sync::Arc::new(crate::client(&standin.url, crate::one_pool(&pool, within)));

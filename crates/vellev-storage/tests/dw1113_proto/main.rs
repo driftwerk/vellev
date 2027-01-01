@@ -10,6 +10,7 @@ mod bytes_held;
 mod connector;
 mod counting;
 mod pool;
+mod rate;
 mod reply;
 mod rule1;
 mod s3;
@@ -78,8 +79,9 @@ fn main() {
     runtime.block_on(async {
         match asked {
             Some("serve") => {
-                let latency = next.and_then(|ms| ms.parse().ok()).unwrap_or(0);
-                server::serve(Duration::from_millis(latency)).await;
+                let number = |i: usize| args.get(i).and_then(|n| n.parse().ok()).unwrap_or(0);
+                let latency = Duration::from_millis(number(1) as u64);
+                server::serve(latency, number(2), number(3)).await;
             }
             Some("rule1") => rule1::run(next).await,
             Some("bytes") => bytes_held::run().await,

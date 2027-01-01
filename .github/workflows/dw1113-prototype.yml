@@ -41,4 +41,4 @@ jobs:
         run: $RUN --release -- bytes
       - name: Backup store under a shipper with copies
         if: ${{ !cancelled() }}
-        run: $RUN -- shipping
+        run: $RUN --release -- shipping

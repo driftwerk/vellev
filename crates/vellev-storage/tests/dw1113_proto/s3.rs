@@ -11,13 +11,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::BodyExt;
-use hyper::body::Incoming;
+use futures::stream::{self, StreamExt};
+use http_body_util::{BodyExt, StreamBody};
+use hyper::body::{Frame, Incoming};
 use hyper::{Method, Request, Response};
 
+use crate::rate::{paced, Rate, MIB};
 use crate::reply::*;
 
-#[derive(Default)]
 pub struct Store {
     pub files: Mutex<BTreeMap<String, Bytes>>,
     uploads: Mutex<HashMap<String, BTreeMap<u32, Bytes>>>,
@@ -25,15 +26,54 @@ pub struct Store {
     /// The client ends' states at the most connections seen.
     pub most_open: Mutex<Vec<String>>,
     pub latency: Duration,
+    up: Arc<Rate>,
+    down: Arc<Rate>,
+    /// MiB a second that one request gets at most.
+    own: usize,
 }
 
 impl Store {
-    /// An empty store that answers `latency` late.
-    pub fn late_by(latency: Duration) -> Self {
+    /// An empty store that answers `latency` late, over a link of `link`
+    /// MiB a second each way, `own` to a request; 0 for no limit.
+    pub fn over(latency: Duration, link: usize, own: usize) -> Self {
         Self {
+            files: Mutex::default(),
+            uploads: Mutex::default(),
+            next: AtomicUsize::new(0),
+            most_open: Mutex::default(),
             latency,
-            ..Self::default()
+            up: Arc::new(Rate::mib(link)),
+            down: Arc::new(Rate::mib(link)),
+            own,
         }
+    }
+
+    /// `bytes` as a body, at the link's pace.
+    fn sent(&self, bytes: Bytes) -> Out {
+        let (link, own) = (self.down.clone(), Arc::new(Rate::mib(self.own)));
+        let pieces = (0..bytes.len()).step_by(MIB / 4);
+        let pieces = pieces.map(move |at| bytes.slice(at..bytes.len().min(at + MIB / 4)));
+        let frames = stream::iter(pieces.collect::<Vec<_>>()).then(move |piece| {
+            let (link, own) = (link.clone(), own.clone());
+            async move {
+                paced(&link, &own, piece.len()).await;
+                Ok::<_, Infallible>(Frame::data(piece))
+            }
+        });
+        BodyExt::boxed(StreamBody::new(frames))
+    }
+
+    /// A request's body, read at the link's pace.
+    async fn received(&self, mut body: Incoming) -> Option<Bytes> {
+        let own = Rate::mib(self.own);
+        let mut all = Vec::new();
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.ok()?.into_data() {
+                paced(&self.up, &own, data.len()).await;
+                all.extend_from_slice(&data);
+            }
+        }
+        Some(all.into())
     }
 
     fn listed(&self, query: &HashMap<String, String>) -> Response<Out> {
@@ -93,7 +133,7 @@ impl Store {
         }
         let body = match head {
             true => full(""),
-            false => full(bytes.slice(from..to)),
+            false => self.sent(bytes.slice(from..to)),
         };
         response.body(body).unwrap()
     }
@@ -190,9 +230,8 @@ pub async fn answer(
     let range = request.headers().get("range").and_then(|v| v.to_str().ok());
     let range = range.map(str::to_string);
     let only_new = request.headers().contains_key("if-none-match");
-    let body = match request.into_body().collect().await {
-        Ok(body) => body.to_bytes(),
-        Err(_) => return Ok(reply(400, full(""))),
+    let Some(body) = store.received(request.into_body()).await else {
+        return Ok(reply(400, full("")));
     };
     let parted = query.contains_key("uploads") || query.contains_key("uploadId");
     Ok(match method {

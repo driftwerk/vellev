@@ -41,7 +41,7 @@ fn established(port: u16) -> Vec<String> {
 
 /// Serve until the parent closes stdin. Says `PORT CERT` on stdout, and
 /// answers each line `most` with the most connections seen open.
-pub async fn serve(latency: Duration) {
+pub async fn serve(latency: Duration, link: usize, own: usize) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let der = cert.cert.der().clone();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
@@ -54,7 +54,7 @@ pub async fn serve(latency: Duration) {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let store = Arc::new(Store::late_by(latency));
+    let store = Arc::new(Store::over(latency, link, own));
     let hex: String = der.iter().map(|b| format!("{b:02x}")).collect();
     println!("{port} {hex}");
     std::io::stdout().flush().unwrap();
@@ -110,10 +110,14 @@ pub struct Standin {
 }
 
 impl Standin {
-    pub fn start(latency_ms: u64) -> Self {
+    /// Answering `latency_ms` late, at `link` MiB a second each way and `own`
+    /// to a request; 0 for no limit.
+    pub fn start(latency_ms: u64, link: usize, own: usize) -> Self {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .arg("serve")
             .arg(latency_ms.to_string())
+            .arg(link.to_string())
+            .arg(own.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
