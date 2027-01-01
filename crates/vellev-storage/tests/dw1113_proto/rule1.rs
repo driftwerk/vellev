@@ -2,7 +2,8 @@
 //! cap, under time-outs, drops and abandoned requests; and every place is
 //! given back after.
 
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::StreamExt;
@@ -14,12 +15,16 @@ use crate::server::Standin;
 
 const CAP: usize = 8;
 const ASKED: usize = 600;
+/// How long after the last request the stand-in may still count more than
+/// the cap.
+const SETTLED_WITHIN: Duration = Duration::from_secs(5);
 
 pub async fn run(plant: Option<&str>) {
     let plant = match plant {
         None => Plant::None,
         Some("plant-release") => Plant::ReleaseAtResponse,
         Some("plant-connect") => Plant::DetachedConnect,
+        Some("plant-uncounted") => Plant::Uncounted,
         Some(other) => panic!("no plant {other}"),
     };
     let mut standin = Standin::start(0);
@@ -71,22 +76,35 @@ pub async fn run(plant: Option<&str>) {
     for task in tasks {
         task.await.expect("a task");
     }
+    // No request is left, so no connect starts: what the stand-in still
+    // counts over the cap is a close it has not seen, or a socket the client
+    // does not count. Idle connections stay open while it is asked.
+    let quiet = Instant::now();
+    let mut now = standin.open_now();
+    while now > CAP && quiet.elapsed() < SETTLED_WITHIN {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        now = standin.open_now();
+    }
+    let settled = quiet.elapsed();
     let given_back = crate::emptied(&pool).await;
-    let (most, states) = standin.most_open();
+    let (peak, _) = standin.most_open();
+    let sockets = crate::socket::MOST_OPEN.load(Ordering::SeqCst);
     println!(
-        "rule 1: cap {CAP}, most open at the stand-in {most}, places free after {} of {CAP}",
+        "rule 1: cap {CAP}; client, most open or connecting {sockets}; stand-in, {now} open \
+         {settled:?} after the last request (peak {peak}, not asserted); places free after {} \
+         of {CAP}",
         pool.free()
     );
-    println!("rule 1: client ends at the most: {states}");
-    let sockets = crate::socket::MOST_OPEN.load(std::sync::atomic::Ordering::SeqCst);
-    println!("rule 1: sockets open or connecting at the client, most {sockets}");
     if sockets > CAP {
         println!("CLIENT COUNT OVER ({plant:?})");
     }
-    if sockets > CAP || most > CAP || !given_back {
+    if now > CAP {
+        println!("SERVER COUNT OVER ({plant:?})");
+    }
+    if sockets > CAP || now > CAP || !given_back {
         println!("RULE 1 BROKEN ({plant:?})");
         std::process::exit(1);
     }
-    assert_eq!(most, CAP, "the cap was never reached: nothing was shown");
+    assert_eq!(sockets, CAP, "the cap was never reached: nothing was shown");
     println!("RULE 1 HOLDS ({plant:?})");
 }

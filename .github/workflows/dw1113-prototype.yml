@@ -30,6 +30,11 @@ jobs:
             cat out.txt
             grep -q "CLIENT COUNT OVER" out.txt
           done
+          # Seen by the stand-in alone.
+          $RUN -- rule1 plant-uncounted > out.txt 2>&1 && { cat out.txt; exit 1; }
+          cat out.txt
+          grep -q "SERVER COUNT OVER" out.txt
+          ! grep -q "CLIENT COUNT OVER" out.txt
       # Optimised, as the node is built: what a connection holds is measured.
       - name: Bytes held per connection
         if: ${{ !cancelled() }}

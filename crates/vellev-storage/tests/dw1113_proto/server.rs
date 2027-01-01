@@ -63,6 +63,10 @@ pub async fn serve(latency: Duration) {
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
+            if line == "now" {
+                println!("{}", established(port).len());
+                std::io::stdout().flush().unwrap();
+            }
             if line == "most" {
                 let most = std::mem::take(&mut *asked.most_open.lock().unwrap());
                 println!("{} {}", most.len(), most.join(","));
@@ -137,6 +141,14 @@ impl Standin {
             url: format!("https://localhost:{port}"),
             tls: Arc::new(tls),
         }
+    }
+
+    /// The connections the stand-in holds open now.
+    pub fn open_now(&mut self) -> usize {
+        writeln!(self.ask, "now").unwrap();
+        let mut line = String::new();
+        self.said.read_line(&mut line).unwrap();
+        line.trim().parse().unwrap()
     }
 
     /// The most connections the stand-in saw open since last asked, and the

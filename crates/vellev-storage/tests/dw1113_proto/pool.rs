@@ -33,6 +33,9 @@ pub enum Plant {
     /// A connect is started without waiting for a permit, and goes on when
     /// an idle connection served the request.
     DetachedConnect,
+    /// Beside each connection, a socket opened outside the counted path and
+    /// kept: only the server can see it.
+    Uncounted,
 }
 
 struct Conn {
@@ -81,6 +84,8 @@ pub struct Pool {
     tls: Arc<ClientConfig>,
     plant: Plant,
     pub stats: Stats,
+    /// Held only under `Uncounted`.
+    uncounted: Mutex<Vec<TcpStream>>,
 }
 
 impl Pool {
@@ -93,6 +98,7 @@ impl Pool {
             tls,
             plant,
             stats: Stats::default(),
+            uncounted: Mutex::default(),
         })
     }
 
@@ -145,6 +151,12 @@ impl Pool {
             _ => (permit, None),
         };
         let tls = tokio_rustls::TlsConnector::from(self.tls.clone());
+        if self.plant == Plant::Uncounted {
+            let tcp = TcpStream::connect((host.as_str(), port))
+                .await
+                .map_err(|error| failed(HttpErrorKind::Connect, error))?;
+            self.uncounted.lock().unwrap().push(tcp);
+        }
         let place = Place::new(socket_permit);
         let connecting = async move {
             let tcp = TcpStream::connect((host.as_str(), port)).await?;
