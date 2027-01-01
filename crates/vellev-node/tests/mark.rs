@@ -1059,7 +1059,7 @@ async fn a_strong_read_is_not_answered_from_a_history_that_parted() {
 /// `advance_reusing` taking a committed state behind the copy as out of
 /// date. The copy is now let go and opened again from what the database
 /// says.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_strong_read_on_a_copy_ahead_of_a_restored_database_is_not_answered_from_it() {
     let Some(database) = Database::new().await else {
         return;
