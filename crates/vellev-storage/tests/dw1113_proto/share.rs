@@ -20,6 +20,8 @@ struct State {
     /// In order of coming.
     waiting: Vec<Waiter>,
     held: HashMap<String, usize>,
+    /// A fault planted: the first to come is served, whatever it holds.
+    first_come: bool,
 }
 
 pub struct Share {
@@ -49,6 +51,24 @@ impl Drop for Grant {
 }
 
 impl Share {
+    /// As [`Self::new`], with first come planted.
+    pub fn first_come(anyone: usize, kept: usize) -> Arc<Self> {
+        let share = Self::new(anyone, kept);
+        share.state.lock().unwrap().first_come = true;
+        share
+    }
+
+    /// The permits out now.
+    pub fn held(&self) -> usize {
+        self.state.lock().unwrap().held.values().sum()
+    }
+
+    /// The requests waiting now.
+    pub fn waiting(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        state.waiting.iter().filter(|w| !w.told.is_closed()).count()
+    }
+
     /// `anyone` permits for every request, and `kept` for the shipper's.
     pub fn new(anyone: usize, kept: usize) -> Arc<Self> {
         let state = State {
@@ -89,7 +109,10 @@ impl Share {
                     .enumerate()
                     .filter(|(_, w)| !kept || w.shipper)
                     // The first of the least, so ties go first come.
-                    .min_by_key(|(_, w)| state.held.get(&w.tenant).copied().unwrap_or(0))
+                    .min_by_key(|(_, w)| match state.first_come {
+                        true => 0,
+                        false => state.held.get(&w.tenant).copied().unwrap_or(0),
+                    })
                     .map(|(i, _)| i);
                 let Some(next) = next else {
                     return;

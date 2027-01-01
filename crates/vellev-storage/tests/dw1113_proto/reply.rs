@@ -43,6 +43,14 @@ pub fn escaped(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+pub fn unescaped(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 pub fn query(request: &Request<Incoming>) -> HashMap<String, String> {
     request
         .uri()

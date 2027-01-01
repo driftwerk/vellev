@@ -59,6 +59,8 @@ pub async fn run(plant: Option<&str>) {
         other: pool.clone(),
         within: Duration::from_secs(60),
         share: Some(Share::new(anyone, kept)),
+        other_share: None,
+        tenant_from_path: false,
     };
     let store = Arc::new(crate::client(&standin.url, connector));
     let small = PutPayload::from(Bytes::from_static(b"s"));

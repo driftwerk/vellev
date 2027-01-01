@@ -2,14 +2,18 @@
 //! against a stand-in S3 that streams and stalls.
 //!
 //! `rule1 [plant-release|plant-connect|plant-uncounted]`,
-//! `reserve [plant-none-kept]`, `bytes`, `shipping parts|small|lookover-a|lookover-b`.
+//! `reserve [plant-none-kept]`, `other [plant-first-come|plant-pool-only|
+//! plant-none-kept|plant-singles|plant-ignore-errors|plant-path-tenant]`,
+//! `bytes`, `shipping parts|small|lookover-a|lookover-b`.
 
 #[path = "../common/mod.rs"]
 mod common;
 
+mod batch;
 mod bytes_held;
 mod connector;
 mod counting;
+mod other;
 mod pool;
 mod rate;
 mod reply;
@@ -56,6 +60,8 @@ pub fn one_pool(pool: &Arc<pool::Pool>, within: Duration) -> connector::Routed {
         other: pool.clone(),
         within,
         share: None,
+        other_share: None,
+        tenant_from_path: false,
     }
 }
 
@@ -90,6 +96,7 @@ fn main() {
             Some("rule1") => rule1::run(next).await,
             Some("bytes") => bytes_held::run().await,
             Some("reserve") => reserve::run(next).await,
+            Some("other") => other::run(next).await,
             Some("shipping") => shipping::run(next).await,
             // Nothing is run where every test target is, as in the
             // workspace's own test run.

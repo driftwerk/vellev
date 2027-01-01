@@ -55,6 +55,11 @@ pub struct Stats {
 }
 
 impl Stats {
+    /// The requests waiting for a connection now.
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
     pub fn clear(&self) {
         self.waits.lock().unwrap().clear();
         self.most_waiting.store(0, Ordering::SeqCst);

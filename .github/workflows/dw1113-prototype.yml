@@ -11,7 +11,7 @@ jobs:
   prototype:
     name: Connector prototype
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: 0
@@ -46,9 +46,29 @@ jobs:
           $RUN -- reserve plant-none-kept > out.txt 2>&1 && { cat out.txt; exit 1; }
           cat out.txt
           grep -q "RESERVE BROKEN" out.txt
+      - name: The "other" share and bulk delete, and their plants
+        if: ${{ !cancelled() }}
+        run: |
+          $RUN -- other
+          for plant in first-come:fewest pool-only:no-passing none-kept:kept \
+              singles:batched ignore-errors:refused path-tenant:bulk-tenant; do
+            $RUN -- other "plant-${plant%:*}" > out.txt 2>&1 && { cat out.txt; exit 1; }
+            cat out.txt
+            grep -q "other: BROKEN: ${plant#*:}" out.txt
+          done
+      # Runs only if every rule held and every plant broke its rule: no load
+      # figure comes out of a run whose rules did not.
+      - id: gate
+        run: 'true'
       - name: Backup store, A (decides), look-over with 512 deletes, release build
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.gate.outcome == 'success' }}
         run: $RUN --release -- shipping lookover-a
+      - name: Backup store, 16 MiB parts (must meet too), release build
+        if: ${{ !cancelled() && steps.gate.outcome == 'success' }}
+        run: $RUN --release -- shipping parts
       - name: Backup store, B (reported only), look-over with listings only, release build
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.gate.outcome == 'success' }}
         run: $RUN --release -- shipping lookover-b
+      - name: Backup store, small files (reported only), release build
+        if: ${{ !cancelled() && steps.gate.outcome == 'success' }}
+        run: $RUN --release -- shipping small

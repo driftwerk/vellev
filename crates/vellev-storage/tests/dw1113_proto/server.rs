@@ -67,6 +67,11 @@ pub async fn serve(latency: Duration, link: usize, own: usize) {
                 println!("{}", established(port).len());
                 std::io::stdout().flush().unwrap();
             }
+            if line == "deletes" {
+                let (singles, bulks, most) = *asked.deletes.lock().unwrap();
+                println!("{singles} {bulks} {most}");
+                std::io::stdout().flush().unwrap();
+            }
             if line == "most" {
                 let most = std::mem::take(&mut *asked.most_open.lock().unwrap());
                 println!("{} {}", most.len(), most.join(","));
@@ -153,6 +158,17 @@ impl Standin {
         let mut line = String::new();
         self.said.read_line(&mut line).unwrap();
         line.trim().parse().unwrap()
+    }
+
+    /// Single `DELETE`s, bulk requests and the most keys in one of those,
+    /// since the stand-in began.
+    pub fn deletes(&mut self) -> (usize, usize, usize) {
+        writeln!(self.ask, "deletes").unwrap();
+        let mut line = String::new();
+        self.said.read_line(&mut line).unwrap();
+        let mut said = line.split_whitespace().map(|n| n.parse().unwrap());
+        let mut next = || said.next().expect("three counts");
+        (next(), next(), next())
     }
 
     /// The most connections the stand-in saw open since last asked, and the

@@ -19,6 +19,7 @@ use object_store::client::{
 };
 use object_store::ClientOptions;
 
+use crate::batch::{self, BULK};
 use crate::pool::{failed, Pool, SHIPPER};
 use crate::share::{Grant, Share};
 
@@ -26,7 +27,7 @@ use crate::share::{Grant, Share};
 struct Timed {
     body: Incoming,
     ends: Pin<Box<tokio::time::Sleep>>,
-    /// The read's permit, given back once the body has ended.
+    /// The request's permit, given back once the body has ended.
     grant: Option<Grant>,
 }
 
@@ -68,15 +69,36 @@ pub struct Routed {
     pub within: Duration,
     /// The read permits, where reads have shares.
     pub share: Option<Arc<Share>>,
+    /// The permits of all else, where it has shares.
+    pub other_share: Option<Arc<Share>>,
+    /// A fault planted: every tenant taken from the path.
+    pub tenant_from_path: bool,
 }
 
-/// The tenant a key is of: under `_backups/`, the part after it.
-fn tenant(path: &str) -> String {
-    let mut parts = path.trim_start_matches('/').split('/').skip(1);
-    let first = parts.next().unwrap_or_default();
-    match first {
-        "_backups" => parts.next().unwrap_or_default().to_string(),
-        other => other.to_string(),
+impl Routed {
+    /// The tenant a request is of: by its key in the path; a LIST names it in
+    /// its `prefix`, and a bulk delete's is what the caller said.
+    fn tenant(&self, request: &HttpRequest, list: bool) -> String {
+        let uri = request.uri();
+        // Path style: `/bucket/key`.
+        let path = uri.path().trim_start_matches('/');
+        let key = path.split_once('/').map(|(_, key)| key).unwrap_or_default();
+        let of_path = batch::tenant(key);
+        if self.tenant_from_path {
+            return of_path;
+        }
+        let query = uri.query().unwrap_or_default();
+        if list {
+            let prefix = query.split('&').find_map(|p| p.strip_prefix("prefix="));
+            let prefix = prefix.unwrap_or_default();
+            return batch::tenant(
+                &percent_encoding::percent_decode_str(prefix).decode_utf8_lossy(),
+            );
+        }
+        match *request.method() == Method::POST && query == "delete" {
+            true => BULK.try_with(Clone::clone).unwrap_or(of_path),
+            false => of_path,
+        }
     }
 }
 
@@ -97,12 +119,13 @@ impl HttpService for Routed {
         let pool = if read { &self.reads } else { &self.other };
         // Taken before the request's time starts.
         let asked = tokio::time::Instant::now();
-        let grant = match &self.share {
-            Some(share) if read => {
+        let share = if read { &self.share } else { &self.other_share };
+        let grant = match share {
+            Some(share) => {
                 let shipper = SHIPPER.try_with(|_| ()).is_ok();
-                Some(share.take(tenant(request.uri().path()), shipper).await)
+                Some(share.take(self.tenant(&request, list), shipper).await)
             }
-            _ => None,
+            None => None,
         };
         let before = asked.elapsed();
         let ends = tokio::time::Instant::now() + self.within;

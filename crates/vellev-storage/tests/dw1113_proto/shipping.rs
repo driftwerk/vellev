@@ -1,6 +1,7 @@
-//! The backup store's connections, uncapped and in the shape proposed: 4
-//! "other", and 4 reads of which 1 is kept for the shipper, which may also
-//! have any of the other 3. Each shape twice.
+//! The backup store under load, with bulk delete in every shape. `Uncapped`
+//! is the baseline. `Kept` is the shape proposed: 4 "read" and 4 "other",
+//! each with 3 for anyone and 1 kept for the shipper, by tenant. `Alone`
+//! keeps nothing (bulk delete alone), and is reported only. Each twice.
 //!
 //! `parts`: 16 MiB parts over a link of 100 MiB a second each way, 50 to one
 //! request, 20 ms late; a shipping sweep, a run at a time as the node has it,
@@ -13,8 +14,8 @@
 //! tenant at a time, over 8, each copied, completed and then at least 16
 //! files deleted together; and a look-over of 32 purged tenants together,
 //! each asked for and then deleted as the node does it. In `A`, which
-//! decides, each of the 32 has 16 files written late, so up to 512 deletes
-//! go together. In `B`, reported only, none has any: 96 listings. Requested
+//! decides, each of the 32 has 16 files written late, so up to 512 deletes go
+//! together. In `B`, reported only, none has any: 96 listings. Requested
 //! backups have no bound on tenants, so no load here is a true maximum.
 
 use std::sync::atomic::AtomicBool;
@@ -28,6 +29,7 @@ use vellev_storage::backups::{Backups, Held, Owner};
 use vellev_storage::coordinator::{ClusterId, Lineage};
 use vellev_storage::shipper::{Batch, Begin, Shipper};
 
+use crate::batch::{self, Gathered};
 use crate::common::*;
 use crate::pool::{Plant, Pool, Wait, SHIPPER};
 use crate::server::Standin;
@@ -39,14 +41,17 @@ const LINK: usize = 100;
 const OWN: usize = 50;
 const READERS: usize = 8;
 
-// The limits, written before the first run of either load and the same for
-// both: the shape misses if either of its runs has a failure that no uncapped
-// run has; or a whole over 1.10 of the uncapped runs' mean; or a shipper's
-// time over 1.25 of theirs; or a request of the shipper's waiting over 10 s,
-// its permit's wait with its connection's.
+// The limits, written before the run. The shape misses a load if either of
+// its runs has a failure that no uncapped run has; or a whole over 1.10 of
+// the uncapped runs' mean; or a shipper's time over 1.25 of theirs; or a
+// request of the shipper's waiting over 10 s, its permit's wait with its
+// connection's; or, in `A` and on the 16 MiB parts, copies over 2.0 of
+// theirs. In `B` and on the small files the copies are reported only. `A`
+// decides and the 16 MiB parts must meet too.
 const WHOLE_OVER: f64 = 1.10;
 const SHIPPER_OVER: f64 = 1.25;
 const SHIPPER_WAIT: Duration = Duration::from_secs(10);
+const COPIES_OVER: f64 = 2.0;
 
 /// Tenants of a look-over, and the files each of them has in `A`.
 const LOOKED_OVER: usize = 32;
@@ -66,6 +71,7 @@ enum Load {
 enum Shape {
     Uncapped,
     Kept,
+    Alone,
 }
 
 struct Always;
@@ -294,6 +300,8 @@ struct Took {
     copies: Duration,
     failed: usize,
     shipper_waited: Duration,
+    /// Whether the requests are those the design reckons.
+    counted: bool,
 }
 
 /// What the readers, who stand for a restore, got.
@@ -315,13 +323,19 @@ fn got(mut gets: Vec<Duration>, over: Duration) {
 
 async fn once(load: Load, shape: Shape) -> Took {
     let parts = load == Load::Parts;
-    let standin = match parts {
+    let mut standin = match parts {
         true => Standin::start(20, LINK, OWN),
         false => Standin::start(20, 0, 0),
     };
     let cap = match shape {
         Shape::Uncapped => 1000,
-        Shape::Kept => 4,
+        Shape::Kept | Shape::Alone => 4,
+    };
+    // A share each for "read" and "other": anyone's, and the shipper's.
+    let shares = || match shape {
+        Shape::Uncapped => None,
+        Shape::Kept => Some(Share::new(3, 1)),
+        Shape::Alone => Some(Share::new(4, 0)),
     };
     let reads = Pool::new(cap, standin.tls.clone(), Plant::None);
     let other = Pool::new(cap, standin.tls.clone(), Plant::None);
@@ -329,10 +343,12 @@ async fn once(load: Load, shape: Shape) -> Took {
         reads: reads.clone(),
         other: other.clone(),
         within: Duration::from_secs(180),
-        share: (shape == Shape::Kept).then(|| Share::new(3, 1)),
+        share: shares(),
+        other_share: shares(),
+        tenant_from_path: false,
     };
     let store = Arc::new(crate::client(&standin.url, connector));
-    let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(store));
+    let backup: Arc<dyn Blobs> = Arc::new(Gathered::new(store, batch::Plant::None));
     let (mut shipped, mut kept) = (Vec::new(), Vec::new());
     if parts {
         let mut random = Random(99);
@@ -458,6 +474,23 @@ async fn once(load: Load, shape: Shape) -> Took {
     let (own, rest): (Vec<Wait>, Vec<Wait>) = read.into_iter().partition(|w| w.shipper);
     shipper_waited = shipper_waited.max(said("shipper, reads", own));
     said("rest, reads", rest);
+    let (singles, bulks, most) = standin.deletes();
+    let others = other.stats.waits.lock().unwrap();
+    let others = others.iter().filter(|w| !w.shipper).count();
+    println!(
+        "shipping:   deletes: {singles} single, {bulks} bulk, most keys in one {most}; requests \
+         to \"other\" but the shipper's {others}"
+    );
+    // The counts the design reckons, where it reckons any.
+    let reckoned = match load {
+        Load::Lookover(0) => Some(272),
+        Load::Lookover(_) => Some(400),
+        _ => None,
+    };
+    let counted = !reckoned.is_some_and(|n| n != others || most > 16 || bulks == 0);
+    if !counted {
+        println!("shipping: COUNT OTHER THAN RECKONED: {others} for {reckoned:?}, most {most}");
+    }
     if parts {
         got(gets, whole);
     }
@@ -467,6 +500,7 @@ async fn once(load: Load, shape: Shape) -> Took {
         copies: copies_took,
         failed: failed.len(),
         shipper_waited,
+        counted,
     }
 }
 
@@ -478,34 +512,62 @@ pub async fn run(name: Option<&str>) {
         Some("lookover-b") => Load::Lookover(0),
         other => panic!("no load {other:?}"),
     };
-    let (mut room, mut kept) = (Vec::new(), Vec::new());
+    // Bulk delete alone is reported in `A` and `B`.
+    let lookover = matches!(load, Load::Lookover(_));
+    let (mut room, mut kept, mut alone) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..2 {
         room.push(once(load, Shape::Uncapped).await);
         kept.push(once(load, Shape::Kept).await);
+        if lookover {
+            alone.push(once(load, Shape::Alone).await);
+        }
     }
+    let judged = matches!(load, Load::Parts) || load == Load::Lookover(LATE);
     let mean = |of: fn(&Took) -> Duration| {
         room.iter().map(|t| of(t).as_secs_f64()).sum::<f64>() / room.len() as f64
     };
     let (whole, shipper) = (mean(|t| t.whole), mean(|t| t.shipper));
     let copies = mean(|t| t.copies);
     let failed = room.iter().map(|t| t.failed).max().unwrap_or(0);
-    let mut missed = false;
-    for took in &kept {
-        let whole = took.whole.as_secs_f64() / whole;
-        let shipper = took.shipper.as_secs_f64() / shipper;
+    for (shape, runs) in [(Shape::Kept, &kept), (Shape::Alone, &alone)] {
+        if runs.is_empty() {
+            continue;
+        }
+        let (mut missed, mut missed_copies) = (false, false);
+        let judged = judged && shape == Shape::Kept;
+        for took in runs {
+            let whole = took.whole.as_secs_f64() / whole;
+            let shipper = took.shipper.as_secs_f64() / shipper;
+            let copied = took.copies.as_secs_f64() / copies;
+            println!(
+                "shipping: {name:?} {shape:?}: whole {whole:.2} (limit {WHOLE_OVER}), shipper \
+                 {shipper:.2} (limit {SHIPPER_OVER}), its longest wait {:?} (limit \
+                 {SHIPPER_WAIT:?}), failures {} against {failed}; copies {copied:.2} (limit \
+                 {COPIES_OVER}, judged: {judged})",
+                took.shipper_waited, took.failed,
+            );
+            missed |= took.failed > failed
+                || whole > WHOLE_OVER
+                || shipper > SHIPPER_OVER
+                || took.shipper_waited > SHIPPER_WAIT;
+            missed_copies |= copied > COPIES_OVER;
+        }
+        let by_limits = match (shape, missed || (judged && missed_copies)) {
+            (Shape::Alone, _) => "is reported only against",
+            (_, true) => "MISSES",
+            (_, false) => "MEETS",
+        };
+        let every = match missed || missed_copies {
+            true => "not every limit",
+            false => "every limit",
+        };
         println!(
-            "shipping: {name:?}: whole {whole:.2} (limit {WHOLE_OVER}), shipper {shipper:.2} \
-             (limit {SHIPPER_OVER}), its longest wait {:?} (limit {SHIPPER_WAIT:?}), failures \
-             {} against {failed}; copies {:.2}, not judged",
-            took.shipper_waited,
-            took.failed,
-            took.copies.as_secs_f64() / copies,
+            "shipping: {name:?} {shape:?}: the shape {by_limits} the limits judged here; meets \
+             {every}, copies counted"
         );
-        missed |= took.failed > failed
-            || whole > WHOLE_OVER
-            || shipper > SHIPPER_OVER
-            || took.shipper_waited > SHIPPER_WAIT;
     }
-    let verdict = if missed { "MISSES" } else { "MEETS" };
-    println!("shipping: {name:?}: the shape {verdict} the limits");
+    if room.iter().chain(&kept).chain(&alone).any(|t| !t.counted) {
+        println!("shipping: {name:?}: the requests were not those reckoned");
+        std::process::exit(1);
+    }
 }

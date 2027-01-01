@@ -30,6 +30,8 @@ pub struct Store {
     down: Arc<Rate>,
     /// MiB a second that one request gets at most.
     own: usize,
+    /// Single `DELETE`s, bulk requests, and the most keys in one of those.
+    pub deletes: Mutex<(usize, usize, usize)>,
 }
 
 impl Store {
@@ -45,6 +47,7 @@ impl Store {
             up: Arc::new(Rate::mib(link)),
             down: Arc::new(Rate::mib(link)),
             own,
+            deletes: Mutex::default(),
         }
     }
 
@@ -91,6 +94,27 @@ impl Store {
             }
         }
         xml.push_str("</ListBucketResult>");
+        reply(200, full(xml))
+    }
+
+    /// `DeleteObjects`: every key the body names is deleted, one that says
+    /// `refused` aside, and each is answered.
+    fn bulk_delete(&self, keys: &[String]) -> Response<Out> {
+        let mut files = self.files.lock().unwrap();
+        let mut xml = String::from("<DeleteResult>");
+        for key in keys {
+            let name = escaped(key);
+            if key.contains("refused") {
+                xml.push_str(&format!(
+                    "<Error><Key>{name}</Key><Code>AccessDenied</Code>\
+                     <Message>refused</Message></Error>"
+                ));
+            } else {
+                files.remove(key);
+                xml.push_str(&format!("<Deleted><Key>{name}</Key></Deleted>"));
+            }
+        }
+        xml.push_str("</DeleteResult>");
         reply(200, full(xml))
     }
 
@@ -204,6 +228,9 @@ pub async fn answer(
     if key.starts_with("late/") {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
+    if key.contains("slow-reply/") {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
     for (prefix, stall) in [("stream/", false), ("stall/", true)] {
         if let (Some(rest), &Method::GET) = (key.strip_prefix(prefix), &method) {
             let bytes: usize = rest
@@ -220,7 +247,7 @@ pub async fn answer(
             return Ok(response);
         }
     }
-    if key.starts_with("hold/") && method == Method::PUT {
+    if key.contains("hold/") && method == Method::PUT {
         let _unread = request;
         return std::future::pending().await;
     }
@@ -233,6 +260,25 @@ pub async fn answer(
     let Some(body) = store.received(request.into_body()).await else {
         return Ok(reply(400, full("")));
     };
+    if method == Method::POST && query.contains_key("delete") {
+        let body = String::from_utf8_lossy(&body);
+        let keys: Vec<String> = body
+            .split("<Key>")
+            .skip(1)
+            .filter_map(|rest| rest.split_once("</Key>"))
+            .map(|(key, _)| unescaped(key))
+            .collect();
+        {
+            let mut deletes = store.deletes.lock().unwrap();
+            deletes.1 += 1;
+            deletes.2 = deletes.2.max(keys.len());
+        }
+        // A key that says `hold/`: never answered.
+        if keys.iter().any(|key| key.contains("hold/")) {
+            return std::future::pending().await;
+        }
+        return Ok(store.bulk_delete(&keys));
+    }
     let parted = query.contains_key("uploads") || query.contains_key("uploadId");
     Ok(match method {
         _ if parted => store.multipart(&method, key, &query, body, only_new),
@@ -241,6 +287,7 @@ pub async fn answer(
             false => reply(412, full("")),
         },
         Method::DELETE => {
+            store.deletes.lock().unwrap().0 += 1;
             store.files.lock().unwrap().remove(&key);
             reply(204, full(""))
         }
