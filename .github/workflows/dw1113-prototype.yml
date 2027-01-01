@@ -1,0 +1,38 @@
+name: DW-1113 prototype (not to merge)
+
+on:
+  push:
+    branches: ['proto/dw-1113-do-not-merge']
+
+permissions:
+  contents: read
+
+jobs:
+  prototype:
+    name: Connector prototype
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      RUN: cargo test -p vellev-storage --test dw1113_proto
+    steps:
+      - uses: actions/checkout@v5
+      - run: $RUN --no-run
+      - name: Rule 1
+        run: $RUN -- rule1
+      - name: Rule 1 fails with each plant
+        run: |
+          for plant in plant-release plant-connect; do
+            $RUN -- rule1 "$plant" > out.txt 2>&1 && { cat out.txt; exit 1; }
+            cat out.txt
+            grep -q "RULE 1 BROKEN" out.txt
+          done
+      # Optimised, as the node is built: what a connection holds is measured.
+      - name: Bytes held per connection
+        if: ${{ !cancelled() }}
+        run: $RUN --release -- bytes
+      - name: Backup store under a shipper with copies
+        if: ${{ !cancelled() }}
+        run: $RUN -- shipping
