@@ -1368,48 +1368,13 @@ fn notes_to(count: usize, objects: &[u8]) -> Vec<Option<i64>> {
         .collect()
 }
 
-/// Letters that do not compress, as a title that makes a log's frame big.
-fn noise(seed: u64, length: usize) -> String {
-    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    (0..length)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            char::from(b'a' + (state % 26) as u8)
-        })
-        .collect()
-}
-
-/// Note `object`, with a title of 4,000 letters when `fat`, so that the frame
-/// of its log is above a part of 1,000 bytes and is spilled beside its link.
-fn note_of(object: u8, fat: bool) -> Mutation {
-    let Mutation::Upsert {
-        collection,
-        id,
-        mut properties,
-        vector,
-        only_if_version,
-    } = upsert("notes", object, i64::from(object))
-    else {
-        unreachable!("an upsert")
-    };
-    if fat {
-        properties.insert("title".into(), json!(noise(u64::from(object), 4000)));
-    }
-    Mutation::Upsert {
-        collection,
-        id,
-        properties,
-        vector,
-        only_if_version,
-    }
-}
-
 /// Ten seconds on, and then a commit of note `object`.
-async fn write_note(cluster: &Cluster, writer: &Writer, object: u8, fat: bool) {
+async fn write_note(cluster: &Cluster, writer: &Writer, object: u8) {
     cluster.clock.advance(Duration::from_secs(10));
-    writer.commit(vec![note_of(object, fat)]).await.unwrap();
+    writer
+        .commit(vec![upsert("notes", object, i64::from(object))])
+        .await
+        .unwrap();
 }
 
 /// Ten seconds on, and then a checkpoint.
@@ -1429,25 +1394,25 @@ fn notes_a(position: u64) -> usize {
 /// it: 1 makes the collection and writes note 1, 2 writes note 2, 3 is a
 /// checkpoint; 4 and 5 write notes 3 and 4, 6 is a checkpoint; 7 to 9 write
 /// notes 5 to 7, 10 is a checkpoint; 11 and 12 write notes 8 and 9.
-async fn checkpointed(fat: bool) -> (Cluster, Writer) {
+async fn checkpointed() -> (Cluster, Writer) {
     let cluster = Cluster::new().await;
     let writer = cluster.writer().await;
     writer
-        .commit(vec![create("notes"), note_of(1, fat)])
+        .commit(vec![create("notes"), upsert("notes", 1, 1)])
         .await
         .unwrap();
-    write_note(&cluster, &writer, 2, fat).await;
+    write_note(&cluster, &writer, 2).await;
     assert_eq!(checkpoint(&cluster, &writer).await, LogPosition(3));
     for object in [3, 4] {
-        write_note(&cluster, &writer, object, fat).await;
+        write_note(&cluster, &writer, object).await;
     }
     assert_eq!(checkpoint(&cluster, &writer).await, LogPosition(6));
     for object in [5, 6, 7] {
-        write_note(&cluster, &writer, object, fat).await;
+        write_note(&cluster, &writer, object).await;
     }
     assert_eq!(checkpoint(&cluster, &writer).await, LogPosition(10));
     for object in [8, 9] {
-        write_note(&cluster, &writer, object, fat).await;
+        write_note(&cluster, &writer, object).await;
     }
     assert_eq!(cluster.committed().await.log_position, LogPosition(12));
     (cluster, writer)
@@ -1477,7 +1442,7 @@ async fn flushed_while_writing(
     }
     paused.armed.store(false, Ordering::SeqCst);
     for object in during {
-        write_note(cluster, writer, object, false).await;
+        write_note(cluster, writer, object).await;
     }
     paused.release.notify_one();
     flushing.await.unwrap().unwrap()
@@ -1500,19 +1465,19 @@ async fn replaying() -> (Cluster, tokio::sync::mpsc::UnboundedReceiver<&'static 
     let (paused, mut stored) = Paused::new(&mut cluster, "/segment/");
     let writer = Arc::new(cluster.writer().await);
     writer
-        .commit(vec![create("notes"), note_of(1, false)])
+        .commit(vec![create("notes"), upsert("notes", 1, 1)])
         .await
         .unwrap();
-    write_note(&cluster, &writer, 2, false).await;
+    write_note(&cluster, &writer, 2).await;
     assert_eq!(checkpoint(&cluster, &writer).await, LogPosition(3));
-    write_note(&cluster, &writer, 3, false).await;
+    write_note(&cluster, &writer, 3).await;
     let seven = flushed_while_writing(&cluster, &paused, &mut stored, &writer, [4, 5]).await;
     assert_eq!(seven, LogPosition(7));
-    write_note(&cluster, &writer, 6, false).await;
-    write_note(&cluster, &writer, 7, false).await;
+    write_note(&cluster, &writer, 6).await;
+    write_note(&cluster, &writer, 7).await;
     let twelve = flushed_while_writing(&cluster, &paused, &mut stored, &writer, [8, 9]).await;
     assert_eq!(twelve, LogPosition(12));
-    write_note(&cluster, &writer, 10, false).await;
+    write_note(&cluster, &writer, 10).await;
     assert_eq!(cluster.committed().await.log_position, LogPosition(13));
     (cluster, stored)
 }
@@ -1520,6 +1485,22 @@ async fn replaying() -> (Cluster, tokio::sync::mpsc::UnboundedReceiver<&'static 
 /// Shipping begun at the checkpoint at `base`, and all that is committed
 /// shipped.
 async fn shipped_from(cluster: &Cluster, backup: &Arc<dyn Blobs>, base: u64) -> Timeline {
+    shipped_from_inlining(cluster, backup, base, None).await
+}
+
+/// As [`shipped_from`], with every frame, of a log and of a checkpoint,
+/// spilled beside its link, in a store that creates far more than a link's
+/// header.
+async fn shipped_spilled(cluster: &Cluster, backup: &Arc<dyn Blobs>, base: u64) -> Timeline {
+    shipped_from_inlining(cluster, backup, base, Some(0)).await
+}
+
+async fn shipped_from_inlining(
+    cluster: &Cluster,
+    backup: &Arc<dyn Blobs>,
+    base: u64,
+    inlining: Option<usize>,
+) -> Timeline {
     let now = cluster.committed().await.incarnation;
     let rows = cluster
         .coordinator
@@ -1548,6 +1529,10 @@ async fn shipped_from(cluster: &Cluster, backup: &Arc<dyn Blobs>, base: u64) -> 
         lineage(),
         cluster_id(),
     );
+    let shipper = match inlining {
+        Some(bytes) => shipper.inlining_at_most(bytes),
+        None => shipper,
+    };
     let batch = shipper.ship_batch(now, 100).await.unwrap();
     assert!(
         matches!(batch, Batch::Shipped { stalled: None, .. }),
@@ -1707,9 +1692,9 @@ async fn restarted(cluster: &Cluster, backup: &Arc<dyn Blobs>, timeline: &Timeli
 #[tokio::test]
 async fn a_moment_after_a_kept_checkpoint_whose_logs_were_cleared_is_refused_not_answered_with_it()
 {
-    let (cluster, _writer) = checkpointed(true).await;
-    let backup = backup_of(1000);
-    let timeline = shipped_from(&cluster, &backup, 3).await;
+    let (cluster, _writer) = checkpointed().await;
+    let backup = a_backup();
+    let timeline = shipped_spilled(&cluster, &backup, 3).await;
     let at = commit_times(&backup, &timeline, 3..=12).await;
     let between = at[&8] + chrono::Duration::seconds(5);
 
@@ -1966,7 +1951,7 @@ async fn a_kept_base_whose_gap_names_a_cleared_log_is_refused_as_cleared_not_as_
 /// restored.
 #[tokio::test]
 async fn nothing_is_refused_of_a_whole_history_that_is_answered_today() {
-    let (cluster, _writer) = checkpointed(false).await;
+    let (cluster, _writer) = checkpointed().await;
     let backup = a_backup();
     let timeline = shipped_from(&cluster, &backup, 3).await;
     let at = commit_times(&backup, &timeline, 3..=12).await;
@@ -2061,7 +2046,7 @@ async fn nothing_is_refused_of_a_history_with_a_gap_that_is_answered_today() {
 /// new base.
 #[tokio::test]
 async fn nothing_is_refused_of_a_history_with_a_break_that_is_answered_today() {
-    let (cluster, _writer) = checkpointed(false).await;
+    let (cluster, _writer) = checkpointed().await;
     let backup = a_backup();
     let timeline = shipped_from(&cluster, &backup, 3).await;
     let at = commit_times(&backup, &timeline, 3..=12).await;
@@ -2154,7 +2139,7 @@ async fn nothing_is_refused_of_a_run_whose_base_follows_the_run_before_that_is_a
 /// lost from a history that was never cleared, and 7 is there.
 #[tokio::test]
 async fn a_log_lost_from_a_history_that_was_not_cleared_is_told_as_lost_not_as_cleared() {
-    let (cluster, _writer) = checkpointed(false).await;
+    let (cluster, _writer) = checkpointed().await;
     let backup = a_backup();
     let timeline = shipped_from(&cluster, &backup, 3).await;
     let at = commit_times(&backup, &timeline, 3..=12).await;
@@ -2191,7 +2176,7 @@ async fn a_log_lost_from_a_history_that_was_not_cleared_is_told_as_lost_not_as_c
 /// asked for is answered as before.
 #[tokio::test]
 async fn a_checkpoint_file_lost_from_a_cleared_history_is_still_told_as_missing() {
-    let (cluster, _writer) = checkpointed(false).await;
+    let (cluster, _writer) = checkpointed().await;
     let backup = a_backup();
     let timeline = shipped_from(&cluster, &backup, 3).await;
     cleared(&backup, &timeline, &[4, 5, 7, 8, 9]).await;
@@ -2307,9 +2292,9 @@ async fn the_log_a_base_declares_its_gap_after_being_lost_is_told_as_lost_not_an
 /// with it, after the clearing (1b, point 5).
 #[tokio::test]
 async fn a_moment_exactly_at_a_kept_checkpoint_that_replays_nothing_is_answered_with_it() {
-    let (cluster, _writer) = checkpointed(true).await;
-    let backup = backup_of(1000);
-    let timeline = shipped_from(&cluster, &backup, 3).await;
+    let (cluster, _writer) = checkpointed().await;
+    let backup = a_backup();
+    let timeline = shipped_spilled(&cluster, &backup, 3).await;
     let at = commit_times(&backup, &timeline, 3..=12).await;
     cleared(&backup, &timeline, &[4, 5, 7, 8, 9]).await;
     let kept = assemble(&backup, &timeline, Point::At(at[&6]))
@@ -2336,17 +2321,17 @@ async fn a_moment_exactly_at_a_kept_checkpoint_that_replays_cleared_logs_is_refu
 }
 
 /// The frame spilled beside the link at `position` is gone, the link is not.
-async fn frame_gone(backup: &Arc<dyn Blobs>, timeline: &Timeline, position: u64) {
+/// The key of the frame, which is what was deleted.
+async fn frame_gone(backup: &Arc<dyn Blobs>, timeline: &Timeline, position: u64) -> String {
     let key = timeline.link(LogPosition(position));
     let link = link::decode(&key, &backup.get(&key).await.unwrap()).unwrap();
     assert!(
         matches!(link.header.body, link::Body::Spilled),
-        "the frame at {position} is spilled at this size"
+        "the frame at {position} is spilled, as the shipper was told"
     );
-    backup
-        .delete(&timeline.frame(&link.header.key))
-        .await
-        .unwrap();
+    let frame = timeline.frame(&link.header.key);
+    backup.delete(&frame).await.unwrap();
+    frame
 }
 
 /// 12. A spilled log frame gone with its link there, as a clean-up cut between
@@ -2354,9 +2339,9 @@ async fn frame_gone(backup: &Arc<dyn Blobs>, timeline: &Timeline, position: u64)
 /// is refused as cleared or lost.
 #[tokio::test]
 async fn a_spilled_log_frame_gone_with_no_log_below_it_is_refused_as_cleared_or_lost() {
-    let (cluster, _writer) = checkpointed(true).await;
-    let backup = backup_of(1000);
-    let timeline = shipped_from(&cluster, &backup, 3).await;
+    let (cluster, _writer) = checkpointed().await;
+    let backup = a_backup();
+    let timeline = shipped_spilled(&cluster, &backup, 3).await;
     cleared(&backup, &timeline, &[4, 5, 7, 8, 9]).await;
     frame_gone(&backup, &timeline, 11).await;
     let reason = said_not_shipped(
@@ -2366,18 +2351,19 @@ async fn a_spilled_log_frame_gone_with_no_log_below_it_is_refused_as_cleared_or_
     assert!(reason.contains("cleared or lost"), "{reason}");
 }
 
-/// 13. The same with a log present below it: told as lost, naming the link.
+/// 13. The same with a log present below it: told as lost, as the store says
+/// it, naming the frame that is gone and not the link that is there.
 #[tokio::test]
 async fn a_spilled_log_frame_gone_with_a_log_below_it_is_told_as_lost() {
-    let (cluster, _writer) = checkpointed(true).await;
-    let backup = backup_of(1000);
-    let timeline = shipped_from(&cluster, &backup, 3).await;
-    frame_gone(&backup, &timeline, 8).await;
+    let (cluster, _writer) = checkpointed().await;
+    let backup = a_backup();
+    let timeline = shipped_spilled(&cluster, &backup, 3).await;
+    let frame = frame_gone(&backup, &timeline, 8).await;
     let key = missing_key(
         "position 8",
         assemble(&backup, &timeline, Point::Position(LogPosition(8))).await,
     );
-    assert_eq!(key, timeline.link(LogPosition(8)));
+    assert_eq!(key, frame);
 }
 
 /// 14. A checkpoint's spilled frame gone is missing, whether or not the
@@ -2385,9 +2371,9 @@ async fn a_spilled_log_frame_gone_with_a_log_below_it_is_told_as_lost() {
 #[tokio::test]
 async fn a_checkpoints_spilled_frame_gone_is_told_as_missing_cleared_or_not() {
     for clear in [false, true] {
-        let (cluster, _writer) = checkpointed(true).await;
-        let backup = backup_of(500);
-        let timeline = shipped_from(&cluster, &backup, 3).await;
+        let (cluster, _writer) = checkpointed().await;
+        let backup = a_backup();
+        let timeline = shipped_spilled(&cluster, &backup, 3).await;
         if clear {
             cleared(&backup, &timeline, &[4, 5, 7, 8, 9]).await;
         }
@@ -2405,7 +2391,7 @@ async fn a_checkpoints_spilled_frame_gone_is_told_as_missing_cleared_or_not() {
 /// below says which.
 #[tokio::test]
 async fn the_first_log_after_the_oldest_checkpoint_lost_is_refused_as_cleared_or_lost() {
-    let (cluster, _writer) = checkpointed(false).await;
+    let (cluster, _writer) = checkpointed().await;
     let backup = a_backup();
     let timeline = shipped_from(&cluster, &backup, 3).await;
     backup.delete(&timeline.link(LogPosition(4))).await.unwrap();
@@ -2420,7 +2406,7 @@ async fn the_first_log_after_the_oldest_checkpoint_lost_is_refused_as_cleared_or
 /// is, and does not say cleared. 8 is lost, and the store refuses 7.
 #[tokio::test]
 async fn an_unreadable_link_below_a_hole_is_returned_as_it_is_and_not_called_cleared() {
-    let (cluster, _writer) = checkpointed(false).await;
+    let (cluster, _writer) = checkpointed().await;
     let backup = a_backup();
     let timeline = shipped_from(&cluster, &backup, 3).await;
     backup.delete(&timeline.link(LogPosition(8))).await.unwrap();
@@ -2439,7 +2425,7 @@ async fn an_unreadable_link_below_a_hole_is_returned_as_it_is_and_not_called_cle
 /// 17. `Latest` with 11 lost from a whole history restores 10, as today.
 #[tokio::test]
 async fn the_latest_with_a_log_lost_near_the_top_is_the_newest_before_it_as_today() {
-    let (cluster, _writer) = checkpointed(false).await;
+    let (cluster, _writer) = checkpointed().await;
     let backup = a_backup();
     let timeline = shipped_from(&cluster, &backup, 3).await;
     backup
