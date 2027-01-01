@@ -1080,7 +1080,11 @@ async fn a_strong_read_on_a_copy_ahead_of_a_restored_database_is_not_answered_fr
     open.write(vec![note(2)]).await.unwrap();
     open.write(vec![note(5)]).await.unwrap();
     let (coordinator, _pool) = database.coordinator().await;
-    let third = node_over(coordinator, store.clone(), |_| {});
+    // Its poller does not run in this test: it could let the copy go after the
+    // restore before the strong read does, and the read path would go untried.
+    let third = node_over(coordinator, store.clone(), |settings| {
+        settings.follow_every = Duration::from_secs(60 * 60);
+    });
     let before = third.reader(&id("acme"), Freshness::Strong).await.unwrap();
     assert_eq!(before.read(count), 3);
     let ahead = before.read(State::position);
@@ -1101,6 +1105,11 @@ async fn a_strong_read_on_a_copy_ahead_of_a_restored_database_is_not_answered_fr
 
     let read = third.reader(&id("acme"), Freshness::Strong).await.unwrap();
     assert_eq!(read.read(count), 4, "the old history was served");
+    assert_eq!(
+        third.copies_reopened(),
+        1,
+        "the strong read let the copy go, once"
+    );
 }
 
 /// A restore to a point after the last round is not noticed, though it
