@@ -19,12 +19,15 @@ use object_store::client::{
 };
 use object_store::ClientOptions;
 
-use crate::pool::{failed, Pool};
+use crate::pool::{failed, Pool, SHIPPER};
+use crate::share::{Grant, Share};
 
 /// A body given up once the whole request's time has run out.
 struct Timed {
     body: Incoming,
     ends: Pin<Box<tokio::time::Sleep>>,
+    /// The read's permit, given back once the body has ended.
+    grant: Option<Grant>,
 }
 
 impl Body for Timed {
@@ -39,7 +42,12 @@ impl Body for Timed {
             let late = io::Error::from(io::ErrorKind::TimedOut);
             return Poll::Ready(Some(Err(failed(HttpErrorKind::Timeout, late))));
         }
-        Pin::new(&mut self.body).poll_frame(cx).map(|frame| {
+        let next = Pin::new(&mut self.body).poll_frame(cx);
+        let ended = matches!(next, Poll::Ready(None | Some(Err(_))));
+        if ended || self.body.is_end_stream() {
+            self.grant = None;
+        }
+        next.map(|frame| {
             frame.map(|frame| frame.map_err(|e| failed(HttpErrorKind::Interrupted, e)))
         })
     }
@@ -58,6 +66,18 @@ pub struct Routed {
     pub reads: Arc<Pool>,
     pub other: Arc<Pool>,
     pub within: Duration,
+    /// The read permits, where reads have shares.
+    pub share: Option<Arc<Share>>,
+}
+
+/// The tenant a key is of: under `_backups/`, the part after it.
+fn tenant(path: &str) -> String {
+    let mut parts = path.trim_start_matches('/').split('/').skip(1);
+    let first = parts.next().unwrap_or_default();
+    match first {
+        "_backups" => parts.next().unwrap_or_default().to_string(),
+        other => other.to_string(),
+    }
 }
 
 impl std::fmt::Debug for Routed {
@@ -75,13 +95,24 @@ impl HttpService for Routed {
             .is_some_and(|q| q.contains("list-type"));
         let read = matches!(*request.method(), Method::GET | Method::HEAD) && !list;
         let pool = if read { &self.reads } else { &self.other };
+        // Taken before the request's time starts.
+        let asked = tokio::time::Instant::now();
+        let grant = match &self.share {
+            Some(share) if read => {
+                let shipper = SHIPPER.try_with(|_| ()).is_ok();
+                Some(share.take(tenant(request.uri().path()), shipper).await)
+            }
+            _ => None,
+        };
+        let before = asked.elapsed();
         let ends = tokio::time::Instant::now() + self.within;
-        let response = tokio::time::timeout_at(ends, pool.send(request))
+        let response = tokio::time::timeout_at(ends, pool.send(request, before))
             .await
             .map_err(|e| failed(HttpErrorKind::Timeout, e))??;
         Ok(response.map(|body| {
             let ends = Box::pin(tokio::time::sleep_until(ends));
-            HttpResponseBody::new(Timed { body, ends })
+            let grant = grant.filter(|_| !body.is_end_stream());
+            HttpResponseBody::new(Timed { body, ends, grant })
         }))
     }
 }

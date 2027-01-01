@@ -241,6 +241,7 @@ impl Pool {
     pub async fn send(
         self: &Arc<Self>,
         mut request: HttpRequest,
+        before: Duration,
     ) -> Result<http::Response<Incoming>, HttpError> {
         let uri = request.uri().clone();
         // `client::conn` writes neither the path form nor `Host`.
@@ -263,7 +264,7 @@ impl Pool {
             method: request.method().clone(),
             shipper: SHIPPER.try_with(|_| ()).is_ok(),
             part: uri.query().is_some_and(|q| q.contains("partNumber")),
-            waited: asked.elapsed(),
+            waited: before + asked.elapsed(),
         };
         self.stats.waits.lock().unwrap().push(waited);
         let response = conn

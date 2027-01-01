@@ -1,7 +1,8 @@
 //! PROTOTYPE, NOT TO MERGE (DW-1113): the connector with TLS and permits
 //! against a stand-in S3 that streams and stalls.
 //!
-//! `rule1 [plant-release|plant-connect]`, `bytes`, `shipping`.
+//! `rule1 [plant-release|plant-connect|plant-uncounted]`,
+//! `reserve [plant-none-kept]`, `bytes`, `shipping parts|small`.
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -12,9 +13,11 @@ mod counting;
 mod pool;
 mod rate;
 mod reply;
+mod reserve;
 mod rule1;
 mod s3;
 mod server;
+mod share;
 mod shipping;
 mod socket;
 
@@ -52,6 +55,7 @@ pub fn one_pool(pool: &Arc<pool::Pool>, within: Duration) -> connector::Routed {
         reads: pool.clone(),
         other: pool.clone(),
         within,
+        share: None,
     }
 }
 
@@ -85,7 +89,8 @@ fn main() {
             }
             Some("rule1") => rule1::run(next).await,
             Some("bytes") => bytes_held::run().await,
-            Some("shipping") => shipping::run().await,
+            Some("reserve") => reserve::run(next).await,
+            Some("shipping") => shipping::run(next).await,
             // Nothing is run where every test target is, as in the
             // workspace's own test run.
             _ => println!("name a measurement: rule1, bytes or shipping"),

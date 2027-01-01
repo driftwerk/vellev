@@ -1,8 +1,12 @@
-//! The backup store's connections with 16 MiB parts over a link of stated
-//! speed: a shipping sweep, a run at a time as the node has it, beside eight
-//! copies (four places) and their purges, and eight readers. The stand-in
-//! answers 20 ms late, takes and gives 100 MiB a second each way, and no
-//! more than 50 MiB a second to one request.
+//! The backup store's connections, uncapped and in the shape proposed: 4
+//! "other", and 4 reads of which 1 is kept for the shipper, which may also
+//! have any of the other 3. Each shape twice.
+//!
+//! `parts`: 16 MiB parts over a link of 100 MiB a second each way, 50 to one
+//! request, 20 ms late; a shipping sweep, a run at a time as the node has it,
+//! beside eight copies (four places), their purges and eight readers.
+//! `small`: small files, 20 ms late, no limit of bandwidth; a sweep over 16
+//! tenants beside a copy and a purge of each at once.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -16,6 +20,7 @@ use vellev_storage::shipper::{Batch, Begin, Shipper};
 use crate::common::*;
 use crate::pool::{Plant, Pool, Wait, SHIPPER};
 use crate::server::Standin;
+use crate::share::Share;
 
 const SHIPPED: usize = 8;
 const COPIED: usize = 8;
@@ -23,13 +28,20 @@ const LINK: usize = 100;
 const OWN: usize = 50;
 const READERS: usize = 8;
 
-// What makes 4 connections too few, written before the first run: any
-// failure at 4 that room does not have; or the whole over 1.10 of what it
-// takes with room; or the shipper over 1.25 of its own time with room; or a
-// request of the shipper's waiting over 10 s.
+// The limits, written before the first run of either load and the same for
+// both: the shape misses if either of its runs has a failure that no uncapped
+// run has; or a whole over 1.10 of the uncapped runs' mean; or a shipper's
+// time over 1.25 of theirs; or a request of the shipper's waiting over 10 s,
+// its permit's wait with its connection's.
 const WHOLE_OVER: f64 = 1.10;
 const SHIPPER_OVER: f64 = 1.25;
 const SHIPPER_WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Shape {
+    Uncapped,
+    Kept,
+}
 
 struct Always;
 
@@ -111,10 +123,55 @@ async fn written(i: usize, shipped: Option<&Arc<dyn Blobs>>) -> Cluster {
     cluster
 }
 
+/// A partition of a tenant of its own, with three checkpoints and five
+/// writes after the last, all small.
+async fn small(i: usize) -> Cluster {
+    let clock = Arc::new(ManualClock::starting_at(
+        Utc.with_ymd_and_hms(2026, 10, 5, 9, 0, 0).unwrap(),
+    ));
+    let coordinator = Arc::new(MemoryCoordinator::new(clock.clone()));
+    let key = PartitionKey {
+        tenant: TenantId::new(format!("tenant-{i}")).unwrap(),
+        partition: PartitionNumber::DEFAULT,
+    };
+    coordinator.register(&key).await.unwrap();
+    let cluster = Cluster {
+        key,
+        blobs: Arc::new(ObjectBlobs::new(Arc::new(InMemory::new()))),
+        clock,
+        coordinator,
+    };
+    let writer = cluster.writer().await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+    let title = "w ".repeat(50_000);
+    for round in 0..3 {
+        for n in 0..10u8 {
+            let mut row = upsert("notes", round * 10 + n, i64::from(n));
+            if let Mutation::Upsert { properties, .. } = &mut row {
+                properties.insert("title".into(), json!(title));
+            }
+            writer.commit(vec![row]).await.unwrap();
+        }
+        writer.flush().await.unwrap();
+    }
+    for n in 30..35 {
+        writer.commit(vec![upsert("notes", n, 1)]).await.unwrap();
+    }
+    cluster
+}
+
 async fn owner(cluster: &Cluster) -> Owner {
     let identity = cluster.coordinator.identity(&cluster.key.tenant).await;
     let id = cluster.coordinator.cluster().await.unwrap();
     Owner::new(&cluster.key.tenant, identity.unwrap().unwrap(), id)
+}
+
+async fn begin(cluster: &Cluster, backup: &Arc<dyn Blobs>) -> Result<(), String> {
+    let of = owner(cluster).await;
+    let now = cluster.committed().await.incarnation;
+    let shipper = shipper_of(cluster, &of, backup);
+    shipper.begin(now).await.map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 async fn ship(cluster: &Cluster, backup: &Arc<dyn Blobs>) -> Result<(), String> {
@@ -179,37 +236,67 @@ fn said(name: &str, mut waits: Vec<Wait>) -> Duration {
 struct Took {
     whole: Duration,
     shipper: Duration,
+    copies: Duration,
     failed: usize,
     shipper_waited: Duration,
 }
 
-/// The whole workload against a backup store of `read_cap` read and
-/// `other_cap` other connections.
-async fn once(read_cap: usize, other_cap: usize) -> Took {
-    let standin = Standin::start(20, LINK, OWN);
-    let reads = Pool::new(read_cap, standin.tls.clone(), Plant::None);
-    let other = Pool::new(other_cap, standin.tls.clone(), Plant::None);
+/// What the readers, who stand for a restore, got.
+fn got(mut gets: Vec<Duration>, over: Duration) {
+    gets.sort();
+    let at = |hundredths: usize| {
+        let i = (gets.len() * hundredths / 100).min(gets.len().saturating_sub(1));
+        gets.get(i).copied().unwrap_or_default()
+    };
+    let mib = gets.len() * 24;
+    println!(
+        "shipping:   readers        files of 24 MiB {:>4}, {:.1} MiB/s; one file p50 {:?} max {:?}",
+        gets.len(),
+        mib as f64 / over.as_secs_f64(),
+        at(50),
+        at(100),
+    );
+}
+
+async fn once(parts: bool, shape: Shape) -> Took {
+    let standin = match parts {
+        true => Standin::start(20, LINK, OWN),
+        false => Standin::start(20, 0, 0),
+    };
+    let cap = match shape {
+        Shape::Uncapped => 1000,
+        Shape::Kept => 4,
+    };
+    let reads = Pool::new(cap, standin.tls.clone(), Plant::None);
+    let other = Pool::new(cap, standin.tls.clone(), Plant::None);
     let connector = crate::connector::Routed {
         reads: reads.clone(),
         other: other.clone(),
         within: Duration::from_secs(180),
+        share: (shape == Shape::Kept).then(|| Share::new(3, 1)),
     };
     let store = Arc::new(crate::client(&standin.url, connector));
     let backup: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(store));
-    let mut random = Random(99);
-    let file = Bytes::from(noise(&mut random, 24 * 1024 * 1024).into_bytes());
-    for i in 0..4 {
-        backup
-            .put(&format!("read/{i}"), file.clone())
-            .await
-            .unwrap();
-    }
     let (mut shipped, mut kept) = (Vec::new(), Vec::new());
-    for i in 0..SHIPPED {
-        shipped.push(written(i, Some(&backup)).await);
-    }
-    for i in 0..COPIED {
-        kept.push(written(SHIPPED + i, None).await);
+    if parts {
+        let mut random = Random(99);
+        let file = Bytes::from(noise(&mut random, 24 * 1024 * 1024).into_bytes());
+        for i in 0..4 {
+            let key = format!("read/{i}");
+            backup.put(&key, file.clone()).await.unwrap();
+        }
+        for i in 0..SHIPPED {
+            shipped.push(Arc::new(written(i, Some(&backup)).await));
+        }
+        for i in 0..COPIED {
+            kept.push(Arc::new(written(SHIPPED + i, None).await));
+        }
+    } else {
+        for i in 0..SHIPPED + COPIED {
+            let cluster = Arc::new(small(i).await);
+            shipped.push(cluster.clone());
+            kept.push(cluster);
+        }
     }
     reads.stats.clear();
     other.stats.clear();
@@ -217,17 +304,21 @@ async fn once(read_cap: usize, other_cap: usize) -> Took {
     let done = Arc::new(AtomicBool::new(false));
 
     let started = Instant::now();
-    let readers: Vec<_> = (0..READERS)
+    let readers: Vec<_> = (0..if parts { READERS } else { 0 })
         .map(|r| {
             let (backup, done) = (backup.clone(), done.clone());
             tokio::spawn(async move {
-                let mut failed = Vec::new();
+                let (mut failed, mut gets) = (Vec::new(), Vec::new());
                 while !done.load(Ordering::SeqCst) {
                     let key = format!("read/{}", r % 4);
+                    let asked = Instant::now();
                     failed.extend(backup.size(&key).await.err().map(|e| e.to_string()));
-                    failed.extend(backup.get(&key).await.err().map(|e| e.to_string()));
+                    match backup.get(&key).await {
+                        Ok(_) => gets.push(asked.elapsed()),
+                        Err(error) => failed.push(error.to_string()),
+                    }
                 }
-                failed
+                (failed, gets)
             })
         })
         .collect();
@@ -236,73 +327,92 @@ async fn once(read_cap: usize, other_cap: usize) -> Took {
         tokio::spawn(SHIPPER.scope((), async move {
             let mut failed = Vec::new();
             for cluster in &shipped {
+                // The small load begins its shipping inside the sweep, as
+                // its first run did.
+                if !parts {
+                    failed.extend(begin(cluster, &backup).await.err());
+                }
                 failed.extend(ship(cluster, &backup).await.err());
             }
             (failed, Instant::now())
         }))
     };
-    let copies = join_all(kept.iter().map(|cluster| copied(cluster, &backups)));
-    let (swept, copies) = tokio::join!(sweep, copies);
+    let copies = async {
+        let all = join_all(kept.iter().map(|cluster| copied(cluster, &backups))).await;
+        (all, Instant::now())
+    };
+    let (swept, (copies, copied_at)) = tokio::join!(sweep, copies);
     let whole = started.elapsed();
     done.store(true, Ordering::SeqCst);
     let (mut failed, swept_at) = swept.expect("the sweep");
-    let shipper = swept_at - started;
+    let (shipper, copies_took) = (swept_at - started, copied_at - started);
     failed.extend(copies.into_iter().filter_map(Result::err));
+    let mut gets = Vec::new();
     for reader in readers {
-        failed.extend(reader.await.expect("a reader"));
+        let (errors, took) = reader.await.expect("a reader");
+        failed.extend(errors);
+        gets.extend(took);
     }
     println!(
-        "shipping: caps {read_cap} read, {other_cap} other: whole {whole:?}, shipper {shipper:?}, {} failed {:?}",
+        "shipping: {shape:?}: whole {whole:?}, shipper {shipper:?}, copies {copies_took:?}, {} \
+         failed {:?}",
         failed.len(),
         failed.first()
     );
     let writes = other.stats.waits.lock().unwrap().clone();
     let (own, rest): (Vec<Wait>, Vec<Wait>) = writes.into_iter().partition(|w| w.shipper);
-    assert!(own.iter().any(|w| w.part), "the shipper uploaded no part");
-    assert!(rest.iter().any(|w| w.part), "the copies uploaded no part");
-    let shipper_waited = said("shipper, other", own);
+    let mut shipper_waited = said("shipper, other", own);
     said("rest, other", rest);
-    let got = reads.stats.waits.lock().unwrap().clone();
-    let (own_got, rest_got): (Vec<Wait>, Vec<Wait>) = got.into_iter().partition(|w| w.shipper);
-    let shipper_waited = shipper_waited.max(said("shipper, reads", own_got));
-    said("rest, reads", rest_got);
-    println!(
-        "shipping:   most under way: other {}, reads {}",
-        other.stats.most_under_way.load(Ordering::SeqCst),
-        reads.stats.most_under_way.load(Ordering::SeqCst)
-    );
+    let read = reads.stats.waits.lock().unwrap().clone();
+    let (own, rest): (Vec<Wait>, Vec<Wait>) = read.into_iter().partition(|w| w.shipper);
+    shipper_waited = shipper_waited.max(said("shipper, reads", own));
+    said("rest, reads", rest);
+    if parts {
+        got(gets, whole);
+    }
     Took {
         whole,
         shipper,
+        copies: copies_took,
         failed: failed.len(),
         shipper_waited,
     }
 }
 
-pub async fn run() {
-    // As designed, and with room to see how many are wanted at once.
-    let four = once(4, 4).await;
-    let room = once(1000, 1000).await;
-    let whole = four.whole.as_secs_f64() / room.whole.as_secs_f64();
-    let shipper = four.shipper.as_secs_f64() / room.shipper.as_secs_f64();
-    let too_few = four.failed > room.failed
-        || whole > WHOLE_OVER
-        || shipper > SHIPPER_OVER
-        || four.shipper_waited > SHIPPER_WAIT;
-    println!(
-        "shipping: whole {whole:.2} of room (limit {WHOLE_OVER}), shipper {shipper:.2} (limit \
-         {SHIPPER_OVER}), shipper's longest wait {:?} (limit {SHIPPER_WAIT:?}), failures {} and \
-         {}: 4 {}",
-        four.shipper_waited,
-        four.failed,
-        room.failed,
-        if too_few {
-            "IS TOO FEW"
-        } else {
-            "is enough here"
-        }
-    );
-    // Not judged: which of the two the time goes to.
-    once(1000, 4).await;
-    once(4, 1000).await;
+pub async fn run(load: Option<&str>) {
+    let parts = match load {
+        Some("parts") => true,
+        Some("small") => false,
+        other => panic!("no load {other:?}"),
+    };
+    let (mut room, mut kept) = (Vec::new(), Vec::new());
+    for _ in 0..2 {
+        room.push(once(parts, Shape::Uncapped).await);
+        kept.push(once(parts, Shape::Kept).await);
+    }
+    let mean = |of: fn(&Took) -> Duration| {
+        room.iter().map(|t| of(t).as_secs_f64()).sum::<f64>() / room.len() as f64
+    };
+    let (whole, shipper) = (mean(|t| t.whole), mean(|t| t.shipper));
+    let copies = mean(|t| t.copies);
+    let failed = room.iter().map(|t| t.failed).max().unwrap_or(0);
+    let mut missed = false;
+    for took in &kept {
+        let whole = took.whole.as_secs_f64() / whole;
+        let shipper = took.shipper.as_secs_f64() / shipper;
+        println!(
+            "shipping: {load:?}: whole {whole:.2} (limit {WHOLE_OVER}), shipper {shipper:.2} \
+             (limit {SHIPPER_OVER}), its longest wait {:?} (limit {SHIPPER_WAIT:?}), failures \
+             {} against {failed}; copies {:.2}, not judged",
+            took.shipper_waited,
+            took.failed,
+            took.copies.as_secs_f64() / copies,
+        );
+        missed |= took.failed > failed
+            || whole > WHOLE_OVER
+            || shipper > SHIPPER_OVER
+            || took.shipper_waited > SHIPPER_WAIT;
+    }
+    let verdict = if missed { "MISSES" } else { "MEETS" };
+    println!("shipping: {load:?}: the shape {verdict} the limits");
 }

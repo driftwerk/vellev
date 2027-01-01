@@ -39,6 +39,16 @@ jobs:
       - name: Bytes held per connection
         if: ${{ !cancelled() }}
         run: $RUN --release -- bytes
-      - name: Backup store under a shipper with copies
+      - name: The shipper's kept read, and its plant
         if: ${{ !cancelled() }}
-        run: $RUN --release -- shipping
+        run: |
+          $RUN -- reserve
+          $RUN -- reserve plant-none-kept > out.txt 2>&1 && { cat out.txt; exit 1; }
+          cat out.txt
+          grep -q "RESERVE BROKEN" out.txt
+      - name: Backup store, 16 MiB parts
+        if: ${{ !cancelled() }}
+        run: $RUN --release -- shipping parts
+      - name: Backup store, small files
+        if: ${{ !cancelled() }}
+        run: $RUN --release -- shipping small
