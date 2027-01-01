@@ -249,7 +249,16 @@ async fn tiers_keep_one_a_stretch_of_the_backups_not_yet_past_them() {
     let cluster = Cluster::new().await;
     let store = memory();
     written(&cluster).await;
-    let base = take(&Backups::new(store.clone()), &cluster).await;
+    // The first taken by a fixed clock, well inside a stretch: the 30-day
+    // stretches are counted from 1 January 1970, and the stretch numbered 680
+    // runs from 1_762_560_000 to 1_765_152_000 (8 November to 8 December 2025,
+    // 00:00 UTC). 1_763_856_000 is the middle of it, 15 days from either end,
+    // and 40 hours on is still far inside. By the real time, the test failed
+    // whenever a stretch ended within two hours after it began: the second
+    // or third backup was then in a stretch of its own.
+    let middle = chrono::DateTime::<Utc>::from_timestamp(1_763_856_000, 0).unwrap();
+    let taking = Backups::new(store.clone()).timed_by(Arc::new(ManualClock::starting_at(middle)));
+    let base = take(&taking, &cluster).await;
     let owner = owner(&cluster).await;
     let hour = chrono::Duration::hours(1);
     // Three taken within one stretch of a day, a day and a half back.
