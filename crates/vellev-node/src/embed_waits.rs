@@ -1,6 +1,6 @@
 //! The writes waiting for their vectors to be made, before they are
 //! committed: how many, and how long the oldest has waited (VEL-322). A
-//! write behind a busy embedding model waits with no limit, and
+//! write behind a busy embedding model can wait a long time, and
 //! `embed_seconds` times a call only as it ends. Nothing here bounds or
 //! ends a wait.
 

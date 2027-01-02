@@ -1534,7 +1534,7 @@ impl Collector for Counted {
         let gauge = ConstGauge::new(waiting.oldest.as_secs_f64());
         gauge.encode(encoder.encode_descriptor(
             "oldest_write_waiting_for_vectors_seconds",
-            "How long the write longest waiting for its vectors has waited; zero with none waiting. No write is given up for how long it waits",
+            "How long the write longest waiting for its vectors has waited; zero with none waiting. It adds no time limit: an embedding provider's own still apply",
             None,
             gauge.metric_type(),
         )?)?;
