@@ -57,9 +57,11 @@
 //! clear one. `Latest` is not told this way, and reads no link more.
 //! Limits: a commit that is gone, cleared or lost, and has the very same
 //! time as the link just below it cannot be seen: a moment at exactly that
-//! time is answered with the link below; and only 32 links are read, so a
+//! time is answered with the link below; only 32 links are read, so a
 //! log further below a hole than that is not found, and the hole is told as
-//! cleared or lost.
+//! cleared or lost; and where the newest link is itself gone, no link above
+//! says what came before it, so a moment after the newest link there is is
+//! answered with it.
 //!
 //! `Latest` is the newest position whose history is unbroken, which is the
 //! newest shipped if all is there, and otherwise the last that is: the
