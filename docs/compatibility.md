@@ -224,7 +224,10 @@ A release may, without a new record version:
 
 - add a field with a default, so that records written before it still
   read, as long as the release before may ignore the field and still
-  restore and prune correctly.
+  restore and prune correctly. The `request` field, the name a backup was
+  asked for under and a digest of what was asked, is one: the release before
+  ignores it, and a record it rewrites would lose it, so that the name stops
+  answering. The digest's format is frozen.
 
 Anything else raises the version: a field the release before would
 misread, a change to where files are kept or what a list of them means,

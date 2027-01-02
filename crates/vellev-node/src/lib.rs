@@ -931,8 +931,24 @@ pub enum NodeError {
     CannotLeaveOut(u16),
     #[error("tenant {0} is being backed up or restored from a backup already")]
     BackingUp(TenantId),
+    /// As [`Self::BackingUp`], for a backup asked for under a name, which
+    /// its caller is to ask for again under the same name: the backup that
+    /// is made may be its own.
+    #[error(
+        "tenant {tenant} is being backed up or restored from a backup already; ask again \
+         under request {request}"
+    )]
+    BackingUpAgain {
+        tenant: TenantId,
+        request: RequestId,
+    },
     #[error("tenant {0} is being restored already, as another request asked")]
     Restoring(TenantId),
+    #[error("request {request} asked for another backup of tenant {tenant} before")]
+    ReusedBackup {
+        tenant: TenantId,
+        request: RequestId,
+    },
     #[error(
         "restoring tenant {tenant} without opening it sets aside positions {} to {}: \
          ask again naming them",
