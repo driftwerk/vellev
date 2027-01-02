@@ -185,6 +185,19 @@ pub struct Unshipped {
     pub committed: LogPosition,
 }
 
+/// The refusal of a note of a commit this database does not have: what a
+/// shipper that shipped rows of a history since lost would note.
+pub(crate) fn not_of_history(
+    key: &PartitionKey,
+    position: LogPosition,
+    head: &str,
+) -> CoordinatorError {
+    CoordinatorError::InvalidArgument(format!(
+        "the commit at position {} of {key}, head {head}, is not of this database's history",
+        position.0
+    ))
+}
+
 /// The refusal of a cap raised past what its run has shipped.
 pub(crate) fn past_shipped(
     key: &PartitionKey,
@@ -794,6 +807,25 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
         position: LogPosition,
     ) -> Result<Shipping>;
 
+    /// [`Self::note_shipped`] of the commit at `position` whose head is
+    /// `head`, taken only if this database has that commit: its row at
+    /// `position` is of that head. Else refused,
+    /// [`CoordinatorError::InvalidArgument`], and nothing is written: a
+    /// shipper caught by a database restored to an earlier time may have
+    /// shipped rows of the history lost, and would else note a position of
+    /// it (DW-1350). A note at or below what stands is left and returned as
+    /// it stands, whatever its head, and whether or not its row is kept:
+    /// nothing is raised. Fenced as [`Self::note_shipped`] is, first. The
+    /// shipper notes what it shipped by this. No default.
+    async fn note_shipped_commit(
+        &self,
+        key: &PartitionKey,
+        incarnation: Incarnation,
+        base: LogPosition,
+        position: LogPosition,
+        head: &str,
+    ) -> Result<Shipping>;
+
     /// Note that the run from `base` has stopped, and why, in one step
     /// with noting it shipped up to `through`, if anything, as
     /// [`Self::note_shipped`] does: taken only if what the run has shipped
@@ -811,6 +843,24 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
         base: LogPosition,
         seen: Option<LogPosition>,
         through: Option<LogPosition>,
+        reason: &str,
+    ) -> Result<Shipping>;
+
+    /// [`Self::stall_shipping`] with `through` given as the commit at a
+    /// position and its head, as [`Self::note_shipped_commit`] takes it:
+    /// refused, [`CoordinatorError::InvalidArgument`], if the position is
+    /// above what the run has shipped and this database's row there is not
+    /// of that head, and then nothing is written, neither the reason nor
+    /// what was shipped. A run stalled already, or shipped since, is
+    /// answered as [`Self::stall_shipping`] answers it, before the head is
+    /// asked. The shipper stalls by this. No default.
+    async fn stall_shipping_commit(
+        &self,
+        key: &PartitionKey,
+        incarnation: Incarnation,
+        base: LogPosition,
+        seen: Option<LogPosition>,
+        through: Option<(LogPosition, &str)>,
         reason: &str,
     ) -> Result<Shipping>;
 

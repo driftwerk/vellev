@@ -987,6 +987,20 @@ impl Coordinator for StaleView {
             .await;
         StaleFences::count(&self.fences.notes, noted)
     }
+    async fn note_shipped_commit(
+        &self,
+        key: &PartitionKey,
+        incarnation: vellev_storage::coordinator::Incarnation,
+        base: vellev_storage::coordinator::LogPosition,
+        position: vellev_storage::coordinator::LogPosition,
+        head: &str,
+    ) -> Result<vellev_storage::coordinator::Shipping, CoordinatorError> {
+        let noted = self
+            .inner
+            .note_shipped_commit(key, incarnation, base, position, head)
+            .await;
+        StaleFences::count(&self.fences.notes, noted)
+    }
     async fn stall_shipping(
         &self,
         key: &PartitionKey,
@@ -999,6 +1013,21 @@ impl Coordinator for StaleView {
         let stalled = self
             .inner
             .stall_shipping(key, incarnation, base, seen, through, reason)
+            .await;
+        StaleFences::count(&self.fences.stalls, stalled)
+    }
+    async fn stall_shipping_commit(
+        &self,
+        key: &PartitionKey,
+        incarnation: vellev_storage::coordinator::Incarnation,
+        base: vellev_storage::coordinator::LogPosition,
+        seen: Option<vellev_storage::coordinator::LogPosition>,
+        through: Option<(vellev_storage::coordinator::LogPosition, &str)>,
+        reason: &str,
+    ) -> Result<vellev_storage::coordinator::Shipping, CoordinatorError> {
+        let stalled = self
+            .inner
+            .stall_shipping_commit(key, incarnation, base, seen, through, reason)
             .await;
         StaleFences::count(&self.fences.stalls, stalled)
     }
@@ -1556,6 +1585,31 @@ impl Coordinator for SimCoordinator {
             .note_shipped(key, incarnation, base, position)
             .await
     }
+    async fn note_shipped_commit(
+        &self,
+        key: &PartitionKey,
+        incarnation: vellev_storage::coordinator::Incarnation,
+        base: vellev_storage::coordinator::LogPosition,
+        position: vellev_storage::coordinator::LogPosition,
+        head: &str,
+    ) -> Result<vellev_storage::coordinator::Shipping, CoordinatorError> {
+        let base = self.unfenced(key, base).await;
+        match self.canary {
+            // A position ahead of what was shipped has no head of its own to
+            // name: noted as the run that is caught by it notes it.
+            Some(Canary::NotesShippedAhead) => {
+                let position = LogPosition(position.0 + 1);
+                self.clean
+                    .note_shipped(key, incarnation, base, position)
+                    .await
+            }
+            _ => {
+                self.clean
+                    .note_shipped_commit(key, incarnation, base, position, head)
+                    .await
+            }
+        }
+    }
     async fn stall_shipping(
         &self,
         key: &PartitionKey,
@@ -1576,6 +1630,28 @@ impl Coordinator for SimCoordinator {
         };
         self.clean
             .stall_shipping(key, incarnation, base, seen, through, reason)
+            .await
+    }
+    async fn stall_shipping_commit(
+        &self,
+        key: &PartitionKey,
+        incarnation: vellev_storage::coordinator::Incarnation,
+        base: vellev_storage::coordinator::LogPosition,
+        seen: Option<vellev_storage::coordinator::LogPosition>,
+        through: Option<(vellev_storage::coordinator::LogPosition, &str)>,
+        reason: &str,
+    ) -> Result<vellev_storage::coordinator::Shipping, CoordinatorError> {
+        let base = self.unfenced(key, base).await;
+        // Unfenced, a stale run's stall is taken whatever it saw, too.
+        let seen = match self.canary {
+            Some(Canary::StaleRunWrites) => {
+                let shipping = self.clean.shipping(key).await?;
+                shipping.shipped
+            }
+            _ => seen,
+        };
+        self.clean
+            .stall_shipping_commit(key, incarnation, base, seen, through, reason)
             .await
     }
     async fn commits_after(

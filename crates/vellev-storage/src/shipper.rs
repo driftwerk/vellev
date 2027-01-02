@@ -1076,7 +1076,8 @@ impl Shipper {
             .coordinator
             .commits_to_ship(&self.key, incarnation, base.position, seen, limit)
             .await?;
-        let mut through = None;
+        // The commit last shipped: its row says the head to note.
+        let mut through: Option<&RestorePoint> = None;
         for row in &rows {
             // Its link would read as shipped, and every restore of it be
             // refused.
@@ -1103,7 +1104,7 @@ impl Shipper {
             };
             match made {
                 Ok(made) => {
-                    through = Some(row.position);
+                    through = Some(row);
                     last = Some(made);
                 }
                 Err(stall) => return self.stall(incarnation, &base, seen, through, stall).await,
@@ -1111,7 +1112,7 @@ impl Shipper {
         }
         self.note(incarnation, &base, through).await?;
         Ok(Batch::Shipped {
-            through,
+            through: through.map(|row| row.position),
             stalled: None,
         })
     }
@@ -1197,16 +1198,20 @@ impl Shipper {
             .map(|committed| committed.log_position))
     }
 
-    /// Note the run shipped up to `through`, if anything.
+    /// Note the run shipped up to `through`, if anything: by the commit's
+    /// head, which the coordinator takes only if this database has the commit
+    /// (DW-1350): a shipper that shipped rows it read before the database was
+    /// restored to an earlier time notes nothing of the history lost.
     async fn note(
         &self,
         incarnation: Incarnation,
         base: &ShipBase,
-        through: Option<LogPosition>,
+        through: Option<&RestorePoint>,
     ) -> Result<()> {
-        if let Some(position) = through {
+        if let Some(row) = through {
+            let position = row.position;
             self.coordinator
-                .note_shipped(&self.key, incarnation, base.position, position)
+                .note_shipped_commit(&self.key, incarnation, base.position, position, &row.head.0)
                 .await?;
             // The cap follows (PR 6), so that what is shipped is cleaned.
             self.coordinator
@@ -1224,25 +1229,27 @@ impl Shipper {
         incarnation: Incarnation,
         base: &ShipBase,
         seen: Option<LogPosition>,
-        through: Option<LogPosition>,
+        through: Option<&RestorePoint>,
         stall: Stall,
     ) -> Result<Batch> {
         stall.counted();
+        let shipped = through.map(|row| row.position);
         if stall.is_local() {
             // This node's verdict, not the run's: what it shipped noted,
             // and the run left for a node that can ship it.
             self.note(incarnation, base, through).await?;
             return Ok(Batch::Stopped {
-                through,
+                through: shipped,
                 why: stall,
             });
         }
         let why = stall.to_string();
+        let through = through.map(|row| (row.position, row.head.0.as_str()));
         self.coordinator
-            .stall_shipping(&self.key, incarnation, base.position, seen, through, &why)
+            .stall_shipping_commit(&self.key, incarnation, base.position, seen, through, &why)
             .await?;
         Ok(Batch::Shipped {
-            through,
+            through: shipped,
             stalled: Some(stall),
         })
     }

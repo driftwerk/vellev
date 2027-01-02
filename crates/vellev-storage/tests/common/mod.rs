@@ -606,6 +606,21 @@ impl Coordinator for Unreliable {
             .note_shipped(key, incarnation, base, position)
             .await
     }
+    async fn note_shipped_commit(
+        &self,
+        key: &PartitionKey,
+        incarnation: vellev_storage::coordinator::Incarnation,
+        base: vellev_storage::coordinator::LogPosition,
+        position: vellev_storage::coordinator::LogPosition,
+        head: &str,
+    ) -> Result<vellev_storage::coordinator::Shipping, CoordinatorError> {
+        if self.unnoted.load(Ordering::SeqCst) {
+            return self.inner.shipping(key).await;
+        }
+        self.inner
+            .note_shipped_commit(key, incarnation, base, position, head)
+            .await
+    }
     async fn stall_shipping(
         &self,
         key: &PartitionKey,
@@ -620,6 +635,22 @@ impl Coordinator for Unreliable {
         }
         self.inner
             .stall_shipping(key, incarnation, base, seen, through, reason)
+            .await
+    }
+    async fn stall_shipping_commit(
+        &self,
+        key: &PartitionKey,
+        incarnation: vellev_storage::coordinator::Incarnation,
+        base: vellev_storage::coordinator::LogPosition,
+        seen: Option<vellev_storage::coordinator::LogPosition>,
+        through: Option<(vellev_storage::coordinator::LogPosition, &str)>,
+        reason: &str,
+    ) -> Result<vellev_storage::coordinator::Shipping, CoordinatorError> {
+        if self.unnoted.load(Ordering::SeqCst) {
+            return self.inner.shipping(key).await;
+        }
+        self.inner
+            .stall_shipping_commit(key, incarnation, base, seen, through, reason)
             .await
     }
     async fn commits_after(

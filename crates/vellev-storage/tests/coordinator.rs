@@ -3859,6 +3859,137 @@ async fn a_commit_that_adopts_a_backup_without_being_a_restore_is_refused(h: &dy
     assert_eq!(c.commit(&held, restoring).await.unwrap().epoch.restores, 1);
 }
 
+/// DW-1350: a run's note of what it shipped, and the stall that notes it, name
+/// the head of the commit, and are taken only if this database has a commit
+/// of that head at that position: a shipper that shipped rows of a history
+/// since lost, the database having been restored to an earlier time, notes
+/// nothing of it. A note at or below what stands is left and returned as it
+/// stands, whatever its head and whether or not its row is kept, and a
+/// refusal writes nothing.
+async fn a_note_of_a_commit_this_database_lacks_is_refused_and_writes_nothing(h: &dyn Harness) {
+    let c = h.coordinator();
+    let refused = |result: &Result<Shipping, CoordinatorError>| {
+        matches!(result, Err(CoordinatorError::InvalidArgument(_)))
+    };
+    let key = registered(h).await;
+    let now = incarnation_of(h, &key).await;
+    committed_heads(
+        h,
+        &key,
+        &[(1, "l1"), (2, "m2"), (3, "l3"), (4, "l4"), (5, "l5")],
+    )
+    .await;
+    c.hold_for_shipping(&key, now, LogPosition(2))
+        .await
+        .unwrap();
+    let base = ship_base(1, 2, "m2");
+    c.record_base(&key, now, &base).await.unwrap();
+    let run = |shipped: Option<u64>, stalled: Option<&str>| Shipping {
+        shipped: shipped.map(LogPosition),
+        stalled: stalled.map(String::from),
+        ..based(now, 1, &base)
+    };
+    let note = |position: u64, head: &'static str| {
+        c.note_shipped_commit(&key, now, LogPosition(1), LogPosition(position), head)
+    };
+
+    // At the base, with nothing shipped yet, by its head: taken.
+    assert_eq!(note(1, "l1").await.unwrap(), run(Some(1), None));
+    // Another head at a position this database has, and a position it has
+    // no commit at: refused, and nothing is written.
+    let wrong = note(3, "another").await;
+    assert!(refused(&wrong), "a wrong head: {wrong:?}");
+    let none = note(9, "l9").await;
+    assert!(refused(&none), "no commit there: {none:?}");
+    assert_eq!(c.shipping(&key).await.unwrap(), run(Some(1), None));
+    // The commit this database has: taken.
+    assert_eq!(note(3, "l3").await.unwrap(), run(Some(3), None));
+    // At or below what stands: returned as it stands, whatever the head.
+    assert_eq!(note(3, "another").await.unwrap(), run(Some(3), None));
+    assert_eq!(note(2, "another").await.unwrap(), run(Some(3), None));
+    // And where its row is gone, the run having shipped past it.
+    h.pass(&key, 2 * HOUR).await;
+    committed_heads(h, &key, &[(6, "l6")]).await;
+    c.forget_history(&key, HOUR).await.unwrap();
+    assert_eq!(note(2, "m2").await.unwrap(), run(Some(3), None));
+    assert_eq!(note(3, "l3").await.unwrap(), run(Some(3), None));
+    // Above it, the head is still asked.
+    let wrong = note(5, "another").await;
+    assert!(refused(&wrong), "a wrong head above: {wrong:?}");
+    assert_eq!(c.shipping(&key).await.unwrap(), run(Some(3), None));
+
+    // A stall through a position at or below what stands is taken, as
+    // `stall_shipping` takes it, whatever the head.
+    let stalled = c
+        .stall_shipping_commit(
+            &key,
+            now,
+            LogPosition(1),
+            Some(LogPosition(3)),
+            Some((LogPosition(2), "another")),
+            "below",
+        )
+        .await
+        .unwrap();
+    assert_eq!(stalled, run(Some(3), Some("below")));
+
+    // A stall through a commit this database lacks writes nothing, neither
+    // its reason nor what was shipped; through one it has, both.
+    let key = registered(h).await;
+    let now = incarnation_of(h, &key).await;
+    committed_heads(
+        h,
+        &key,
+        &[(1, "l1"), (2, "m2"), (3, "l3"), (4, "l4"), (5, "l5")],
+    )
+    .await;
+    c.hold_for_shipping(&key, now, LogPosition(2))
+        .await
+        .unwrap();
+    let base = ship_base(1, 2, "m2");
+    c.record_base(&key, now, &base).await.unwrap();
+    let run = |shipped: Option<u64>, stalled: Option<&str>| Shipping {
+        shipped: shipped.map(LogPosition),
+        stalled: stalled.map(String::from),
+        ..based(now, 1, &base)
+    };
+    let stall = |seen: Option<u64>, through: Option<(u64, &'static str)>, reason: &'static str| {
+        let through = through.map(|(position, head)| (LogPosition(position), head));
+        c.stall_shipping_commit(
+            &key,
+            now,
+            LogPosition(1),
+            seen.map(LogPosition),
+            through,
+            reason,
+        )
+    };
+    let wrong = stall(None, Some((4, "another")), "refused").await;
+    assert!(refused(&wrong), "a stall through a wrong head: {wrong:?}");
+    let none = stall(None, Some((9, "l9")), "refused").await;
+    assert!(refused(&none), "a stall through no commit: {none:?}");
+    assert_eq!(c.shipping(&key).await.unwrap(), run(None, None));
+    c.note_shipped_commit(&key, now, LogPosition(1), LogPosition(3), "l3")
+        .await
+        .unwrap();
+    let wrong = stall(Some(3), Some((5, "another")), "refused").await;
+    assert!(refused(&wrong), "above what stands: {wrong:?}");
+    assert_eq!(c.shipping(&key).await.unwrap(), run(Some(3), None));
+    assert_eq!(
+        stall(Some(3), Some((5, "l5")), "the run's own")
+            .await
+            .unwrap(),
+        run(Some(5), Some("the run's own"))
+    );
+    // Stalled already: the first reason stands, before the head is asked.
+    assert_eq!(
+        stall(Some(5), Some((5, "another")), "a later")
+            .await
+            .unwrap(),
+        run(Some(5), Some("the run's own"))
+    );
+}
+
 async fn ping_succeeds(h: &dyn Harness) {
     h.coordinator().ping().await.unwrap();
 }
@@ -3969,6 +4100,7 @@ conformance! {
     a_cap_is_raised_only_and_never_past_what_its_run_shipped,
     a_stall_is_taken_only_from_a_run_that_saw_what_it_has_shipped_and_notes_it_too,
     a_stall_raises_what_was_shipped_only,
+    a_note_of_a_commit_this_database_lacks_is_refused_and_writes_nothing,
     shipping_stays_through_leases_and_is_of_its_own_partition_alone,
     a_partition_removed_loses_its_shipping_and_one_made_again_starts_with_none,
     the_commits_after_a_position_are_read_from_their_rows_in_order,

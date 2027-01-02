@@ -14,11 +14,11 @@ use vellev_core::{NodeId, Partition, RequestId, TenantId};
 
 use super::{
     base_decision, checked_hold, checked_note, checked_ship_base, checked_ttl, checked_window,
-    hold_decision, past_shipped, same_incarnation, Acquired, Adoption, BackupAges, Cleaned,
-    ClusterId, Commit, Committed, Coordinator, CoordinatorError, Epoch, Era, Forgotten, Generation,
-    Identity, Incarnation, KeyHash, Lease, Lineage, LogPosition, ManifestRef, OlderNode,
-    PartitionKey, Point, PurgeClaim, Purges, Removed, Restore, RestorePoint, Restored, Result,
-    Ship, ShipBase, ShipFacts, Shipping, TenantKey, Unshipped, Versions, RESTORES_KEPT_FOR,
+    hold_decision, not_of_history, past_shipped, same_incarnation, Acquired, Adoption, BackupAges,
+    Cleaned, ClusterId, Commit, Committed, Coordinator, CoordinatorError, Epoch, Era, Forgotten,
+    Generation, Identity, Incarnation, KeyHash, Lease, Lineage, LogPosition, ManifestRef,
+    OlderNode, PartitionKey, Point, PurgeClaim, Purges, Removed, Restore, RestorePoint, Restored,
+    Result, Ship, ShipBase, ShipFacts, Shipping, TenantKey, Unshipped, Versions, RESTORES_KEPT_FOR,
 };
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -1618,6 +1618,128 @@ impl Coordinator for PostgresCoordinator {
         match noted {
             1 => self.shipping(key).await,
             _ => self.shipper_refusal(key, incarnation, base).await,
+        }
+    }
+
+    async fn note_shipped_commit(
+        &self,
+        key: &PartitionKey,
+        incarnation: Incarnation,
+        base: LogPosition,
+        position: LogPosition,
+        head: &str,
+    ) -> Result<Shipping> {
+        checked_note(base, position)?;
+        // One statement: the note is taken only if this database has the
+        // commit, which is asked in it and not before it.
+        let noted = sqlx::query(
+            "UPDATE vellev.shipping s SET shipped = $5
+             WHERE s.tenant = $1 AND s.partition = $2 AND s.incarnation = $3 AND s.base = $4
+               AND (s.shipped IS NULL OR s.shipped < $5)
+               AND EXISTS (
+                   SELECT 1 FROM vellev.commits c
+                   WHERE c.tenant = s.tenant AND c.partition = s.partition
+                     AND c.incarnation = s.incarnation AND c.position = $5 AND c.head = $6)",
+        )
+        .bind(key.tenant.as_str())
+        .bind(i64::from(key.partition.0))
+        .bind(bigint(incarnation.0)?)
+        .bind(bigint(base.0)?)
+        .bind(bigint(position.0)?)
+        .bind(head)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if noted == 1 {
+            return self.shipping(key).await;
+        }
+        // Refused for the incarnation or the base, or nothing to raise, or
+        // a commit this database does not have: which, the run says.
+        let shipping = self.shipper_refusal(key, incarnation, base).await?;
+        match shipping.shipped {
+            Some(shipped) if shipped >= position => Ok(shipping),
+            _ => Err(not_of_history(key, position, head)),
+        }
+    }
+
+    async fn stall_shipping_commit(
+        &self,
+        key: &PartitionKey,
+        incarnation: Incarnation,
+        base: LogPosition,
+        seen: Option<LogPosition>,
+        through: Option<(LogPosition, &str)>,
+        reason: &str,
+    ) -> Result<Shipping> {
+        if let Some((through, _)) = through {
+            checked_note(base, through)?;
+        }
+        let (at, head) = match through {
+            Some((at, head)) => (Some(bigint(at.0)?), Some(head)),
+            None => (None, None),
+        };
+        // As `stall_shipping`, and a position above what the run has
+        // shipped only if this database has its commit: all in one statement,
+        // so that a refusal writes nothing.
+        let stalled = sqlx::query(
+            "UPDATE vellev.shipping s SET stalled = $5, shipped = GREATEST(s.shipped, $7)
+             WHERE s.tenant = $1 AND s.partition = $2 AND s.incarnation = $3 AND s.base = $4
+               AND s.stalled IS NULL AND s.shipped IS NOT DISTINCT FROM $6
+               AND ($7::bigint IS NULL OR s.shipped >= $7 OR EXISTS (
+                   SELECT 1 FROM vellev.commits c
+                   WHERE c.tenant = s.tenant AND c.partition = s.partition
+                     AND c.incarnation = s.incarnation AND c.position = $7 AND c.head = $8))",
+        )
+        .bind(key.tenant.as_str())
+        .bind(i64::from(key.partition.0))
+        .bind(bigint(incarnation.0)?)
+        .bind(bigint(base.0)?)
+        .bind(reason)
+        .bind(seen.map(|seen| bigint(seen.0)).transpose()?)
+        .bind(at)
+        .bind(head)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if stalled == 1 {
+            return self.shipping(key).await;
+        }
+        let shipping = self.shipper_refusal(key, incarnation, base).await?;
+        match shipping {
+            // Stalled already: the first reason stands.
+            Shipping {
+                stalled: Some(_), ..
+            } => Ok(shipping),
+            Shipping { shipped, .. } if shipped != seen => Err(CoordinatorError::ShippedSince {
+                key: key.clone(),
+                seen,
+                shipped,
+            }),
+            // The run is as the stall was decided on, and the position
+            // above it has no such commit here: nothing was written.
+            Shipping { shipped, .. } => match through {
+                Some((position, head)) if shipped < Some(position) => {
+                    let held: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM vellev.commits
+                         WHERE tenant = $1 AND partition = $2 AND incarnation = $3
+                           AND position = $4 AND head = $5)",
+                    )
+                    .bind(key.tenant.as_str())
+                    .bind(i64::from(key.partition.0))
+                    .bind(bigint(incarnation.0)?)
+                    .bind(bigint(position.0)?)
+                    .bind(head)
+                    .fetch_one(&self.pool)
+                    .await?;
+                    match held {
+                        false => Err(not_of_history(key, position, head)),
+                        // Neither, read after the statement: it moved under
+                        // it, and back; asking again may well succeed.
+                        true => Err(CoordinatorError::ShippingContended { key: key.clone() }),
+                    }
+                }
+                _ => Err(CoordinatorError::ShippingContended { key: key.clone() }),
+            },
         }
     }
 
