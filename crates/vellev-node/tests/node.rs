@@ -6365,6 +6365,7 @@ async fn a_tenant_whose_replay_panics_is_restored_from_elsewhere_once_what_is_se
         let without = without.unwrap();
         assert_eq!(without.set_aside, Some(aside), "{by:?}");
         assert!(without.unread > 0, "{by:?}");
+        assert!(!without.checkpoint_unreached, "{by:?}");
         // No id a commit it could not read made is given again.
         let manifest = committed_checkpoint(cluster).await;
         assert!(manifest.next_collection_id > 1 << 20, "{by:?}");
