@@ -1091,9 +1091,15 @@ async fn gap_run() -> (Run, LogPosition, LogPosition) {
         coordinator: cluster.coordinator.clone(),
     };
     let (lease, at) = lost.lease().await;
-    let reopened = Writer::open_lost(lost.blobs.clone(), lost.coordinator.clone(), lease, &at)
-        .await
-        .unwrap();
+    let reopened = Writer::open_lost(
+        lost.blobs.clone(),
+        lost.coordinator.clone(),
+        lease,
+        &at,
+        lost.clock.clone(),
+    )
+    .await
+    .unwrap();
     let assembled = assemble(&backup, &timeline, At::Latest).await.unwrap();
     let restore = Restore {
         request: RequestId::generate(),

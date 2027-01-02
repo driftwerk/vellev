@@ -111,7 +111,8 @@ impl Spills {
     /// pieces enough to hold a part of the store's, and the piece that came
     /// after it, as a part ends in a piece that lives on for the part after.
     /// All of it, for a store that puts a file whole.
-    pub(crate) fn held_going_up(&self) -> usize {
+    #[doc(hidden)]
+    pub fn held_going_up(&self) -> usize {
         self.up_in_parts_of.map_or(usize::MAX, held_of_parts)
     }
 

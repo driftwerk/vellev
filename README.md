@@ -1819,6 +1819,17 @@ port never serves metrics. Unset, no metrics are served.
   `unknown`. `vellev commit` prints the same.
 - `vellev_request_seconds{route,method,status}`: each request to a keyed
   route, whole.
+- `vellev_request_body_bytes{route,outcome}`: the size of each such
+  request's body, in buckets of 1, 16 and 256 KiB and 1, 4, 8, 16, 24 and
+  32 MiB, to see how near callers come to the limit on a body. `outcome`
+  is `too_large` for a 413, which a write refused for what it would hold
+  in memory is too, whatever its body's size, `error` for any other
+  refusal or failure, and `ok` otherwise. A body that declares its length
+  counts at that length, read or not, as far as one byte over the limit;
+  one that declares none counts as what was read of it when the answer was
+  made, which is short of its size where the request was answered before
+  all of it was read. Requests with no body are left out, and one sent on
+  to another node is recorded by both.
 - `vellev_stage_seconds{route,stage}`: the stages a request passes
   through. `auth` finds a tenant key's tenant (an admin key has no
   lookup); `body` receives and parses a JSON body; `reader` finds what a
@@ -1886,6 +1897,13 @@ port never serves metrics. Unset, no metrics are served.
   ask the model nothing, are not counted; a call that fails is, as slow as
   it was. A search's `embed` stage in `vellev_stage_seconds` is the whole
   wait, kept or not.
+- `vellev_writes_waiting_for_vectors` and
+  `vellev_oldest_write_waiting_for_vectors_seconds`: the writes waiting now
+  for their vectors to be made, before they are committed, and how long the
+  one longest waiting has waited, zero with none. `vellev_embed_seconds`
+  counts a call only once it ends; these show a wait as it goes on. Vectors
+  asked for as a write is committed (those that could not be made before,
+  or a text not foreseen) are not counted in either.
 - `vellev_lease_changes_total{change}`: the leases on tenants this node
   took (`acquired`), lost (`lost`: its renewal was refused or ran out, or
   its writer could write no more) and gave back (`released`: a tenant let

@@ -14,6 +14,7 @@
 //! not x". An empty text array is a value, not the lack of one: `is_null`
 //! does not match it.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Bound, RangeBounds};
 
@@ -503,15 +504,6 @@ pub struct RowValues {
     pub held: u32,
 }
 
-/// What a value takes besides its text and its rows: its place in its map,
-/// a node's share of it, and what a bitmap's vector of containers takes at
-/// its least, four of them: as a value held by one row is measured to take,
-/// 245 bytes past its text. What [`RowIndex::running_bytes`] adds a value.
-const VALUE_BYTES: usize = std::mem::size_of::<(Key, RoaringBitmap)>() + 176;
-
-/// What a bitmap with no row, or its first, takes besides its rows.
-const EMPTY_BITMAP: usize = 16;
-
 /// What one value's text and the rows holding it take on the heap.
 fn value_heap(key: &Key, rows: &RoaringBitmap) -> usize {
     let text = match key {
@@ -545,9 +537,8 @@ pub struct RowIndex {
 
 impl RowIndex {
     /// About what the index comes to, without a walk: from a total added to
-    /// as each row goes in, its bitmaps at two bytes a row. Under what
-    /// [`Self::resident`] says, which counts the room each allocation has;
-    /// the flush reckoning is fitted to this.
+    /// as each row goes in, each value as it is held with its first row, and
+    /// two bytes for each row after.
     pub fn running_bytes(&self) -> usize {
         self.running
     }
@@ -650,17 +641,17 @@ impl RowIndex {
             index.present.insert(row);
             self.running += 2;
             for key in Key::of(value) {
-                let text = match &key {
-                    Key::Text(text) => text.len(),
-                    _ => 0,
-                };
-                let holders = index.values.entry(key).or_default();
-                if holders.is_empty() {
-                    // Its place, its text and an empty bitmap's header.
-                    self.running += VALUE_BYTES + text + EMPTY_BITMAP;
+                match index.values.entry(key) {
+                    Entry::Vacant(vacant) => {
+                        let holders = RoaringBitmap::from_iter([row]);
+                        self.running += value_bytes(vacant.key(), &holders);
+                        vacant.insert(holders);
+                    }
+                    Entry::Occupied(mut occupied) => {
+                        occupied.get_mut().insert(row);
+                        self.running += 2;
+                    }
                 }
-                holders.insert(row);
-                self.running += 2;
             }
         }
     }
@@ -675,6 +666,44 @@ mod tests {
             .flat_map(|k| [Bound::Included(Key::Int(k)), Bound::Excluded(Key::Int(k))])
             .chain([Bound::Unbounded])
             .collect()
+    }
+
+    /// Long values held by one row each: what the running total says of them
+    /// is what the index takes, each text at the class the allocator gives it.
+    #[test]
+    fn running_bytes_comes_close_to_resident_for_values_held_once() {
+        use vellev_core::{CollectionName, DataType, Embedding, EmbeddingProvider, Property};
+        let collection = Collection {
+            name: CollectionName::new("notes").unwrap(),
+            properties: vec![Property::new("body", DataType::Text)],
+            embedding: Embedding {
+                provider: EmbeddingProvider::None,
+                model: "none".into(),
+                dimensions: 2,
+                query_prefix: None,
+                document_prefix: None,
+                properties: vec![],
+            },
+            distance: Default::default(),
+            bm25: Default::default(),
+            access_rule: None,
+            backup: true,
+        };
+        let mut index = RowIndex::default();
+        for row in 0..5_000 {
+            let text = format!("{row:0>1100}");
+            let object = Object {
+                id: vellev_core::ObjectId::generate(),
+                properties: [("body".to_string(), Value::Text(text))].into(),
+                vector: None,
+            };
+            index.insert(&collection, row, &object);
+        }
+        let (running, resident) = (index.running_bytes() as f64, index.resident() as f64);
+        assert!(
+            (0.97..=1.03).contains(&(running / resident)),
+            "{running} running, {resident} resident"
+        );
     }
 
     /// Small runs, so that every level, partial top runs, and bounds on

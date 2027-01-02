@@ -42,6 +42,7 @@ pub use backing::{
 pub use log_plan::LogPlanReport;
 pub use shipping::{Restarted, ShippingReport, ShippingState, ShippingStatus};
 mod claim_clock;
+mod embed_waits;
 mod hard_line;
 mod keys;
 mod limits;
@@ -65,6 +66,7 @@ use limits::Limits;
 use panicked::{Panicked, Standing};
 
 pub use claim_clock::{BootClock, ClaimClock};
+pub use embed_waits::WaitingForVectors;
 pub use hard_line::{AnonBytes, HardLine};
 pub use keys::{Issued, KeyLookups, REMEMBERED_FOR as KEYS_REMEMBERED_FOR};
 pub use mark::{End, Marked, Step, Steps, MARKED_EVERY};
@@ -1102,6 +1104,8 @@ pub struct Tenant {
     backlog_rows: usize,
     /// See [`Settings::unflushed_bytes`].
     unflushed: Arc<unflushed::Unflushed>,
+    /// The node's writes waiting for their vectors.
+    embed_waits: Arc<embed_waits::EmbedWaits>,
     /// See [`Settings::tenant_capacity`].
     capacity: Option<usize>,
     /// See [`Settings::write_bytes`].
@@ -1821,6 +1825,8 @@ impl Tenant {
         for (embedding, text) in wanted {
             alike.entry(embedding).or_default().push(text);
         }
+        // Counted while it waits, and no longer once this is dropped.
+        let _waiting = (!alike.is_empty()).then(|| self.embed_waits.begin());
         let made = alike.into_iter().map(|(embedding, texts)| async move {
             let embedder = self.embedders.embedder(&embedding).ok()??;
             let vectors = embedder.documents(&texts).await.ok()?;
@@ -3765,6 +3771,8 @@ struct Inner {
     flushing: Arc<FlushCounts>,
     /// The bytes of unflushed rows held across the tenants.
     unflushed: Arc<unflushed::Unflushed>,
+    /// The writes waiting for their vectors, on every tenant.
+    embed_waits: Arc<embed_waits::EmbedWaits>,
     /// Which opens run at once.
     opens: Arc<opens::Queue>,
     /// The warm list, and the warming that reads it.
@@ -4376,6 +4384,7 @@ impl Node {
             writes_format: Arc::new(AtomicU16::new(0)),
             replays_without_lots: Default::default(),
             flushing: Arc::default(),
+            embed_waits: Arc::default(),
             opens: Arc::default(),
             ledger: settings.waiting_bytes.and_then(Ledger::new),
             unflushed: unflushed::Unflushed::new(
@@ -4645,6 +4654,11 @@ impl Node {
         if self.0.sweep_again.load(Ordering::SeqCst) {
             self.0.sweep_soon();
         }
+    }
+
+    /// The writes waiting for their vectors now, before they are committed.
+    pub fn waiting_for_vectors(&self) -> WaitingForVectors {
+        self.0.embed_waits.now()
     }
 
     /// How many local embedding models are loaded, or loading.
@@ -6489,9 +6503,12 @@ impl Inner {
                         .await
                         .map(set)
                 }
-                (true, _) => Writer::open_lost(blobs, coordinator, lease, &committed)
-                    .await
-                    .map(set),
+                (true, _) => {
+                    let clock = self.settings.clock.clone();
+                    Writer::open_lost(blobs, coordinator, lease, &committed, clock)
+                        .await
+                        .map(set)
+                }
             }
         };
         let begun = Instant::now();
@@ -6582,6 +6599,7 @@ impl Inner {
             embedders: self.embedders.clone(),
             backlog_rows: self.settings.backlog(),
             unflushed: self.unflushed.clone(),
+            embed_waits: self.embed_waits.clone(),
             ledger: self.ledger.clone(),
             capacity: self.settings.tenant_capacity,
             write_bytes: self.settings.write_bytes,
