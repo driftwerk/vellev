@@ -1,4 +1,4 @@
-# Throwaway: the VEL-322 test with the recording taken out. It must fail.
+# Throwaway: the VEL-322 test with a count never given back. It must fail.
 name: vel-322 proof
 on:
   push:
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 jobs:
-  without-the-recording:
+  never-given-back:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:

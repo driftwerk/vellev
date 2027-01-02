@@ -59,7 +59,5 @@ impl EmbedWaits {
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        let mut begun = self.waits.0.lock().expect("embed waits lock");
-        begun.since.remove(&self.number);
     }
 }
