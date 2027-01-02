@@ -1,0 +1,86 @@
+name: Additions proof
+
+# Proof only, on a branch that is never merged and has no pull request: the
+# first jobs check the tests and the code as they are; each of the others
+# takes one part of the change out and passes only if its test fails at the
+# assertion for it, the code having compiled.
+on:
+  push:
+    branches: [vel-84-additions-proof]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  checks:
+    name: format and clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p vellev-storage --all-targets --locked -- -D warnings
+
+  proof:
+    name: ${{ matrix.change }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - change: nothing
+            test: ""
+            says: ""
+          - change: stops-not-counted
+            test: a_repair_stopped_again_and_again_waits_longer_each_time
+            says: "within(waits[1], 120)"
+          - change: left-by-key-only
+            test: a_segment_set_aside_for_a_newer_file_is_looked_at_again_once_its_entry_names_another
+            says: "the segment is looked at again"
+          - change: not-kept
+            test: a_clean_leaves_the_index_file_a_repair_has_uploaded_and_not_yet_committed
+            says: "the clean deleted the file the repair uploaded"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: python3 -I proof/mutate.py ${{ matrix.change }}
+      - run: git diff
+      - name: All of restore_shipped.rs, nothing taken out
+        if: matrix.change == 'nothing'
+        run: cargo test --locked -p vellev-storage --test restore_shipped 2>&1 | tee proof.log
+      - name: The test, with the part taken out
+        if: matrix.change != 'nothing'
+        run: |
+          set +e
+          cargo test --locked -p vellev-storage --test restore_shipped -- --exact \
+            "$TEST" 2>&1 | tee proof.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -eq 0 ]; then echo "the test passed without the part"; exit 1; fi
+          grep -q "Finished" proof.log || { echo "it did not compile"; exit 1; }
+          grep -q "panicked at" proof.log || { echo "no test panicked"; exit 1; }
+          grep -qF -- "$SAYS" proof.log || { echo "it failed, but not at: $SAYS"; exit 1; }
+          echo "failed at: $SAYS"
+        env:
+          TEST: ${{ matrix.test }}
+          SAYS: ${{ matrix.says }}
+      - name: Three new tests, and the whole file, must pass
+        if: matrix.change == 'nothing'
+        run: |
+          for t in a_repair_stopped_again_and_again_waits_longer_each_time \
+            a_segment_set_aside_for_a_newer_file_is_looked_at_again_once_its_entry_names_another \
+            a_clean_leaves_the_index_file_a_repair_has_uploaded_and_not_yet_committed; do
+            grep -q "test $t ... ok" proof.log || { echo "not run or not passed: $t"; exit 1; }
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-${{ matrix.change }}
+          path: proof.log
