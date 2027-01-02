@@ -306,7 +306,9 @@ fn unsized_body(bytes: Vec<u8>) -> reqwest::Body {
 
 /// A list of `bytes` in all, padded with the space JSON allows.
 fn listing(bytes: usize) -> Vec<u8> {
-    format!("{:<bytes$}", r#"{"limit":1}"#).into_bytes()
+    let mut listing = br#"{"limit":1}"#.to_vec();
+    listing.resize(bytes, b' ');
+    listing
 }
 
 /// The status line of the answer to a request to `path` with a key of no
