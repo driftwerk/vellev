@@ -85,6 +85,11 @@ impl Cluster {
     }
 
     fn node(&self) -> Node {
+        self.node_keeping(Duration::from_secs(35 * 24 * 60 * 60))
+    }
+
+    /// A node that keeps the backups it takes for `kept`.
+    fn node_keeping(&self, kept: Duration) -> Node {
         Node::new(
             self.coordinator.clone(),
             self.primary.clone(),
@@ -93,6 +98,7 @@ impl Cluster {
                 warm: None,
                 backups: Some(self.backups.clone()),
                 backups_scheduled: false,
+                backups_kept: kept,
                 clock: self.clock.clone(),
                 flush_rows: 1_000_000,
                 ..Settings::new(NodeId::generate("node"))
@@ -234,4 +240,32 @@ async fn a_named_backup_of_a_tenant_with_nothing_committed_is_refused_as_empty()
         .await;
     assert!(matches!(refused, Err(NodeError::Empty(_))), "{refused:?}");
     assert!(backups(&node).await.is_empty());
+}
+
+/// A backup that pruning has removed no longer answers its name: the name
+/// makes a new backup.
+#[tokio::test]
+async fn a_backup_pruned_no_longer_answers_its_name() {
+    let cluster = Cluster::new();
+    let node = cluster.node_keeping(Duration::from_secs(60));
+    node.create_tenant(&acme()).await.unwrap();
+    let tenant = node.tenant(&acme()).await.unwrap();
+    tenant.write(vec![schema(), note(1)]).await.unwrap();
+    let name = RequestId::generate();
+    let first = node
+        .back_up_as(&acme(), Choices::new(), name)
+        .await
+        .unwrap();
+
+    // Past what is kept, a newer backup is the one pruning keeps.
+    cluster.clock.advance(Duration::from_secs(10 * 60));
+    node.back_up(&acme()).await.unwrap();
+    let kept = backups(&node).await;
+    assert!(kept.iter().all(|backup| backup.id != first.id), "{kept:?}");
+
+    let again = node
+        .back_up_as(&acme(), Choices::new(), name)
+        .await
+        .unwrap();
+    assert_ne!(again.id, first.id, "the name makes a new backup");
 }

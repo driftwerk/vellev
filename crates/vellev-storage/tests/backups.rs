@@ -4065,3 +4065,30 @@ async fn looking_for_a_name_reads_only_the_records_of_the_last_day() {
     let read = reads.gets.load(Ordering::SeqCst) - before;
     assert_eq!(read, 2, "the backup just taken and the one an hour ago");
 }
+
+/// A backup still being copied has only its pending record, and answers to
+/// no name: the backup is not made until its complete record is written.
+#[tokio::test]
+async fn a_backup_not_yet_complete_does_not_answer_to_its_name() {
+    let cluster = Cluster::new().await;
+    let backups = Backups::new(memory());
+    written(&cluster).await;
+    let owner = owner(&cluster).await;
+    let id = vellev_core::RequestId::generate();
+    let copied = backups
+        .copy_named(
+            &cluster.blobs,
+            cluster.coordinator.as_ref(),
+            &owner,
+            std::slice::from_ref(&cluster.key),
+            &Choices::new(),
+            Some(Named::of(id, &Choices::new())),
+            &Claimed(true),
+        )
+        .await
+        .unwrap()
+        .expect("copied");
+    assert_eq!(backups.requested(&owner, id).await.unwrap(), None);
+    let made = backups.complete(copied, &Claimed(true)).await.unwrap();
+    assert_eq!(backups.requested(&owner, id).await.unwrap(), Some(made));
+}
