@@ -84,15 +84,17 @@ can stay above 0 for an hour or more after a node restarts, and for as long
 as there is no room for a merge.
 
 A restore from the shipped history to a moment is now refused where the
-commit it falls on, or may fall on, is missing from the backup (DW-668).
-Before, an older state could be restored without a word. A restore to a
+commit it falls on, or may fall on, is missing from the backup, except as
+the limits below say (DW-668). Before, an older state could be restored without a word. A restore to a
 position that rests on a missing log was refused before too, as missing or
 damaged, and is now told the same way.
 
-What the refusal says depends on what is gone. If one of the nearest 32
-links below what is missing is a log, the file was lost, and the store's
+What the refusal says depends on what is gone. A checkpoint's frame or file
+that is gone is always told as lost. For a missing link or log: if one of
+the nearest 32 links below it is a log, the file was lost, and the store's
 error names it. If not, the history may have been cleared or lost, and the
-refusal says so. Through the API and the command line these come out
+refusal says so. Nothing in vellev clears old logs yet, so today this means
+they were lost, unless something outside vellev removed them. Through the API and the command line these come out
 differently: "cleared or lost" is a 404 with that reason in its message,
 but a lost link, log or checkpoint file is a 500 with a general message
 ("the node failed to serve the request"), and the key is only in the node's
@@ -105,13 +107,15 @@ declares a gap over it, and as "not covered" inside a break, not with the
 above.
 
 A position can be in the backup and still be refused, if what it rests on is
-not: ask for the latest, or for a later position whose checkpoint replays
-nothing that is missing. A later position can be refused too: where its
-checkpoint replays a missing log, and where it rests on a base whose declared
-gap names a log that is missing or committed and lost.
+not: ask for the latest, or for a later position where its checkpoint, what
+that replays, and every log up to the position are there. A later position
+can be refused too, where its checkpoint replays a missing log, or if it
+rests on the checkpoint made when the tenant was put back after a loss, and
+the last log shipped before the loss is now missing, or the restore would
+need the lost commits.
 
 Limits:
-- If the newest link is lost or was never shipped, a moment after its
+- If the newest link is lost or was never shipped, a moment at or after its
   commit is still answered with the commit before it, without a word: there
   is no link above to say what came before.
 - A missing commit with the very same time as the link below it can't be
@@ -126,12 +130,11 @@ Limits:
   the shared history. A moment before the oldest link may be refused without
   a position named, and a base link that cannot be read fails a restore by
   moment from before the break.
-- A moment exactly at a commit that is there is answered as before, unless
-  the checkpoint there replays a log that is gone: that is refused as
-  cleared or lost (404), or, where a log lies among the nearest 32 links
-  below, as lost, with the store's own error (500). It is also refused, with
-  the store's own error, where the link or the checkpoint's file met first
-  cannot be read.
+- A moment exactly at a commit that is there is answered with that commit if
+  everything its restore rests on is there. If something is missing, it is
+  refused as above: "cleared or lost" (404), or lost, with the store's own
+  error (500). It also fails with the store's own error where a link or
+  checkpoint file it needs cannot be read.
 
 When a node that is stopping refuses a write sent on to it, the node that
 sent it on waits up to 10 seconds for the tenant to be let go, then sends

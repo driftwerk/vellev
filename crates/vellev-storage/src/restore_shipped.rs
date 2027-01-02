@@ -60,8 +60,8 @@
 //! time is answered with the link below; only 32 links are read, so a
 //! log further below a hole than that is not found, and the hole is told as
 //! cleared or lost; and where the newest link is itself gone, no link above
-//! says what came before it, so a moment after the newest link there is is
-//! answered with it.
+//! says what came before it, so a moment after the newest link still there
+//! is answered with that link.
 //!
 //! `Latest` is the newest position whose history is unbroken, which is the
 //! newest shipped if all is there, and otherwise the last that is: the
