@@ -449,7 +449,7 @@ impl Counted {
         labelled(
             encoder,
             "cgroup_memory_stat_bytes",
-            "The node's cgroup's anonymous and file-backed memory, as memory.stat says",
+            "The node's cgroup's anonymous and file-backed memory, and how much of the file-backed is still to be written to disk (file_dirty), as memory.stat says",
             "kind",
             memory
                 .stat
