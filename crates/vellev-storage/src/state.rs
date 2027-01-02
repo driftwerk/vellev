@@ -1974,6 +1974,10 @@ pub struct State {
     /// Where the live row of each key lies, in key order: a collection's
     /// live rows are a range of it, by id, which is how they are paged.
     live: BTreeMap<RowKey, Location>,
+    /// How many `live` entries a flush has visited to renumber the rows it
+    /// keeps: a test's count of the work done under the write lock.
+    #[cfg(test)]
+    flush_visits: usize,
     corpora: HashMap<CollectionId, Corpus>,
     /// The logs applied since the last checkpoint, oldest first: what is
     /// in the memtable and in no segment.
@@ -4635,6 +4639,10 @@ impl State {
             *indexes = made;
             *applied = counted;
             for location in self.live.values_mut() {
+                #[cfg(test)]
+                {
+                    self.flush_visits += 1;
+                }
                 if let Location::Memtable(row) = location {
                     *row -= held;
                 }
@@ -4672,6 +4680,10 @@ impl State {
             index.vectors = coded(rows, *collection, schema.distance);
         }
         for location in self.live.values_mut() {
+            #[cfg(test)]
+            {
+                self.flush_visits += 1;
+            }
             if let Location::Memtable(row) = location {
                 *row -= held;
             }
@@ -7125,6 +7137,12 @@ mod tests {
 
         /// Flush, `ops` committed as the segment is built.
         fn flush_while(&mut self, ops: Vec<Op>) {
+            self.flush_as(ops, false);
+        }
+
+        /// [`Self::flush_while`], with the memtable to be kept made before
+        /// the flush is adopted where `made_before`.
+        fn flush_as(&mut self, ops: Vec<Op>, made_before: bool) {
             let Some(mut snapshot) = self.state.snapshot() else {
                 return;
             };
@@ -7142,13 +7160,14 @@ mod tests {
             if !ops.is_empty() {
                 self.commit(ops);
             }
+            let kept = made_before.then(|| self.state.kept(&snapshot));
             let position = self.state.position().next().unwrap();
             self.state.flushed(
                 &format!("manifest-{}", position.0),
                 position,
                 snapshot,
                 fit,
-                None,
+                kept,
             );
         }
 
@@ -7811,6 +7830,89 @@ mod tests {
                     }
                 }
                 proptest::prop_assert!(built.state.dead_rows_agree());
+            }
+        }
+    }
+
+    /// Whether every `live` entry leads to a row that is not dead and has
+    /// its key, and there are as many entries as rows not dead.
+    fn live_leads_to_its_rows(state: &State) -> bool {
+        let led = state.live.iter().all(|(key, location)| {
+            let (row, dead) = match *location {
+                Location::Memtable(row) => (
+                    state.memtable.rows.get(row),
+                    state.memtable.dead.get(row) != Some(&false),
+                ),
+                Location::Segment(segment, row) => {
+                    let segment = &state.segments[segment];
+                    (segment.file.rows.get(row), segment.dead.is_dead(row))
+                }
+            };
+            !dead && row.is_some_and(|row| (row.collection, row.object.id) == *key)
+        });
+        let in_memory = state.memtable.dead.iter().filter(|dead| !**dead).count();
+        let in_segments: usize = state
+            .segments
+            .iter()
+            .map(|segment| segment.dead.rows() - segment.dead.count())
+            .sum();
+        led && state.live.len() == in_memory + in_segments
+    }
+
+    /// DW-694 §2.9: a flush holds the state's write lock for the rows it
+    /// keeps in memory, those written beside it, however many the tenant
+    /// has.
+    #[test]
+    fn a_flush_visits_only_the_rows_it_keeps() {
+        let rows = |ids: std::ops::Range<u128>| -> Vec<Op> {
+            ids.map(|id| upsert(0, id, id as i64)).collect()
+        };
+        for made_before in [false, true] {
+            let mut built = Built::new(&["notes"]);
+            built.commit(rows(0..20_000));
+            built.flush();
+            built.commit(rows(20_000..20_010));
+            built.state.flush_visits = 0;
+            built.flush_as(rows(30_000..30_003), made_before);
+            let visits = built.state.flush_visits;
+            assert!(
+                visits <= 3,
+                "{visits} entries visited, made before: {made_before}"
+            );
+            assert_eq!(built.state.live.len(), 20_013);
+            assert!(live_leads_to_its_rows(&built.state));
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+        /// The live map leads to the right rows after any run of writes,
+        /// deletes, merges and flushes, with rows written beside a flush and
+        /// without, the memtable they leave made beforehand or not.
+        #[test]
+        fn the_live_map_leads_to_its_rows_after_anything(
+            steps in proptest::collection::vec(
+                (0u8..6, 0u128..40, proptest::collection::vec((0u8..2, 0u128..40), 0..6)),
+                1..80,
+            ),
+        ) {
+            let mut built = Built::new(&["notes"]);
+            for (step, id, beside) in steps {
+                let beside = beside.into_iter().map(|(what, id)| match what {
+                    0 => delete(0, id),
+                    _ => upsert(0, id, id as i64),
+                });
+                match step {
+                    0 => built.commit(vec![upsert(0, id, id as i64)]),
+                    1 => built.commit(vec![delete(0, id)]),
+                    2 => built.commit(vec![without_vector(0, id)]),
+                    3 => built.flush_as(beside.collect(), false),
+                    4 => built.flush_as(beside.collect(), true),
+                    _ => {
+                        built.merge();
+                    }
+                }
+                proptest::prop_assert!(live_leads_to_its_rows(&built.state));
             }
         }
     }
