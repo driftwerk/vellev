@@ -3108,6 +3108,11 @@ async fn flushed_while_writing(
     for object in during {
         write_note(cluster, writer, object).await;
     }
+    // The checkpoint is committed as the flush ends, and the coordinator takes
+    // the time of a commit as it is made: without this it would share the time
+    // of the last commit it replays, and a moment at that commit would be
+    // rightly answered with the checkpoint.
+    cluster.clock.advance(Duration::from_secs(10));
     paused.release.notify_one();
     flushing.await.unwrap().unwrap()
 }
@@ -3492,6 +3497,35 @@ async fn a_kept_checkpoint_that_replays_cleared_logs_is_refused_by_position_as_c
         .await
         .unwrap();
     assert_eq!(restored_of(&empty, &TEN).await, notes_to(NOTES_B[3], &TEN));
+}
+
+/// Two commits of one time: a moment at that time is answered with the later,
+/// the last commit at or before it. The coordinator takes a commit's time as
+/// it is made, and the shipper refuses only a time that goes back.
+#[tokio::test]
+async fn a_moment_at_the_time_two_commits_share_is_answered_with_the_later() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer
+        .commit(vec![create("notes"), upsert("notes", 1, 1)])
+        .await
+        .unwrap();
+    assert_eq!(checkpoint(&cluster, &writer).await, LogPosition(2));
+    write_note(&cluster, &writer, 2).await;
+    // No time passes: 3 and 4 are committed at one time.
+    writer.commit(vec![upsert("notes", 3, 3)]).await.unwrap();
+    write_note(&cluster, &writer, 4).await;
+    assert_eq!(checkpoint(&cluster, &writer).await, LogPosition(6));
+    let backup = a_backup();
+    let timeline = shipped_from(&cluster, &backup, 2).await;
+    let at = commit_times(&backup, &timeline, 2..=6).await;
+    assert_eq!(at[&3], at[&4], "two commits of one time");
+    assert!(at[&4] < at[&5], "and a later one of another");
+    let later = assemble(&backup, &timeline, Point::At(at[&3]))
+        .await
+        .unwrap();
+    assert_eq!(later.position, LogPosition(4));
+    assert_eq!(restored_of(&later, &NINE).await, notes_to(3, &NINE));
 }
 
 /// 4. Inside what the oldest whole checkpoint replays (17.12 B). The
