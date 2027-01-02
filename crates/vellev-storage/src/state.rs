@@ -12,7 +12,7 @@ use vellev_index::clustered::{ClusteredIndex, Unfit};
 use vellev_index::filter::{Filter, Predicate, RowIndex, RowValues};
 use vellev_index::text::{
     dictionary_bytes, last_grown_at, table_bytes, FieldShape, TextIndex, Tokenized, Vocabulary,
-    VOCABULARY_OFF,
+    SCALES, VOCABULARY_OFF,
 };
 use vellev_index::vector::{BinaryIndex, Coded, Skipped, Ties, VectorIndex};
 
@@ -1453,8 +1453,9 @@ struct RunField {
     /// different tokens a merge of them can have, a sketch taking nothing
     /// away for the rows that die.
     live_holders: f64,
-    /// Their live rows' postings.
-    postings: f64,
+    /// Their live rows' postings, as [`FieldShape::postings`] tells them for
+    /// each size of merged field.
+    postings: [f64; SCALES],
     vocabulary: Vocabulary,
 }
 
@@ -1469,9 +1470,18 @@ impl RunField {
         self.tokens += shape.tokens;
         self.token_bytes += shape.token_bytes;
         self.live_holders += shape.holders as f64 * live;
-        let of_rows = (shape.rows.len() * ROW_AND_LENGTH).min(shape.postings);
-        self.postings += of_rows as f64 * rows + (shape.postings - of_rows) as f64 * live;
+        for (postings, &of_shape) in self.postings.iter_mut().zip(&shape.postings) {
+            let of_rows = (shape.rows.len() * ROW_AND_LENGTH).min(of_shape);
+            *postings += of_rows as f64 * rows + (of_shape - of_rows) as f64 * live;
+        }
         self.vocabulary.union(&shape.vocabulary);
+    }
+
+    /// Its postings, as those of the field its segments make together: as
+    /// many times as large as each as there are segments.
+    fn postings(&self) -> f64 {
+        let scale = (self.segments.max(1) as f64).log2().round() as usize;
+        self.postings[scale.min(SCALES - 1)]
     }
 
     /// How many different tokens the run holds: one segment's own count, or
@@ -1543,7 +1553,7 @@ fn chunked(rows: impl Iterator<Item = (f64, f64)>) -> Vec<(f64, f64)> {
 /// it doubles, which is the crest of text of few repeats.
 fn indexing_crest(chunks: &[(f64, f64)], fields: &[RunField], besides: f64) -> f64 {
     let dictionary: f64 = fields.iter().map(RunField::dictionary).sum();
-    let postings: f64 = fields.iter().map(|field| field.postings).sum();
+    let postings: f64 = fields.iter().map(RunField::postings).sum();
     let rows: f64 = chunks.iter().map(|(rows, _)| rows).sum();
     let tokens: f64 = chunks.iter().map(|(_, tokens)| tokens).sum();
     let share = |rows_up_to: f64, tokens_up_to: f64| match tokens > 0.0 {
@@ -4271,15 +4281,13 @@ impl State {
             let rows = index.rows.rows().len() as f64 * share;
             besides += index.rows.running_bytes() as f64 * share;
             for tally in index.text.tallies() {
-                let postings = (tally.holders * 2 * std::mem::size_of::<u32>()) as f64;
-                let of_rows = (tally.rows * ROW_AND_LENGTH) as f64;
                 fields.push(RunField {
                     segments: 1,
                     most_tokens: tally.tokens,
                     tokens: tally.tokens,
                     token_bytes: tally.token_bytes,
                     live_holders: tally.holders as f64 * share,
-                    postings: (postings + of_rows) * share,
+                    postings: [tally.postings as f64 * share; SCALES],
                     vocabulary: Vocabulary::default(),
                 });
             }
@@ -4302,7 +4310,7 @@ impl State {
         }
         let text: f64 = fields
             .iter()
-            .map(|field| field.dictionary() + field.postings)
+            .map(|field| field.dictionary() + field.postings())
             .sum();
         reckoning.indexed = besides + text;
         // Each block's tokens go by the share of its rows taken.
@@ -4431,7 +4439,7 @@ impl State {
         let fields: Vec<RunField> = fields.into_values().collect();
         let text: f64 = fields
             .iter()
-            .map(|field| field.dictionary() + field.postings)
+            .map(|field| field.dictionary() + field.postings())
             .sum();
         reckoning.indexed = besides + text;
         reckoning.indexing = indexing_crest(&chunked(tokens.into_iter()), &fields, besides);

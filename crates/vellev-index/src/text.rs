@@ -148,9 +148,11 @@ pub struct FieldShape {
     /// How many times each is held, all told: at most this many different
     /// ones are left of it when rows die.
     pub holders: usize,
-    /// What it holds past [`dictionary_bytes`]: postings past their least,
-    /// and its rows and lengths.
-    pub postings: usize,
+    /// What it holds past [`dictionary_bytes`], its postings past their
+    /// least and its rows and lengths, as a part of a merged field 1, 2, 4
+    /// and on times as large: each token held that many times as often, its
+    /// room and its least shared among them.
+    pub postings: [usize; SCALES],
     /// The sketch of its tokens.
     pub vocabulary: Vocabulary,
     /// The rows that have it, ascending, and how many of its
@@ -169,9 +171,28 @@ impl FieldShape {
     }
 }
 
-/// The least a token's postings hold: a vector's first allocation is of
-/// four entries.
-const LEAST_POSTINGS: usize = 2 * 4 * std::mem::size_of::<u32>() + 4 * std::mem::size_of::<Block>();
+/// How many sizes of merged field [`FieldShape::postings`] is told for, each
+/// twice the one before.
+pub const SCALES: usize = 4;
+
+/// The room a vector grown an entry at a time has for `len` entries of at
+/// most a kilobyte: its first allocation is of four, and it doubles.
+const fn grown(len: usize) -> usize {
+    match len {
+        0 => 0,
+        1..=4 => 4,
+        _ => len.next_power_of_two(),
+    }
+}
+
+/// What the postings of a token held `holders` times have allocated.
+const fn room(holders: usize) -> usize {
+    grown(holders) * 2 * std::mem::size_of::<u32>()
+        + grown(holders.div_ceil(BLOCK)) * std::mem::size_of::<Block>()
+}
+
+/// The least a token's postings hold.
+const LEAST_POSTINGS: usize = room(1);
 
 /// A slot of a field's map of tokens, and its control byte.
 const SLOT: usize = std::mem::size_of::<(String, Postings)>() + 1;
@@ -340,6 +361,8 @@ pub struct Field {
     token_bytes: usize,
     holders: usize,
     tokenized_bytes: usize,
+    /// What their postings have allocated, [`room`] by token.
+    room: usize,
 }
 
 /// What one property's text comes to, as [`TextIndex::tallies`] counts it.
@@ -355,6 +378,9 @@ pub struct Tally {
     /// counts them.
     pub holders: usize,
     pub tokenized_bytes: usize,
+    /// What it holds past [`dictionary_bytes`]: its postings' room past
+    /// their least, and its rows' and lengths'.
+    pub postings: usize,
 }
 
 impl Field {
@@ -456,7 +482,8 @@ impl TextIndex {
                 tokens: field.postings.len(),
                 ..FieldShape::default()
             };
-            let mut postings = field.rows.capacity() * 4 + field.lengths.capacity() * 4;
+            let of_rows = (field.rows.capacity() + field.lengths.capacity()) * 4;
+            shape.postings = [of_rows; SCALES];
             shape.rows = field.rows.clone();
             shape.per_row = vec![0u32; field.rows.len()];
             shape.row_bytes = vec![0u32; field.rows.len()];
@@ -473,11 +500,10 @@ impl TextIndex {
                         *bytes = bytes.saturating_add(token);
                     }
                 }
-                postings += of.holders.capacity() * 4
-                    + of.frequencies.capacity() * 4
-                    + of.blocks.capacity() * std::mem::size_of::<Block>();
+                for (scale, postings) in shape.postings.iter_mut().enumerate() {
+                    *postings += (room(of.holders.len() << scale) - LEAST_POSTINGS) >> scale;
+                }
             }
-            shape.postings = postings.saturating_sub(shape.tokens * LEAST_POSTINGS);
             for (row, bytes) in field.rows.iter().zip(&shape.row_bytes) {
                 if let Some(tokens) = tokens.get_mut(*row as usize / every) {
                     *tokens += *bytes as usize;
@@ -549,6 +575,8 @@ impl TextIndex {
                 }
                 field.holders += 1;
                 field.tokenized_bytes += std::mem::size_of::<(String, u32)>() + bytes;
+                let held = postings.holders.len();
+                field.room += room(held + 1) - room(held);
                 postings.push(holder, frequency, length);
             }
         }
@@ -568,6 +596,8 @@ impl TextIndex {
             token_bytes: field.token_bytes,
             holders: field.holders,
             tokenized_bytes: field.tokenized_bytes,
+            postings: field.room - field.postings.len() * LEAST_POSTINGS
+                + 2 * grown(field.rows.len()) * std::mem::size_of::<u32>(),
         })
     }
 
