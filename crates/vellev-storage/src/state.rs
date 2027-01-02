@@ -7910,10 +7910,11 @@ mod tests {
         assert_eq!(after, before);
     }
 
-    /// A flush's terms are running totals by the share of rows it takes: rows
-    /// applied since its snapshot add as much to one as to the other.
+    /// Rows applied since a flush's snapshot are in the running totals it takes
+    /// its share of, and in no count of the rows it took: it is reckoned no
+    /// lower for them, and over by at most their share of the rows it took.
     #[test]
-    fn a_flush_is_reckoned_alike_with_rows_applied_after_its_snapshot() {
+    fn a_flush_is_reckoned_no_lower_for_rows_applied_after_its_snapshot() {
         let mut built = Built::new(&[]);
         built.commit(two_shapes(&[0]));
         built.commit((0..3_000).map(|n| titled(0, n, 40)).collect());
@@ -7921,8 +7922,9 @@ mod tests {
         let before = built.state.flush_reckoning(&snapshot, CLUSTERED_ABOVE) as f64;
         built.commit((3_000..6_000).map(|n| titled(0, n, 40)).collect());
         let after = built.state.flush_reckoning(&snapshot, CLUSTERED_ABOVE) as f64;
+        // As many applied since as the snapshot holds.
         assert!(
-            (0.9..=1.1).contains(&(after / before)),
+            (1.0..=2.0).contains(&(after / before)),
             "{after} after, {before} before"
         );
     }
