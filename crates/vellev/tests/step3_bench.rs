@@ -3082,6 +3082,29 @@ mod reported_from_what_was_read {
         }
     }
 
+    /// Each keep is reported with its tenant, when it was, and the phases of
+    /// its own tenant's merges that ended or ran across it.
+    #[test]
+    fn a_keep_is_reported_with_the_merge_phases_of_its_tenant_across_it() {
+        let mut soak = a_soak();
+        let keep = event(&soak, Timed::Kept(KeptFor::Held), 60, 14);
+        let across = event(&soak, Timed::Merge(MergePhase::Build), 50, 30);
+        let before = event(&soak, Timed::Merge(MergePhase::Gather), 0, 5);
+        let mut of_another = event(&soak, Timed::Merge(MergePhase::Upload), 62, 2);
+        of_another.partition = "t1/0".into();
+        soak.events = vec![keep, across, before, of_another];
+        let report = report_of(soak);
+        assert_eq!(
+            report["kept_spells"],
+            json!([{
+                "partition": "t0/0", "why": KeptFor::Held.name(),
+                "from_s": 60.0, "to_s": 74.0,
+                "merge_phases_across": ["Build"],
+            }]),
+            "{report}"
+        );
+    }
+
     /// The figures set against the marks are those read at the soak's start
     /// and end: what settling adds is none of it.
     #[test]
@@ -3154,6 +3177,7 @@ mod reported_from_what_was_read {
             "loading",
             "flush_build_bytes",
             "abandoned",
+            "tenants",
         ] {
             assert!(sample.get(field).is_some(), "no {field}: {sample}");
         }
