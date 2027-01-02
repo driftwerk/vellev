@@ -279,6 +279,66 @@ each, and a tenant's backup claim keeps two nodes from backing it up at
 once, as before; a backup not made before the next is due is not made again
 beside it.
 
+## A backup asked for twice
+
+`POST /v1/tenants/{tenant}/backups` takes the request name every write and
+restore takes, `x-vellev-request`, a UUID. The backup made under a name
+keeps the name in its own record, in the backup store, and answers it for a
+day after it was taken:
+
+- **Asked again after the first finished:** the same backup is answered
+  (`201`, same id and position); nothing is copied or pruned, and the
+  schedule's last backup time does not move.
+- **Asked again while the first is still being made** (or its tenant's
+  backups are being pruned, or a scheduled pass has the claim, and no backup
+  carries the name yet): `503`, code `unavailable`, `Retry-After: 5`, saying
+  to ask again under the same request. A name whose backup is complete is
+  answered `201` even while another holds the claim. It is not a `409`: a client takes a conflict as final and would ask under another name,
+  making a second backup. It counts in no backup metric (a claim not taken
+  is not a failure), but it is a `5xx` of the route.
+- **The same name with other settings** (another `collections` choice):
+  `422`, and nothing is made. A name stands for what was asked, not for what
+  came of it.
+- **The first failed:** no record, so the name is free and the ask makes the
+  backup.
+- **After a day, or once pruning has removed the backup:** the name is free
+  and the ask makes a new backup.
+- **With no name:** as before: a backup each time, and `409` while another
+  is made.
+
+The client crate names every backup: `Tenant::back_up` and
+`back_up_choosing` generate a name for the call and send it on every try, and
+ask again, for up to `Options::backup_wait` (an hour by default; it does not
+use up the request's tries), while the node says to ask again. **What changes
+for a caller of `back_up`, and for `vellev backup take`:** a backup asked for
+while another is made no longer fails at once with a conflict; it waits for
+the first, up to an hour, and a try sent again after its answer was lost
+returns the backup the first made. A caller that wants a backup to go on
+being asked for across calls, or a restart of its process, keeps a name of its
+own and uses `back_up_as` or `back_up_choosing_as`. One that wants the old
+answer sends the request itself with no name. `vellev backup take` prints
+nothing while it waits, and gives up after an hour or so with the last
+refusal; only a refusal that names the request's own name is waited out that
+way, so a node that is unavailable for another reason ends the command as
+it did, after a few tries.
+
+Looking for a name lists the tenant's backup records and reads those of the
+last day, each time it is asked, before the claim and again under it: a
+client waiting out a backup adds one such look every five seconds.
+
+During a rolling deploy a repeat that reaches a node of the release before
+makes another backup, as it did: that node ignores the name. Ask for no
+backup under a name while one runs, or accept the second.
+
+**Before deploying, check the rules on the `5xx` share of requests.** A client
+waiting out a backup sends a try about every five seconds, and each is a `503`
+that the node counts in the route's `5xx` class (`vellev_http_requests_total`
+with `status="5xx"`), where before it was a single `409`. The backup alerts
+here stand on `vellev_backups_overdue` and
+`vellev_backup_failures_total` and are not affected. An alert on the `5xx`
+share of all requests, or of this route, may see a long backup; read it
+before the release and exempt or re-scope it if it would.
+
 ## Alerting on continuous backup (DW-668)
 
 With `VELLEV_BACKUP_SHIPPING=true` (off unless set; needs
@@ -717,7 +777,10 @@ Three clocks matter, and nothing checks that they agree:
 - **The object store** dates every file as it is written.
 - **Each node's clock** decides, at clean-up, how old a file is: a file is
   old once the store's date for it is more than the window and the grace
-  behind the node's clock.
+  behind the node's clock. A restore without opening that cannot read every
+  commit also gives out collection ids from it: they are not used again only
+  if that node's clock is not behind the clock that gave out the last such
+  ids by more than the time between.
 
 What can go wrong, each in one direction only:
 
@@ -776,6 +839,28 @@ uncovered: the database was restored once more. Nothing is shipped from there.
 Step 1 is for it too: what was shipped past that break may still be there to
 take back.
 
+It reads `lost: the link at position N` or `lost: no commit at position N`
+where a checkpoint was next after a position the run says is shipped, and that
+position is not this database's commit: the database was restored to an
+earlier time and written on from there while a shipper noted what it shipped
+of the lost history (the first: the database has another commit there), or its
+history skipped the position, or its row was forgotten by a node of a release
+before DW-1350, which kept rows only from the commit after what a run
+shipped (the second). Nothing is linked on it. Step 2 is for it: it tells where
+the histories parted from the commit rows, and is refused, as `trimmed`, where
+those rows are forgotten already. A node of an earlier release
+forgets the row at the last commit a run shipped only when a later commit is
+itself older than the restore window (`VELLEV_RESTORE_WINDOW_SECS`, 14 days
+by default) and that commit is still the last shipped: the run is behind by
+more than a whole window. An idle tenant that is caught up keeps its row. Such
+a run, with nothing wrong with it, stalls so at its next checkpoint, and
+nothing clears it but this step, which refuses it as `trimmed` when the rows
+below are gone too: it cannot be started again, so take ordinary backups and
+tell the maintainers. Continuous backup is off by default; while a node of an
+earlier release still runs `forget_history` beside nodes of this one, that
+state can be made. Asking again is answered `ask again` only where a commit
+row appeared at a position a `lost: no commit` stall says has none.
+
 It can also read `the commit at position N names no head of it made on the
 commit before`: a shipper caught by the database restore noted as shipped a
 position of the lost history, and new writes then passed it. The step
@@ -792,9 +877,11 @@ are forgotten below the run's base, and step 2 tells where the histories
 parted from those rows. Rows from the base up are kept, so a shipped commit
 both histories share at or above the base is still found. If the last one
 they share is below the base, step 2 is refused for good once its row is
-gone. A run that has shipped keeps no older row up to the last one it
-shipped, and is then started again only if what it shipped settles it (see
-"If the step is refused").
+gone. A run that has shipped keeps rows from the last commit it shipped up
+(that row too: a release before DW-1350 kept them from the one after), and
+none below, so that a checkpoint is not linked on a link of a history the
+database has left; it is then started again only if what it shipped settles
+it, or the rows below are kept (see "If the step is refused").
 
 1. **First, take back what you want of the history the database lost.**
    `vellev backup restore --shipped-latest`, while the run is still stalled,
@@ -910,10 +997,12 @@ link, break or log is answered so.
 
 **These are permanent:** asking again is answered the same.
 
-- the run is stalled for another reason than `T8:`, `fork:` or `break:`, the
-  `names no head of it` one among them;
-- the link and the commit at a fork name one head (damage), or the run
-  stalled at or below a position it says is shipped;
+- the run is stalled for another reason than `T8:`, `fork:`, `break:` or
+  `lost:`, the `names no head of it` one among them;
+- the link and the commit at a fork, or at a `lost:` position, do not name two
+  heads (damage), or a fork stalled at or below a position the run says is
+  shipped (a `lost:` stall is not refused for that: what is shipped is what
+  is wrong there);
 - no link is shipped, or the link at what is shipped is missing or damaged;
 - the commit rows needed are trimmed and what was shipped does not settle it:
   nothing is said to be shipped, the commit after it is a checkpoint, or that
@@ -934,6 +1023,100 @@ tenant yet:
 
 **Before shipped history is ever cleared by retention, retention must be
 checked against breaks:** nothing is to switch it on until then.
+
+## A tenant that keeps panicking
+
+A node that has panicked on a tenant twice or more, opening it, committing to
+it or in its flush or maintenance task, waits before it opens it again: 5
+seconds after the second panic, twice as long after each one more, and 5
+minutes at most. The count lasts until 30 minutes after the last panic,
+through openings that succeed, so a tenant that panics every 20 minutes waits
+longer each time. Meanwhile a write there is answered `503`, code
+`unavailable`, with `Retry-After`, or sent on if another node has taken the
+tenant; reads are answered from a read copy.
+
+`vellev_tenants_waiting_to_reopen` is how many tenants the node waits for now.
+The log names them: `a tenant's open panicked`, `a tenant's commit panicked;
+the tenant is given up` and `a tenant's task panicked; the tenant is given up`
+are errors that carry `tenant`, `panics`, the count, and `wait`, the wait that
+count brings (0 after the first). The panic itself is on stderr, just before.
+
+Above 0, find the panic in the log and see whether it began with a release. If
+it did, roll back. If it is one tenant's, its data is the suspect. A restore
+is let through while the tenant waits, and ends the wait if it succeeds, but
+it opens the tenant first. So it helps where a flush, maintenance or a commit
+panics: restore the tenant to before the trouble.
+
+Where opening panics, in this order:
+
+1. If it began with a release, roll back. Nothing is lost.
+2. Otherwise send the maintainers the panic's message: a release that reads
+   the log loses nothing either.
+3. Only where the tenant must be back before a fix, restore it without
+   opening it (below), knowing what that sets aside.
+
+Tell the maintainers the panic's message whatever the case.
+
+### Restoring without opening the tenant
+
+For a tenant whose log cannot be replayed, on a node with a backup store:
+
+    vellev backup restore --without-opening --shipped-position <n>
+
+or with `--backup <id>`, `--shipped-at` or `--shipped-latest`. Pick a point
+**before** the commit at fault: what is restored is loaded, and one that
+holds that commit fails as opening did. `--shipped-latest` usually holds it.
+Over the API it is `{"without_opening": {"from": {"backup": "..."}}}` or
+`{"without_opening": {"from": {"shipped": "latest"}}}` on
+`POST /v1/tenants/{tenant}/restore`, an admin's call like any restore.
+
+Everything committed after what is restored is **set aside**: every write
+acknowledged since leaves the tenant, sound ones with the one at fault. So
+the first try is refused as a conflict that names the positions, and changes
+nothing. Ask again with `--accepting <first> <last>` (`"accepting":
+{"first": n, "last": m}`). If more has been committed meanwhile, it is
+refused again with the new positions. A point from which nothing was
+committed since needs no `accepting`.
+
+The answer says `set_aside`, and the node logs `a restore set aside what was
+committed`. The restore deletes nothing, and shipping goes on over the
+set-aside commits, so once the fault is fixed a restore from the shipped log
+to one of those positions brings the writes back (and sets aside what was
+written in between). The node's cleaning removes them from the tenant's own
+store as it does other history, once it is older than the restore window.
+
+The restore reads the log, to keep collection ids unused again and requests
+already answered from being made twice. A commit it cannot read is passed
+over, and the answer counts them in `unread`. Their requests are then not
+remembered: a client that retries a write answered in one makes it again.
+
+`checkpoint_unreached` in the answer says more may not be kept than `unread`
+commits hold: neither a checkpoint nor the tenant's first commit was reached,
+so nothing from before what was read is kept. Requests answered there are
+forgotten, and collections left out of backups there are no longer noted.
+Collection ids are still not used again, provided the clocks agree (see
+"Clocks"). The restore's checkpoint then follows none, so cleaning removes
+none of the older history until that checkpoint is itself older than the
+restore window.
+
+If such a commit is missing and was not yet shipped, shipping stops when it
+meets it (`vellev_shipping_partitions_stalled`). Asking the same restore
+again, with the same `x-vellev-request`, bases it at the restore's
+checkpoint. Only the API can name a request, so where commits may be missing,
+restore over the API with that header.
+
+It is not a way past a checkpoint, segment or log of the chosen point that
+cannot be loaded from the backup store, nor past a fault in the code that
+loads them: the restore then fails before its commit and changes nothing.
+
+The limits: each node keeps its own count, so another may try the tenant once
+the lease runs out, and a restart forgets it. An open that ends in a panic is
+counted, whether the panic ends its task or comes back to it as an error, as
+one off the async threads does, and so is a commit that panics and closes the
+writer, a flush's among them; no other failure is. Nor is a panic in what a
+flush builds off the async threads before it commits: the flush fails, to be
+tried again with backoff and the tenant kept. If a tenant's data makes every
+load panic, each read still loads a copy and panics.
 
 ## Collection identities, restores and the coordinator's database
 
@@ -1160,6 +1343,14 @@ replacement says this. Alert on `vellev_database_behind` above 0 and on
    the database was restored". For a tenant that stalls, keep taking ordinary
    backups until shipping has been started again and, after a new write, its
    status passes the same check. Do not edit the shipping rows by hand.
+
+A node that kept a copy of a tenant for reads from before the restore lets
+that copy go when the database says the tenant is behind it, at most once a
+minute for each tenant, and warns ("a copy for reads was ahead of the
+committed state"); `vellev_read_copy_reopened_total` counts these. That is a
+safety net for the reads, not a replacement for the steps above: it does not
+touch what a restore took back from the writes, the era, or shipping. A read
+refused with a 503 in that minute is to be sent again.
 
 **Do not roll back to get rid of the alarm.** The release before serves a
 restored database without a word. If an orchestrator would roll back a

@@ -35,6 +35,50 @@ by hand from main instead publishes the crates but does not name the image.
 
 ## 0.2.0
 
+New counters: `vellev_merge_rows_written_total`, the rows of the segments
+merges committed, and `vellev_merge_rows_lost_total`, the rows of segments
+merges built and then did not commit, or whose commit was not known to have
+landed. A build that ended before its segment was whole is not counted.
+
+A backup asked for under a request name (`x-vellev-request`) is made once: the
+name is kept in the backup's record, and asked for again within a day it
+is answered with that backup, and nothing is copied. Asked for while the first
+is being made it is answered `503` with `Retry-After: 5`, to be asked again
+under the same name, where an unnamed ask is still a `409`; the same name
+with other settings is refused (422). `Tenant::back_up` and
+`back_up_choosing` of the client now name every backup, so a backup asked for
+while another is made, or tried again after its answer was lost, no longer
+fails at once with a conflict or makes a second one: the call waits for the
+first, for up to `Options::backup_wait` (an hour by default; it does not use up
+the request's tries), and is answered with the backup it made. This reaches
+`vellev backup take`, which waits without printing. A name asked for lists the
+tenant's backup records and reads those of the last day. New: `Tenant::back_up_as` and `back_up_choosing_as`,
+which take the caller's own name, to be kept across calls or a restart, and
+`Options::backup_wait`. A node of the release before ignores the name, so during
+a rolling deploy a repeat that lands on one makes another backup. The record
+gains a field, `request`, that the release before ignores. See
+`docs/runbook.md`.
+
+A node that has panicked on a tenant twice or more lately, opening it,
+committing to it or in its flush or maintenance task, waits before it opens it
+again, from 5 seconds up to 5 minutes. A write, or starting shipping again, is
+answered 503 with `Retry-After` meanwhile; reads are answered from a read
+copy. A restore is let through and ends the wait if it succeeds, but it opens
+the tenant first, so it does not help where opening is what panics: there, a
+restore from the backup store can be asked for without opening it (`vellev
+backup restore --without-opening`, or `without_opening` in `vellev-api`'s
+`RestoreTo`), which sets aside what was committed since and is refused until
+the request names those positions. Before, a tenant was opened again for the
+next request, however often it had panicked.
+The wait is each node's own and is lost at a restart. A panic that comes back
+as an error is counted where it ends an open or a commit, and not where it
+fails a flush's build. `vellev_tenants_waiting_to_reopen` is new. See
+`docs/runbook.md`.
+
+`vellev_cgroup_memory_stat_bytes` has a third `kind`, `file_dirty`: the
+file-backed memory still to be written to disk. It is part of `file`, so a
+sum over every kind counts it twice.
+
 `vellev_tenants_unsettled` now counts every tenant with a merge due, so it
 can stay above 0 for an hour or more after a node restarts, and for as long
 as there is no room for a merge.
@@ -80,14 +124,34 @@ Migration `0014_database_mark.sql` adds a column. A node now needs the store
 to answer a listing before it starts. See `docs/runbook.md` and
 `docs/compatibility.md`.
 
+A node that kept a copy of a tenant for reads from before such a restore no
+longer answers a read that asks for the latest state, or for a position past
+what the copy has, from that copy once the database says the tenant is behind
+it (DW-1190). Before,
+the copy was taken for out of date and answered from, so a client could read
+rows the restore took back, with `renew-era` run or not. The copy is now let go
+and opened again from what the database says, and the read gets the restored
+rows. It is let go for this at most once a minute for each tenant. A read that
+finds the copy ahead again within that minute is answered with a 503 (`this
+node has not caught up with tenant ... as far as asked`), and is to be sent
+again; reads that ask for no more than the node has are answered as before, and
+are corrected within `follow_every`, a second by default, as the node follows
+the tenant, or, if a copy of that tenant was already let go in the last
+minute, once that minute is over. Each copy let go is logged as a warning, and
+`vellev_read_copy_reopened_total` counts them. This is a safety net. The steps
+in `docs/runbook.md` after a restore are still all of them.
+
 A write that changes nothing and names no request, one refused as it is
 committed for what the tenant holds among them, is now checked with the
 coordinator before it is answered (DW-1261). So it fails with 503 while
 Postgres cannot be reached, where a node still holding the tenant answered
 it before, and a tenant that has been removed is answered 404. Each group
 of such writes that commits nothing costs one read of the partition's row,
-asked again if it fails; the cost is not measured. A refusal the node makes
-before the commit, as for a backlog or a limit, is not checked.
+asked again if it fails; the cost is not measured. Some refusals for good
+that a node makes before the commit, as of a write too large for the tenant
+or a model the node does not run, are now checked the same way, at the cost
+of one read each: they too answer 503 while Postgres cannot be reached. A
+refusal that says to try again later, as for a backlog, is not checked.
 
 Bring clients up to this release before the nodes: see
 `model_unavailable` below.
@@ -574,7 +638,9 @@ whole (write beside it and rename), so that none is read half-written.
   lately is not sent again, so a search by a new text that is turned
   away is counted once for that; further turn-aways of the same text are
   free, while its vector is kept (a text of up to 1,024 bytes whose
-  embedding succeeded, among the 1,024 asked last); and the search answered at last is counted like any other. Ask
+  embedding succeeded; the cache holds 1,024 texts and, when it is full,
+  drops the one first asked longest ago, asking it again not making it
+  newer); and the search answered at last is counted like any other. Ask
   again after the wait.
 - **A search waits at most ten seconds for its text to be embedded**
   (`VELLEV_EMBED_QUERY_SECS`, 120 at the most), by a model the node runs
@@ -1240,6 +1306,7 @@ node before setting `Base64`, and restart a client after a rollback.
 
 Breaking:
 
+- `RestoreTo` gains `WithoutOpening`: a `match` on it needs the arm.
 - `Code` and `Outcome` are `#[non_exhaustive]`: a `match` needs a wildcard
   arm. `Code` gains `ModelUnavailable`, which 0.1 read as `Unknown`; cast
   to a number, the codes there were are what they were, and

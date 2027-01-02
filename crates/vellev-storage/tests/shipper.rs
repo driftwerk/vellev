@@ -691,9 +691,14 @@ async fn a_stale_shipper_whose_rows_were_forgotten_since_links_nothing_on_its_st
         .await
         .unwrap();
     assert!(forgot >= 2, "forgot {forgot}");
-    assert_eq!(rows_after(&cluster, &base).await, vec![checkpoint.clone()]);
-    // The stale shipper, going on from the run as it saw it, is given only
-    // the checkpoint after its base: it links nothing on it.
+    // The row at what was shipped, 5, is kept (DW-1350), and the one below it
+    // goes.
+    assert_eq!(
+        rows_after(&cluster, &base).await,
+        vec![logs[1].clone(), checkpoint.clone()]
+    );
+    // The stale shipper, going on from the run as it saw it, is given what
+    // is kept after its base: it links nothing on it.
     let (stale, rows) = shipper_over_rows(&cluster, &backup);
     *rows.shipping_once.lock().unwrap() = Some(seen);
     let now = cluster.committed().await.incarnation;
@@ -3263,4 +3268,260 @@ async fn a_store_that_cannot_say_whether_there_is_a_break_stops_this_node() {
     assert!(inner.get(&at).await.is_err(), "no link made");
     let run = cluster.coordinator.shipping(&cluster.key).await.unwrap();
     assert_eq!(run.stalled, None);
+}
+
+/// A run that has shipped the commits at 4 and 5 of [`written`], with a
+/// checkpoint committed at 6 after them, not yet shipped. The shipper's
+/// first batch of the run has been made, so it does not ask again what the
+/// backup store holds past what is committed.
+///
+/// With `lost`, the link at 5 is of another commit than the one the database
+/// has at 5: the shipper noted 5 of a history the database has since left,
+/// having been restored to an earlier time (to 4, say) and written on from
+/// there, past 5, while the shipper ran (DW-1350). The test makes the state
+/// that leaves, not the restore: its positions 4 and 5 are those of the
+/// history the database has, and the link at 5 is of the history it lost.
+async fn a_run_at_5_and_a_checkpoint_at_6(
+    lost: bool,
+) -> (Cluster, Arc<dyn Blobs>, Shipper, Timeline) {
+    let (cluster, writer) = written().await;
+    begun(&cluster).await;
+    writer.flush().await.unwrap();
+    let backup = a_backup();
+    let shipper = shipper_of(&cluster, &backup);
+    ship(&shipper, &cluster, 1).await;
+    let shipped = ship(&shipper, &cluster, 2).await;
+    assert_eq!(
+        shipped,
+        Batch::Shipped {
+            through: Some(LogPosition(5)),
+            stalled: None
+        },
+        "the run ships 4 and 5 and leaves the checkpoint at 6"
+    );
+    let now = cluster.committed().await.incarnation;
+    let timeline = shipper.timeline(now);
+    if lost {
+        let link = links(&backup, &timeline)
+            .await
+            .remove(&LogPosition(5))
+            .unwrap();
+        // Another commit at 5, made by another writer: a log of the same
+        // position and generation under another name, a moment before the
+        // one the database has.
+        let row = cluster
+            .coordinator
+            .commits_after(&cluster.key, now, LogPosition(4), 1)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(row.position, LogPosition(5));
+        let other = Author {
+            generation: link.header.generation,
+            writer: uuid::Uuid::from_u128(0x10570),
+        };
+        let key = Layout(&cluster.key).log(LogPosition(5), &other);
+        assert_ne!(
+            key, row.head.0,
+            "the link is of a commit the database lacks"
+        );
+        let header = Header {
+            key,
+            committed_at: link.header.committed_at - chrono::Duration::microseconds(1),
+            ..link.header
+        };
+        backup.delete(&timeline.link(LogPosition(5))).await.unwrap();
+        put_link(&backup, &header, link.frame.as_deref()).await;
+    }
+    (cluster, backup, shipper, timeline)
+}
+
+/// A checkpoint is linked on the link before it, which says only what the
+/// commit before it was. Where that link is of a history the database has
+/// left, the checkpoint is not linked on it, and the run stalls: a link on a
+/// lost history would read as shipped, and the status as well (DW-1350).
+#[tokio::test]
+async fn a_checkpoint_is_not_linked_on_a_link_of_a_history_the_database_has_left() {
+    let (cluster, backup, shipper, timeline) = a_run_at_5_and_a_checkpoint_at_6(true).await;
+    let batch = ship(&shipper, &cluster, 100).await;
+    let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    let linked = links(&backup, &timeline).await;
+    assert!(
+        !linked.contains_key(&LogPosition(6)),
+        "no link is made at 6, on the link at 5 of another history: {batch:?}"
+    );
+    assert!(
+        shipping
+            .stalled
+            .as_deref()
+            .is_some_and(|why| why.starts_with("lost: the link at position 5")),
+        "the run stalls at the checkpoint at 6, for the link at 5: {batch:?} {:?}",
+        shipping.stalled
+    );
+    assert_eq!(shipping.shipped, Some(LogPosition(5)));
+
+    // And a restart can tell where the histories parted: at 4, not at 5.
+    let now = cluster.committed().await.incarnation;
+    let committed = cluster.committed().await.log_position;
+    let why = shipping.stalled.unwrap();
+    let parted = shipper
+        .parting(now, committed, shipping.shipped, &why)
+        .await
+        .unwrap()
+        .expect("where the histories parted is told");
+    assert_eq!(parted.shared, LogPosition(4), "parted below the lost link");
+    assert_eq!(parted.newest, LogPosition(5));
+}
+
+/// The database has no commit at what the run says is shipped: its history
+/// was restored past the position, or its row was forgotten by a node of a
+/// release that kept rows from the commit after what was shipped. A
+/// checkpoint is not linked on it, the run stalls in other words than for
+/// another head, and a restart can still tell where the histories parted.
+#[tokio::test]
+async fn a_checkpoint_is_not_linked_on_a_commit_the_database_has_no_row_of() {
+    let (cluster, writer) = written().await;
+    begun(&cluster).await;
+    writer.flush().await.unwrap();
+    let backup = a_backup();
+    let (shipper, rows) = shipper_over_rows(&cluster, &backup);
+    ship(&shipper, &cluster, 1).await;
+    ship(&shipper, &cluster, 2).await;
+    rows.rows.lock().unwrap().insert(LogPosition(5), None);
+    let batch = ship(&shipper, &cluster, 100).await;
+    let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    let now = cluster.committed().await.incarnation;
+    let timeline = shipper.timeline(now);
+    let linked = links(&backup, &timeline).await;
+    assert!(
+        !linked.contains_key(&LogPosition(6)),
+        "no link is made at 6, on a link the database has no commit of: {batch:?}"
+    );
+    let why = shipping.stalled.clone().unwrap_or_default();
+    assert!(
+        why.starts_with("lost: no commit at position 5"),
+        "the run stalls for the missing commit, not for another head: {why:?}"
+    );
+    let committed = cluster.committed().await.log_position;
+    let parted = shipper
+        .parting(now, committed, shipping.shipped, &why)
+        .await
+        .unwrap()
+        .expect("where the histories parted is told");
+    assert_eq!(parted.shared, LogPosition(4));
+}
+
+/// The limit, pinned (DW-1350): a run whose row at what it shipped was
+/// forgotten by a node of an earlier release, and the rows below it too,
+/// stalls at its checkpoint for the missing commit, and a restart is refused,
+/// as no row is kept to tell where the histories parted. The double gives no
+/// row below the checkpoint, so the refusal is the one for no row kept.
+#[tokio::test]
+async fn a_run_whose_rows_an_earlier_release_forgot_stalls_and_is_refused_a_restart() {
+    let (cluster, writer) = written().await;
+    begun(&cluster).await;
+    writer.flush().await.unwrap();
+    let backup = a_backup();
+    let (shipper, rows) = shipper_over_rows(&cluster, &backup);
+    ship(&shipper, &cluster, 1).await;
+    ship(&shipper, &cluster, 2).await;
+    for at in 1..=5 {
+        rows.rows.lock().unwrap().insert(LogPosition(at), None);
+    }
+    ship(&shipper, &cluster, 100).await;
+    let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    let why = shipping.stalled.clone().unwrap_or_default();
+    assert!(
+        why.starts_with("lost: no commit at position 5"),
+        "the run stalls for the missing commit: {why:?}"
+    );
+    let now = cluster.committed().await.incarnation;
+    let committed = cluster.committed().await.log_position;
+    let refused = shipper
+        .parting(now, committed, shipping.shipped, &why)
+        .await
+        .unwrap();
+    let refused = refused.expect_err("no row is kept to tell where the histories parted");
+    assert!(refused.contains("no commit row is kept"), "{refused}");
+}
+
+/// A run that sat idle past a restore window as short as can be, its
+/// checkpoint next, is sound, and ships it: the row of what it shipped is
+/// kept, whatever the window.
+#[tokio::test]
+async fn a_sound_run_idle_past_a_very_short_window_ships_the_checkpoint_next() {
+    let (cluster, backup, shipper, timeline) = a_run_at_5_and_a_checkpoint_at_6(false).await;
+    cluster.clock.advance(Duration::from_secs(60 * 60));
+    let forgot = cluster
+        .coordinator
+        .forget_history(&cluster.key, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(forgot >= 1, "forgot {forgot}");
+    let now = cluster.committed().await.incarnation;
+    let kept = cluster
+        .coordinator
+        .commits_after(&cluster.key, now, LogPosition(0), 100)
+        .await
+        .unwrap();
+    let kept: Vec<u64> = kept.iter().map(|row| row.position.0).collect();
+    assert_eq!(kept, [5, 6], "the row at 5, shipped, is kept");
+    assert_eq!(
+        ship(&shipper, &cluster, 100).await,
+        Batch::Shipped {
+            through: Some(LogPosition(6)),
+            stalled: None
+        },
+        "the checkpoint is shipped"
+    );
+    let linked = links(&backup, &timeline).await;
+    let before = linked[&LogPosition(6)].header.before.clone().unwrap();
+    assert_eq!(before.position, LogPosition(5));
+}
+
+/// What must stay true beside it: a checkpoint after a sound run is linked on
+/// the row before it, whether that is the position before it or, where a
+/// restore's commit skipped positions, one further back.
+#[tokio::test]
+async fn a_checkpoint_after_a_sound_run_is_linked_on_the_commit_before_it_skips_or_not() {
+    let (cluster, backup, shipper, timeline) = a_run_at_5_and_a_checkpoint_at_6(false).await;
+    let shipped = ship(&shipper, &cluster, 100).await;
+    assert_eq!(
+        shipped,
+        Batch::Shipped {
+            through: Some(LogPosition(6)),
+            stalled: None
+        },
+        "the checkpoint at 6 is shipped"
+    );
+    let linked = links(&backup, &timeline).await;
+    let before = linked[&LogPosition(6)].header.before.clone().unwrap();
+    assert_eq!(before.position, LogPosition(5));
+    assert_eq!(before.sum, linked[&LogPosition(5)].header.sum);
+
+    // The same where the position before the checkpoint is skipped: the
+    // commit at 5 is not in the rows, and the checkpoint is made on 4.
+    let (cluster, writer) = written().await;
+    begun(&cluster).await;
+    writer.flush().await.unwrap();
+    let backup = a_backup();
+    let (shipper, rows) = shipper_over_rows(&cluster, &backup);
+    rows.rows.lock().unwrap().insert(LogPosition(5), None);
+    ship(&shipper, &cluster, 1).await;
+    ship(&shipper, &cluster, 1).await;
+    let shipped = ship(&shipper, &cluster, 100).await;
+    assert_eq!(
+        shipped,
+        Batch::Shipped {
+            through: Some(LogPosition(6)),
+            stalled: None
+        },
+        "the checkpoint after a skipped position is shipped"
+    );
+    let now = cluster.committed().await.incarnation;
+    let linked = links(&backup, &shipper.timeline(now)).await;
+    assert!(!linked.contains_key(&LogPosition(5)));
+    let before = linked[&LogPosition(6)].header.before.clone().unwrap();
+    assert_eq!(before.position, LogPosition(4));
+    assert_eq!(before.sum, linked[&LogPosition(4)].header.sum);
 }

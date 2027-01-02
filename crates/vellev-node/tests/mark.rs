@@ -1051,6 +1051,67 @@ async fn a_strong_read_is_not_answered_from_a_history_that_parted() {
     }
 }
 
+/// DW-1190: a read copy kept open on a third node through a restore of the
+/// coordinator's database. The copy is ahead of what is committed now, in
+/// the same generation, as another node writes on from the restored
+/// database. A strong read on it must not answer from the history that was
+/// taken back. This is the case in which the fault was read in the code,
+/// `advance_reusing` taking a committed state behind the copy as out of
+/// date. The copy is now let go and opened again from what the database
+/// says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_strong_read_on_a_copy_ahead_of_a_restored_database_is_not_answered_from_it() {
+    let Some(database) = Database::new().await else {
+        return;
+    };
+    let store = Store::new();
+    let (coordinator, pool) = database.coordinator().await;
+    let node = node_over(coordinator, store.clone(), |_| {});
+    sound(&[&node]).await;
+    made(&node, "acme").await;
+    node.shutdown().await;
+    pool.close().await;
+    database.back_up().await;
+
+    // What is written after the backup, and a third node that reads it.
+    let (coordinator, _pool) = database.coordinator().await;
+    let a = node_over(coordinator, store.clone(), |_| {});
+    let open = a.tenant(&id("acme")).await.unwrap();
+    open.write(vec![note(2)]).await.unwrap();
+    open.write(vec![note(5)]).await.unwrap();
+    let (coordinator, _pool) = database.coordinator().await;
+    // Its poller does not run in this test: it could let the copy go after the
+    // restore before the strong read does, and the read path would go untried.
+    let third = node_over(coordinator, store.clone(), |settings| {
+        settings.follow_every = Duration::from_secs(60 * 60);
+    });
+    let before = third.reader(&id("acme"), Freshness::Strong).await.unwrap();
+    assert_eq!(before.read(count), 3);
+    let ahead = before.read(State::position);
+    assert_eq!(third.copies(), 1);
+    drop(before);
+
+    database.restore().await;
+
+    // Another node takes the tenant up from the restored database and
+    // writes on, to a position below the third node's copy.
+    let (coordinator, _pool) = database.coordinator().await;
+    let b = node_over(coordinator.clone(), store, |_| {});
+    let other = b.tenant(&id("acme")).await.unwrap();
+    other.write(vec![note(3), note(4), note(6)]).await.unwrap();
+    let committed = coordinator.committed(&key("acme")).await.unwrap().unwrap();
+    assert_eq!(committed.generation, open.writer().lease().generation);
+    assert!(committed.log_position < ahead);
+
+    let read = third.reader(&id("acme"), Freshness::Strong).await.unwrap();
+    assert_eq!(read.read(count), 4, "the old history was served");
+    assert_eq!(
+        third.copies_reopened(),
+        1,
+        "the strong read let the copy go, once"
+    );
+}
+
 /// A restore to a point after the last round is not noticed, though it
 /// loses what was written since: the limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -1615,6 +1676,7 @@ async fn started_again_and_restored_twice(forked: bool, cut: bool) {
     assert!(made.base > parted.newest, "{made:?}");
     if let Some(cut_at) = cut_at {
         assert_eq!(made.base, cut_at, "the cut step is finished");
+        assert_eq!(committed(parted.coordinator.as_ref()).await, cut_at);
     }
     // Asked again, its answer lost: the same, and nothing more committed.
     let at = committed(parted.coordinator.as_ref()).await;
@@ -1946,7 +2008,9 @@ async fn the_step_finds_the_parting_once_history_is_forgotten_up_to_what_was_shi
         .commits_after(&acme, run.incarnation, LogPosition(0), 1)
         .await
         .unwrap();
-    assert!(rows[0].position > restored_to, "{rows:?}");
+    // The row at what was shipped is kept (DW-1350), and the ones below it
+    // are gone.
+    assert_eq!(rows[0].position, restored_to, "{rows:?}");
 
     let made = parted.step(RequestId::generate()).await.unwrap();
     assert_eq!(made.shared, restored_to);
@@ -2740,6 +2804,71 @@ async fn the_step_is_refused_where_it_cannot_tell_what_happened() {
         }
         assert_eq!(committed(parted.coordinator.as_ref()).await, at, "{by}");
         assert_eq!(held(&parted.backups).await, before, "{by}");
+    }
+}
+
+/// A run stalled because what it says is shipped is not the database's
+/// commit (DW-1350), as a shipper caught by the database restore leaves it:
+/// it noted the position after what both histories share, where the database
+/// has another commit (`lost: the link ...`) or none (`lost: no commit ...`).
+/// Started again, each is taken back past the links, and the run ships on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_run_stalled_for_a_shipped_commit_that_is_not_the_databases_is_started_again_and_ships_on(
+) {
+    for other_head in [true, false] {
+        let Some(parted) = parted(false).await else {
+            return;
+        };
+        let acme = key("acme");
+        let noted = parted.restored_to.0 + 1;
+        assert!(noted < parted.newest.0);
+        // The database has a commit at `noted`, written since it was
+        // restored: another head than the link's, of the history lost.
+        assert_eq!(committed(parted.coordinator.as_ref()).await.0, noted);
+        let run = parted.coordinator.shipping(&acme).await.unwrap();
+        let base = run.base.unwrap().position;
+        let noted = LogPosition(noted);
+        // Noted as the shipper notes it on a database restored under it,
+        // which then does not ask whether it has the commit.
+        parted
+            .coordinator
+            .note_shipped(&acme, run.incarnation, base, noted)
+            .await
+            .unwrap();
+        parted
+            .coordinator
+            .raise_ship_cap(&acme, run.incarnation, base, noted)
+            .await
+            .unwrap();
+        let why = match other_head {
+            true => format!(
+                "lost: the link at position {}, which the run says is shipped, is of another \
+                 commit than this database's there",
+                noted.0
+            ),
+            false => {
+                // Its history skipped the position: no row of it.
+                let at = parted.database.options();
+                let skip = format!("DELETE FROM vellev.commits WHERE position = {}", noted.0);
+                run_on(at, skip).await;
+                format!(
+                    "lost: no commit at position {}, which the run says is shipped",
+                    noted.0
+                )
+            }
+        };
+        let at = parted.database.options();
+        let said = why.replace('\'', "''");
+        let set = format!("UPDATE vellev.shipping SET stalled = '{said}'");
+        run_on(at, set).await;
+
+        let made = parted.step(RequestId::generate()).await.unwrap();
+        // Where the histories parted is below the position noted, and the
+        // run is based past every link.
+        assert_eq!(made.shared, parted.restored_to, "{why}");
+        assert!(made.base > parted.newest, "{made:?} {:?}", parted.newest);
+        parted.tenant.write(vec![note(50)]).await.unwrap();
+        parted.ships_from(made.base).await;
     }
 }
 

@@ -15,7 +15,7 @@ pub use vellev::memory::MemoryFiles;
 use vellev::server::{App, Limits, Stopping};
 use vellev_core::{NodeId, TenantId};
 use vellev_embed::Embedders;
-use vellev_node::{Node, Served as Tenants, Settings};
+use vellev_node::{Node, OpeningHeld, Served as Tenants, Settings};
 use vellev_storage::blobs::{Blobs, ObjectBlobs};
 use vellev_storage::coordinator::{Clock, Coordinator, MemoryCoordinator};
 
@@ -649,4 +649,49 @@ pub fn code(body: &Value) -> &str {
     body["error"]["code"]
         .as_str()
         .unwrap_or_else(|| panic!("not a failure: {body}"))
+}
+
+/// What is logged at error while it is listened for.
+#[derive(Clone, Default)]
+pub struct Logged(pub Arc<std::sync::Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!(" {}={value:?}", field.name()));
+            }
+        }
+        if *event.metadata().level() == tracing::Level::ERROR {
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+    }
+}
+
+/// Stop the test's clock until what is returned is dropped, or for a minute
+/// of real time, so that nothing waits on a stopped clock for good.
+pub fn clock_stopped() -> std::sync::mpsc::Sender<()> {
+    tokio::time::pause();
+    let (stopped, released) = std::sync::mpsc::channel::<()>();
+    // The clock does not move on by itself while a blocking task runs.
+    tokio::task::spawn_blocking(move || released.recv_timeout(Duration::from_secs(60)));
+    stopped
+}
+
+/// Open `tenant` on `node`, for the opening's task to end by panic.
+pub async fn open_panics(node: &Arc<Node>, tenant: &str) {
+    node.hold_openings(OpeningHeld::Dies);
+    let (opener, name) = (node.clone(), TenantId::new(tenant).unwrap());
+    let opening = tokio::spawn(async move { opener.tenant(&name).await.map(drop) });
+    let ended = tokio::time::timeout(Duration::from_secs(10), opening)
+        .await
+        .expect("the opening ended");
+    node.hold_openings(OpeningHeld::Not);
+    assert!(
+        ended.is_err_and(|ended| ended.is_panic()),
+        "no opening was begun to panic"
+    );
 }

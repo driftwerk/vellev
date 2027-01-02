@@ -521,9 +521,31 @@ pub(crate) struct Loaded {
     pub tokenized_at_once: usize,
     /// What its rows and indexes come to, if worked out as they were built.
     pub parts: Option<Parts>,
+    /// The index file the manifest named for it as these indexes were made,
+    /// if it has been adopted, unless a load that held the segment did not
+    /// take that file: a load whose manifest names another takes up that
+    /// file alone.
+    pub index_key: Option<String>,
+    /// Set where a load that held the segment did not take the file its
+    /// entry names. A first load sets none: what it cannot read it searches
+    /// without, and that is counted by what the segment then lacks.
+    pub not_taken: Option<NotTaken>,
     /// What a segment already in a state was charged; none for one this
     /// load reads.
     pub charged: Option<isize>,
+}
+
+/// That the index file a segment's entry names was not taken by this copy,
+/// which searches as it did before. Kept with the segment, so that it is
+/// adopted with the state that holds it and goes when the segment does.
+#[derive(Debug, Clone)]
+pub(crate) struct NotTaken {
+    /// The file not taken: one named since is tried at once.
+    pub index: String,
+    /// How many times in a row it was not.
+    pub tries: u32,
+    /// Not tried again before this.
+    pub until: tokio::time::Instant,
 }
 
 impl Loaded {
@@ -536,8 +558,55 @@ impl Loaded {
             tokenized_on: 0,
             tokenized_at_once: 0,
             parts: None,
+            index_key: None,
+            not_taken: None,
             charged: None,
         }
+    }
+
+    /// The segment, its indexes built already, searching with the clustered
+    /// indexes of `stored`, read from the file under `index_key`: `None` if
+    /// any of them does not fit its rows, or the file lacks one for a
+    /// collection this searches by a clustered index.
+    pub fn with_index(
+        &self,
+        stored: &Stored,
+        index_key: String,
+        catalog: &Catalog,
+    ) -> Option<Self> {
+        let mut indexes = Indexes::clone(self.indexes.as_deref()?);
+        let lacks_one = indexes.iter().any(|(collection, index)| {
+            matches!(index.vectors, Some(Vectors::Clustered(_)))
+                && catalog.schema(*collection).is_some()
+                && !stored.contains_key(collection)
+        });
+        if lacks_one {
+            return None;
+        }
+        for (collection, clustered) in stored {
+            // One of a collection dropped since is of no use, and no fault.
+            let Some(schema) = catalog.schema(*collection) else {
+                continue;
+            };
+            let rows: Vec<(u32, &[f32])> = self
+                .file
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.collection == *collection)
+                .filter_map(|(row, _)| Some((row as u32, self.vectors.get(row)?)))
+                .collect();
+            clustered.fit(schema.distance, &rows).ok()?;
+            indexes.get_mut(collection)?.vectors = Some(Vectors::Clustered(clustered.clone()));
+        }
+        Some(Self {
+            indexes: Some(Arc::new(indexes)),
+            // Worked out again, of the indexes it has now.
+            parts: None,
+            index_key: Some(index_key),
+            not_taken: None,
+            ..self.clone()
+        })
     }
 
     /// Whether this is a segment held already whose indexes `catalog` has
@@ -707,7 +776,7 @@ pub(crate) struct Fit {
 enum Location {
     /// A row index in the memtable.
     Memtable(usize),
-    /// A segment's index in the state, and a row index in its file.
+    /// A segment's [`Segment::id`], and a row index in its file.
     Segment(usize, usize),
 }
 
@@ -717,6 +786,11 @@ struct Segment {
     /// its fields, so that a test that holds it here holds the free.
     #[cfg(test)]
     probe: Option<Arc<Probe>>,
+    /// What `live` knows the segment by, which does not move as segments
+    /// before it are merged. Ids rise along [`State::segments`], so one is
+    /// found by a binary search: a new segment takes one past the last, and
+    /// a merged segment the first of its run's.
+    id: usize,
     meta: SegmentMeta,
     file: Arc<SegmentFile>,
     vectors: Arc<Column>,
@@ -732,6 +806,9 @@ struct Segment {
     charged: Option<isize>,
     /// What its rows and indexes come to, for a merge's reckoning.
     parts: Parts,
+    /// Set where the index file [`Self::meta`] names was not taken: the
+    /// segment then lacks it, whatever it searches with.
+    not_taken: Option<NotTaken>,
 }
 
 impl Segment {
@@ -1969,11 +2046,26 @@ pub struct State {
     /// The latest checkpoint's key.
     checkpoint: Option<String>,
     catalog: Catalog,
+    /// The least id a restore's checkpoint may give out next: see
+    /// [`Self::carry`].
+    ids_from: u64,
     segments: Vec<Segment>,
     memtable: Memtable,
     /// Where the live row of each key lies, in key order: a collection's
     /// live rows are a range of it, by id, which is how they are paged.
     live: BTreeMap<RowKey, Location>,
+    /// How many `live` entries a flush has visited to renumber the rows it
+    /// keeps: a test's count of the work done under the write lock.
+    #[cfg(test)]
+    flush_visits: usize,
+    /// How many flushes have swapped in a memtable made beforehand. A test's
+    /// count, by which it knows which way a flush went.
+    #[cfg(test)]
+    flushes_swapped: usize,
+    /// How many `live` entries a merge has visited to place its run's rows:
+    /// a test's count of the work done under the write lock.
+    #[cfg(test)]
+    merge_visits: usize,
     corpora: HashMap<CollectionId, Corpus>,
     /// The logs applied since the last checkpoint, oldest first: what is
     /// in the memtable and in no segment.
@@ -2533,7 +2625,24 @@ pub(crate) struct Missing {
     vectors: Arc<Column>,
 }
 
+/// What a curve pass is reckoned to hold for each row of a segment: its two
+/// lists of rows, as they grow.
+const CURVE_ROW_BYTES: usize = 96;
+/// And what it is reckoned to hold however many rows there are: its samples,
+/// and what each thread of its pool works with.
+const CURVE_FIXED_BYTES: usize = 8 << 20;
+
 impl Missing {
+    /// What making the curve is reckoned to hold, beside the segment's
+    /// rows and vectors, which are held already.
+    pub fn reckoned(&self) -> usize {
+        self.file
+            .rows
+            .len()
+            .saturating_mul(CURVE_ROW_BYTES)
+            .saturating_add(CURVE_FIXED_BYTES)
+    }
+
     /// The curve the index's build would have given: of the rows it
     /// indexes, the segment's rows of its collection with a vector, in row
     /// order, as they were given to the build.
@@ -2589,6 +2698,299 @@ pub(crate) fn curves(indexes: &Indexes) -> Vec<SegmentCurve> {
     curves
 }
 
+/// A segment to be given the index file it lacks: one with a collection due
+/// a clustered index that is searched by a scan, as when a restore passed a
+/// damaged file over, or whose clustered index is in memory and in no file.
+pub(crate) struct Unindexed {
+    pub key: String,
+    /// The index file the segment's entry names, if any.
+    pub listed: Option<String>,
+    /// The clustered indexes it holds already, with their dimensions and,
+    /// but for a collection dropped since, their metric.
+    held: Vec<(CollectionId, Arc<ClusteredIndex>, usize, Option<Distance>)>,
+    /// The collections searched by a scan.
+    scanned: Vec<Scanned>,
+    file: Arc<SegmentFile>,
+    vectors: Arc<Column>,
+}
+
+/// A collection of a segment searched by a scan that is due a clustered
+/// index.
+struct Scanned {
+    collection: CollectionId,
+    distance: Distance,
+    rows: usize,
+    dimensions: usize,
+}
+
+/// [`Unindexed::peak`], of the most its training holds, the rows and
+/// dimensions of each index it builds and of each it holds, and whether the
+/// segment names a file to read first.
+fn repair_peak(
+    training: f64,
+    built: &[(usize, usize)],
+    held: &[(usize, usize)],
+    listed: bool,
+) -> usize {
+    let files = |indexes: &[(usize, usize)]| -> f64 {
+        indexes
+            .iter()
+            .map(|&(rows, dimensions)| index_file_bytes(rows as f64, dimensions))
+            .sum()
+    };
+    let (built, held) = (files(built), files(held));
+    // A file named is read first: its bytes, and what they decode to.
+    let read = match listed {
+        true => 2.0 * (built + held),
+        false => 0.0,
+    };
+    // Its file is encoded as a merge's is, beside what was built.
+    let encoding = (built + held) * ENCODED_AT_PEAK;
+    (read + built + training.max(encoding)) as usize
+}
+
+/// What [`Unindexed::build`] made.
+pub(crate) struct Rebuilt {
+    /// Every clustered index the segment is to hold, in collection order.
+    pub indexes: Vec<(CollectionId, Arc<ClusteredIndex>)>,
+    /// The curves of those built here, in place of any their collections
+    /// had.
+    pub curves: Vec<SegmentCurve>,
+    /// Whether any was built here, rather than held or read from the file
+    /// named already.
+    pub built: bool,
+}
+
+impl Unindexed {
+    /// About how many bytes [`Self::build`] and the encoding of its file
+    /// hold at their peak, past what the segment holds already: the rows
+    /// given to one build at a time, its training, and the file.
+    pub fn peak(&self) -> usize {
+        let each = std::mem::size_of::<(u32, &[f32])>() as f64;
+        let training = self
+            .scanned
+            .iter()
+            .map(|scanned| {
+                training_bytes(scanned.rows as f64, scanned.dimensions) + scanned.rows as f64 * each
+            })
+            .fold(0.0, f64::max);
+        let sizes = |scanned: &Scanned| (scanned.rows, scanned.dimensions);
+        let built: Vec<_> = self.scanned.iter().map(sizes).collect();
+        let held: Vec<_> = self
+            .held
+            .iter()
+            .map(|(_, index, dimensions, _)| (index.len(), *dimensions))
+            .collect();
+        repair_peak(training, &built, &held, self.listed.is_some())
+    }
+
+    /// Each collection searched by a scan given its index: the one in
+    /// `listed`, the file the segment names, if that fits its vectors, and
+    /// otherwise one built here, as a merge would. An index held already is
+    /// kept; where `listed` has none for its collection, or one that does
+    /// not fit, the file is to be written anew, as though one had been
+    /// built.
+    pub fn build(
+        &self,
+        listed: &Stored,
+        stop: &vellev_index::stop::Stop,
+        on: OnPool<'_>,
+    ) -> std::result::Result<Rebuilt, vellev_index::stop::Stopped> {
+        let mut indexes: Vec<(CollectionId, Arc<ClusteredIndex>)> = self
+            .held
+            .iter()
+            .map(|(collection, index, ..)| (*collection, index.clone()))
+            .collect();
+        let mut curves = Vec::new();
+        let rows_of = |collection: CollectionId| -> Vec<(u32, &[f32])> {
+            self.file
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.collection == collection)
+                .filter_map(|(row, _)| Some((row as u32, self.vectors.get(row)?)))
+                .collect()
+        };
+        let mut built = self.held.iter().any(|(collection, _, _, distance)| {
+            // None for a collection dropped since, which the file may lack.
+            distance.is_some_and(|distance| {
+                listed
+                    .get(collection)
+                    .is_none_or(|index| index.fit(distance, &rows_of(*collection)).is_err())
+            })
+        });
+        for scanned in &self.scanned {
+            let collection = scanned.collection;
+            let rows = rows_of(collection);
+            let kept = listed
+                .get(&collection)
+                .filter(|index| index.fit(scanned.distance, &rows).is_ok());
+            if let Some(index) = kept {
+                indexes.push((collection, index.clone()));
+                continue;
+            }
+            let index = ClusteredIndex::build_stopping_on(scanned.distance, &rows, stop, on)?;
+            let Some(index) = index else {
+                continue;
+            };
+            if let Some(curve) = index.rows_curve() {
+                curves.push(SegmentCurve {
+                    collection,
+                    band: 0,
+                    curve,
+                });
+            }
+            built = true;
+            indexes.push((collection, Arc::new(index)));
+        }
+        indexes.sort_by_key(|(collection, _)| *collection);
+        Ok(Rebuilt {
+            indexes,
+            curves,
+            built,
+        })
+    }
+}
+
+/// `meta` naming the index file under `index`, with `curves` in place of
+/// every curve their collections had, of the indexes they replace.
+fn reindexed_meta(meta: &mut SegmentMeta, index: &str, curves: &[SegmentCurve]) {
+    meta.index = Some(index.to_string());
+    meta.probes.retain(|kept| {
+        curves
+            .iter()
+            .all(|curve| curve.collection != kept.collection)
+    });
+    meta.probes.extend(curves.iter().cloned());
+    meta.probes
+        .sort_by_key(|entry| (entry.collection, entry.band));
+}
+
+impl State {
+    /// The collections of `segment` searched by a scan that are due a
+    /// clustered index, a writer building one for more vectors than `above`.
+    fn scanned(&self, segment: &Segment, above: usize) -> Vec<Scanned> {
+        let above = above.max(SHORTLIST_ABOVE);
+        segment
+            .indexes
+            .iter()
+            .filter_map(|(collection, index)| match &index.vectors {
+                Some(Vectors::Binary(codes)) if codes.len() > above => {
+                    let schema = self.catalog.schema(*collection)?;
+                    Some(Scanned {
+                        collection: *collection,
+                        distance: schema.distance,
+                        rows: codes.len(),
+                        dimensions: schema.embedding.dimensions as usize,
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether `segment` lacks an index file it is due.
+    fn lacks_index(&self, segment: &Segment, above: usize) -> bool {
+        let clustered = |index: &LayerIndex| matches!(index.vectors, Some(Vectors::Clustered(_)));
+        // A note on a segment with no clustered index is of nothing a
+        // repair could write.
+        segment.not_taken.is_some() && segment.indexes.values().any(clustered)
+            || !self.scanned(segment, above).is_empty()
+            || segment.meta.index.is_none() && segment.indexes.values().any(clustered)
+    }
+
+    /// How many segments lack an index file they are due, a writer building
+    /// clustered indexes for more vectors than `above`.
+    pub fn index_missing(&self, above: usize) -> usize {
+        self.segments
+            .iter()
+            .filter(|segment| self.lacks_index(segment, above))
+            .count()
+    }
+
+    /// Each segment [`Self::index_missing`] counts, oldest first.
+    pub(crate) fn unindexed(&self, above: usize) -> Vec<Unindexed> {
+        self.segments
+            .iter()
+            .filter(|segment| self.lacks_index(segment, above))
+            .map(|segment| {
+                let held = stored(&segment.meta.key, &segment.indexes).vectors;
+                let held = held.into_iter().map(|(collection, index)| {
+                    let schema = self.catalog.schema(collection);
+                    let dimensions =
+                        schema.map_or(0, |schema| schema.embedding.dimensions as usize);
+                    let distance = schema.map(|schema| schema.distance);
+                    (collection, index, dimensions, distance)
+                });
+                Unindexed {
+                    key: segment.meta.key.clone(),
+                    listed: segment.meta.index.clone(),
+                    held: held.collect(),
+                    scanned: self.scanned(segment, above),
+                    file: segment.file.clone(),
+                    vectors: segment.vectors.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// Whether the segment `key` is held, its entry naming `listed`.
+    pub(crate) fn names_index(&self, key: &str, listed: Option<&str>) -> bool {
+        self.segments
+            .iter()
+            .any(|segment| segment.meta.key == key && segment.meta.index.as_deref() == listed)
+    }
+
+    /// The manifest a commit of the index file under `index` for the segment
+    /// `key` makes at `position`, as a flush built from `snapshot` commits:
+    /// none if the segment is no longer there, or names another file than
+    /// `listed` now.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reindexed_manifest(
+        &self,
+        position: LogPosition,
+        snapshot: &Snapshot,
+        flushed: Option<&Fit>,
+        key: &str,
+        listed: Option<&str>,
+        index: &str,
+        curves: &[SegmentCurve],
+    ) -> Result<Option<Manifest>> {
+        if !self.names_index(key, listed) {
+            return Ok(None);
+        }
+        let mut manifest = self.flushed_manifest(position, snapshot, flushed)?;
+        for meta in manifest.segments.iter_mut().filter(|meta| meta.key == key) {
+            reindexed_meta(meta, index, curves);
+        }
+        Ok(Some(manifest))
+    }
+
+    /// Have the segment `key` search with `indexes`, and name the index file
+    /// under `index` with `curves`.
+    pub(crate) fn reindexed(
+        &mut self,
+        key: &str,
+        index: &str,
+        indexes: &[(CollectionId, Arc<ClusteredIndex>)],
+        curves: &[SegmentCurve],
+    ) {
+        for segment in self.segments.iter_mut().filter(|s| s.meta.key == key) {
+            let before = indexes_bytes(&segment.indexes);
+            let held = Arc::make_mut(&mut segment.indexes);
+            for (collection, clustered) in indexes {
+                if let Some(layer) = held.get_mut(collection) {
+                    layer.vectors = Some(Vectors::Clustered(clustered.clone()));
+                }
+            }
+            let after = indexes_bytes(&segment.indexes);
+            segment.resident = (segment.resident + after).saturating_sub(before);
+            reindexed_meta(&mut segment.meta, index, curves);
+            segment.not_taken = None;
+        }
+    }
+}
+
 /// What a state comes to, for what is read of a partition without its
 /// lock: what it holds in memory, what waits for a flush, and its
 /// segments by whether they are clustered, with their rows and where their
@@ -2626,6 +3028,8 @@ pub struct Figures {
     pub probes: Probes,
     /// As [`State::full_unclustered`], under the writer's [`Merging`].
     pub full_unclustered: usize,
+    /// As [`State::index_missing`], under the writer's [`Merging`].
+    pub index_missing: usize,
     /// Whether the segments have a merge due under the writer's [`Merging`],
     /// as of the last change of segments, or the last
     /// [`crate::Writer::look_for_merge`]. Worked out with no account of the
@@ -2729,6 +3133,21 @@ impl State {
     pub(crate) fn lost_at(&mut self, position: LogPosition, head: Option<String>) {
         self.position = position;
         self.head = head;
+    }
+
+    /// Take what a restore keeps of a state that was not replayed, and the
+    /// least collection id it may give out, past those it may not know.
+    pub(crate) fn carry(
+        &mut self,
+        checkpoint: Option<String>,
+        catalog: Catalog,
+        answers: Answers,
+        ids_from: u64,
+    ) {
+        self.checkpoint = checkpoint;
+        self.catalog = catalog;
+        self.answers = answers;
+        self.ids_from = ids_from;
     }
 
     pub(crate) fn set_epoch(&mut self, epoch: Epoch) {
@@ -3074,9 +3493,24 @@ impl State {
     pub fn vector_may_read_disk(&self, collection: &CollectionName, id: ObjectId) -> bool {
         let found = self.catalog.get(collection);
         match found.and_then(|(collection, _)| self.live.get(&(collection, id))) {
-            Some(Location::Segment(segment, _)) => self.segments[*segment].vectors.may_read_disk(),
+            Some(Location::Segment(id, _)) => {
+                self.segments[self.place_of(*id)].vectors.may_read_disk()
+            }
             _ => false,
         }
+    }
+
+    /// Where along [`Self::segments`] the segment `id` is, which `live`
+    /// leads to: ids rise along them ([`Segment::id`]).
+    fn place_of(&self, id: usize) -> usize {
+        self.segments
+            .binary_search_by_key(&id, |segment| segment.id)
+            .expect("a live row is in a segment held")
+    }
+
+    /// The id of a segment added as the newest.
+    fn next_id(&self) -> usize {
+        self.segments.last().map_or(0, |segment| segment.id + 1)
     }
 
     pub(crate) fn row(&self, collection: CollectionId, id: ObjectId) -> Option<Live<'_>> {
@@ -3092,10 +3526,13 @@ impl State {
                 object: &self.memtable.rows[row].object,
                 vector: self.memtable.rows[row].object.vector.as_deref(),
             },
-            Location::Segment(segment, row) => Live {
-                object: &self.segments[segment].file.rows[row].object,
-                vector: self.segments[segment].vectors.get(row),
-            },
+            Location::Segment(id, row) => {
+                let segment = &self.segments[self.place_of(id)];
+                Live {
+                    object: &segment.file.rows[row].object,
+                    vector: segment.vectors.get(row),
+                }
+            }
         }
     }
 
@@ -3205,7 +3642,7 @@ impl State {
             .in_order(id, after)
             .filter(|(_, location)| match **location {
                 Location::Memtable(row) => passing[memtable].contains(row as u32),
-                Location::Segment(segment, row) => passing[segment].contains(row as u32),
+                Location::Segment(id, row) => passing[self.place_of(id)].contains(row as u32),
             })
             .take(limit);
         Ok(page.map(|(_, location)| self.located(*location)).collect())
@@ -3273,6 +3710,12 @@ impl State {
                 tokenized_on: 0,
                 tokenized_at_once: 0,
                 parts: Some(segment.parts.clone()),
+                // None where it was not taken, so that a load tries again.
+                index_key: match segment.not_taken {
+                    Some(_) => None,
+                    None => segment.meta.index.clone(),
+                },
+                not_taken: segment.not_taken.clone(),
                 charged: Some(segment.charged.unwrap_or(0)),
             };
             (segment.meta.key.as_str(), loaded)
@@ -3310,8 +3753,9 @@ impl State {
                 dead[row] = true;
                 (rows.as_slice(), &*indexes, row)
             }
-            Location::Segment(segment, row) => {
-                let segment = &mut self.segments[segment];
+            Location::Segment(id, row) => {
+                let place = self.place_of(id);
+                let segment = &mut self.segments[place];
                 if segment.dead.mark(row) {
                     let dying = &segment.file.rows[row];
                     segment
@@ -3411,6 +3855,7 @@ impl State {
         let Loaded {
             file,
             vectors,
+            not_taken,
             charged,
             ..
         } = loaded;
@@ -3429,7 +3874,7 @@ impl State {
         {
             return Err(corrupt("a key appears twice"));
         }
-        let index = self.segments.len();
+        let id = self.next_id();
         for key in &file.tombstones {
             self.forget_in(live_rows, *key);
         }
@@ -3440,7 +3885,7 @@ impl State {
             .map(|(row, Row { collection, object })| {
                 let live = self.catalog.contains(*collection);
                 if live {
-                    let location = Location::Segment(index, row);
+                    let location = Location::Segment(id, row);
                     if let Some(shadowed) = live_rows.put((*collection, object.id), location) {
                         self.mark_dead(shadowed);
                     }
@@ -3457,6 +3902,7 @@ impl State {
         self.segments.push(Segment {
             #[cfg(test)]
             probe: None,
+            id,
             resident: segment_bytes(&file.rows, &vectors)
                 + indexes_bytes(&indexes)
                 + parts.resident(),
@@ -3467,6 +3913,7 @@ impl State {
             indexes,
             dead,
             parts,
+            not_taken,
             charged,
         });
         Ok(())
@@ -4134,7 +4581,7 @@ impl State {
         if live != memtable.vectors {
             return false;
         }
-        self.segments.iter().enumerate().all(|(at, segment)| {
+        self.segments.iter().all(|segment| {
             let dead = &segment.dead;
             let marked = (0..dead.rows()).filter(|row| dead.is_dead(*row)).count();
             dead.rows() == segment.file.rows.len()
@@ -4146,7 +4593,7 @@ impl State {
                     .enumerate()
                     .all(|(row, Row { collection, object })| {
                         let led = self.live.get(&(*collection, object.id))
-                            == Some(&Location::Segment(at, row));
+                            == Some(&Location::Segment(segment.id, row));
                         dead.is_dead(row) != led
                     })
         })
@@ -4221,38 +4668,49 @@ impl State {
             parts,
         } = merged;
         let run = merge.run.clone();
-        let gone = run.len() - 1;
-        let at_row: HashMap<RowKey, usize> = file
-            .rows
+        // The merged segment takes the first id of the run, which keeps the
+        // ids rising. No other segment's id changes, so only the run's rows
+        // are led anywhere new (DW-694 §2.9).
+        let replaced = &self.segments[run.clone()];
+        let ids = replaced[0].id..=replaced[replaced.len() - 1].id;
+        let id = *ids.start();
+        let alive: usize = replaced
             .iter()
-            .enumerate()
-            .map(|(row, Row { collection, object })| ((*collection, object.id), row))
-            .collect();
+            .map(|segment| segment.dead.rows() - segment.dead.count())
+            .sum();
+        let mut placed = 0;
+        // The merged file holds every row of the run that is live
+        // ([`Self::covers`]), so each is found here by its key.
         let dead: Vec<bool> = file
             .rows
             .iter()
-            .map(|Row { collection, object }| {
-                !matches!(
-                    self.live.get(&(*collection, object.id)),
-                    Some(Location::Segment(segment, _)) if run.contains(segment)
-                )
+            .enumerate()
+            .map(|(row, Row { collection, object })| {
+                #[cfg(test)]
+                {
+                    self.merge_visits += 1;
+                }
+                match self.live.get_mut(&(*collection, object.id)) {
+                    Some(location)
+                        if matches!(*location, Location::Segment(of, _) if ids.contains(&of)) =>
+                    {
+                        *location = Location::Segment(id, row);
+                        placed += 1;
+                        false
+                    }
+                    _ => true,
+                }
             })
             .collect();
-        for location in self.live.values_mut() {
-            if let Location::Segment(segment, row) = location {
-                if run.contains(segment) {
-                    let key = &self.segments[*segment].file.rows[*row];
-                    *location =
-                        Location::Segment(run.start, at_row[&(key.collection, key.object.id)]);
-                } else if *segment >= run.end {
-                    *location = Location::Segment(*segment - gone, *row);
-                }
-            }
-        }
+        assert_eq!(
+            placed, alive,
+            "a merged segment lacks a live row of its run"
+        );
         let dead = DeadRows::of(dead.into_iter());
         let merged = Segment {
             #[cfg(test)]
             probe: None,
+            id,
             resident: segment_bytes(&file.rows, &vectors)
                 + indexes_bytes(&indexes)
                 + parts.resident(),
@@ -4263,6 +4721,7 @@ impl State {
             indexes,
             dead,
             parts,
+            not_taken: None,
             charged: Some(0),
         };
         let segments: Vec<Segment> = self.segments.splice(run, [merged]).collect();
@@ -4403,7 +4862,9 @@ impl State {
     ) -> Manifest {
         Manifest {
             prev: self.checkpoint.clone(),
-            next_collection_id: self.catalog.next_id().max(target.catalog.next_id()),
+            next_collection_id: (self.catalog.next_id())
+                .max(target.catalog.next_id())
+                .max(self.ids_from),
             answered: self.answers.kept(),
             // The segments are the target's, and their rows with them; the
             // ids this state knows are never given out again.
@@ -4472,7 +4933,7 @@ impl State {
             parts,
         }) = segment
         {
-            let index = self.segments.len();
+            let id = self.next_id();
             let dead: Vec<bool> = file
                 .rows
                 .iter()
@@ -4482,7 +4943,7 @@ impl State {
                     let key = (*collection, object.id);
                     let still = self.live.get(&key) == Some(&Location::Memtable(*row));
                     if still {
-                        self.live.insert(key, Location::Segment(index, at));
+                        self.live.insert(key, Location::Segment(id, at));
                         self.memtable.dead[*row] = true;
                         self.memtable.deaths += 1;
                         self.memtable.dead_bytes += object_bytes(&self.memtable.rows[*row].object);
@@ -4495,6 +4956,7 @@ impl State {
             self.segments.push(Segment {
                 #[cfg(test)]
                 probe: None,
+                id,
                 resident: segment_bytes(&file.rows, &vectors)
                     + indexes_bytes(&indexes)
                     + parts.resident(),
@@ -4505,6 +4967,7 @@ impl State {
                 indexes,
                 dead,
                 parts,
+                not_taken: None,
                 charged: Some(0),
             });
         }
@@ -4634,11 +5097,11 @@ impl State {
             *sizes = counted_again;
             *indexes = made;
             *applied = counted;
-            for location in self.live.values_mut() {
-                if let Location::Memtable(row) = location {
-                    *row -= held;
-                }
+            #[cfg(test)]
+            {
+                self.flushes_swapped += 1;
             }
+            self.lead_to_kept_rows(held);
             return discarded;
         }
         *sizes = Sizes::default();
@@ -4671,12 +5134,32 @@ impl State {
             };
             index.vectors = coded(rows, *collection, schema.distance);
         }
-        for location in self.live.values_mut() {
-            if let Location::Memtable(row) = location {
-                *row -= held;
+        self.lead_to_kept_rows(held);
+        discarded
+    }
+
+    /// Lead `live` to the memtable's rows by their numbers now that the
+    /// flushed rows before them are gone. Every row a flush takes out is
+    /// dead, and `live` leads to no dead row, so the rows still here are the
+    /// only ones it leads to in memory: the write lock is held for them, not
+    /// for every row of the tenant (DW-694 §2.9). Each was numbered `held`
+    /// more before.
+    fn lead_to_kept_rows(&mut self, held: usize) {
+        let Memtable { rows, dead, .. } = &self.memtable;
+        for (row, (kept, dead)) in rows.iter().zip(dead).enumerate() {
+            if *dead {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.flush_visits += 1;
+            }
+            let location = self.live.get_mut(&(kept.collection, kept.object.id));
+            debug_assert_eq!(location.as_deref(), Some(&Location::Memtable(row + held)));
+            if let Some(location) = location {
+                *location = Location::Memtable(row);
             }
         }
-        discarded
     }
 
     /// The state rebuilt from a manifest's segments, brought through the
@@ -4771,6 +5254,34 @@ pub(crate) struct Together {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_note_on_a_segment_with_no_clustered_index_counts_nothing() {
+        let mut built = Built::new(&["notes"]);
+        built.commit(vec![upsert(0, 1, 1)]);
+        built.flush();
+        built.state.segments[0].not_taken = Some(NotTaken {
+            index: "index-1".to_string(),
+            tries: 1,
+            until: tokio::time::Instant::now(),
+        });
+        assert_eq!(built.state.index_missing(0), 0);
+    }
+
+    /// Indexes held in memory alone, as of several collections, are all in
+    /// the one file encoded, at what encoding holds at its peak.
+    #[test]
+    fn a_repair_is_reckoned_to_encode_its_file_as_a_merge_does() {
+        let held = [(5_000, 768), (9_000, 384)];
+        let files: f64 = held
+            .iter()
+            .map(|&(rows, dimensions)| super::index_file_bytes(rows as f64, dimensions))
+            .sum();
+        let encoded = (files * super::ENCODED_AT_PEAK) as usize;
+        assert_eq!(super::repair_peak(0.0, &[], &held, false), encoded);
+        let read = (2.0 * files + files * super::ENCODED_AT_PEAK) as usize;
+        assert_eq!(super::repair_peak(0.0, &[], &held, true), read);
+    }
+
     use serde_json::json;
     use vellev_core::{Bm25, DataType, Distance, Embedding, EmbeddingProvider, Property};
 
@@ -7125,7 +7636,18 @@ mod tests {
 
         /// Flush, `ops` committed as the segment is built.
         fn flush_while(&mut self, ops: Vec<Op>) {
+            self.flush_as(ops, false);
+        }
+
+        /// [`Self::flush_while`], with the memtable to be kept made before
+        /// the flush is adopted where `made_before`.
+        fn flush_as(&mut self, ops: Vec<Op>, made_before: bool) {
             let Some(mut snapshot) = self.state.snapshot() else {
+                // Nothing to flush: what was to be written beside it is
+                // written all the same.
+                if !ops.is_empty() {
+                    self.commit(ops);
+                }
                 return;
             };
             while self.state.copy_rows(&mut snapshot, 7) {}
@@ -7142,13 +7664,14 @@ mod tests {
             if !ops.is_empty() {
                 self.commit(ops);
             }
+            let kept = made_before.then(|| self.state.kept(&snapshot));
             let position = self.state.position().next().unwrap();
             self.state.flushed(
                 &format!("manifest-{}", position.0),
                 position,
                 snapshot,
                 fit,
-                None,
+                kept,
             );
         }
 
@@ -7166,6 +7689,25 @@ mod tests {
             let fit = self.fit(file, &catalog);
             self.state.compacted(&plan, fit);
             true
+        }
+
+        /// Merge the segments of `run`, whichever they are, `ops` committed
+        /// once the merged segment is made.
+        fn merge_of(&mut self, run: std::ops::Range<usize>, ops: Vec<Op>) {
+            let plan = Merge {
+                keys: self.state.segments[run.clone()]
+                    .iter()
+                    .map(|segment| segment.meta.key.clone())
+                    .collect(),
+                run,
+            };
+            let file = self.gathered(&plan, GATHERED_AT_ONCE);
+            let catalog = self.state.catalog().clone();
+            let fit = self.fit(file, &catalog);
+            if !ops.is_empty() {
+                self.commit(ops);
+            }
+            self.state.compacted(&plan, fit);
         }
 
         /// The plan and the merged segment a merge would commit, made now.
@@ -7811,6 +8353,165 @@ mod tests {
                     }
                 }
                 proptest::prop_assert!(built.state.dead_rows_agree());
+            }
+        }
+    }
+
+    /// Whether every `live` entry leads to a row that is not dead and has
+    /// its key, and there are as many entries as rows not dead.
+    fn live_leads_to_its_rows(state: &State) -> bool {
+        let led = state.live.iter().all(|(key, location)| {
+            let (row, dead) = match *location {
+                Location::Memtable(row) => (
+                    state.memtable.rows.get(row),
+                    state.memtable.dead.get(row) != Some(&false),
+                ),
+                Location::Segment(id, row) => {
+                    match state.segments.iter().find(|segment| segment.id == id) {
+                        Some(segment) => (segment.file.rows.get(row), segment.dead.is_dead(row)),
+                        None => (None, true),
+                    }
+                }
+            };
+            !dead && row.is_some_and(|row| (row.collection, row.object.id) == *key)
+        });
+        let in_memory = state.memtable.dead.iter().filter(|dead| !**dead).count();
+        let in_segments: usize = state
+            .segments
+            .iter()
+            .map(|segment| segment.dead.rows() - segment.dead.count())
+            .sum();
+        let rising = state.segments.windows(2).all(|two| two[0].id < two[1].id);
+        led && rising && state.live.len() == in_memory + in_segments
+    }
+
+    /// DW-694 §2.9: a flush holds the state's write lock for the rows it
+    /// keeps in memory, those written beside it, however many the tenant
+    /// has.
+    #[test]
+    fn a_flush_visits_only_the_rows_it_keeps() {
+        let rows = |ids: std::ops::Range<u128>| -> Vec<Op> {
+            ids.map(|id| upsert(0, id, id as i64)).collect()
+        };
+        for made_before in [false, true] {
+            let mut built = Built::new(&["notes"]);
+            built.commit(rows(0..20_000));
+            built.flush();
+            built.commit(rows(20_000..20_010));
+            built.state.flush_visits = 0;
+            let swapped = built.state.flushes_swapped;
+            built.flush_as(rows(30_000..30_003), made_before);
+            assert_eq!(
+                built.state.flushes_swapped - swapped,
+                usize::from(made_before)
+            );
+            let visits = built.state.flush_visits;
+            assert_eq!(visits, 3, "made before: {made_before}");
+            assert_eq!(built.state.live.len(), 20_013);
+            assert!(live_leads_to_its_rows(&built.state));
+        }
+    }
+
+    /// DW-694 §2.9: a merge holds the state's write lock for the rows of
+    /// its run, however many the tenant has beside them, older or newer.
+    #[test]
+    fn a_merge_visits_only_the_rows_of_its_run() {
+        let rows = |ids: std::ops::Range<u128>| -> Vec<Op> {
+            ids.map(|id| upsert(0, id, id as i64)).collect()
+        };
+        let mut built = Built::new(&["notes"]);
+        for ids in [0..20_000, 20_000..20_010, 20_010..20_020] {
+            built.commit(rows(ids));
+            built.flush();
+        }
+        // A later segment, which takes one row of the run from it and
+        // deletes another.
+        let mut later = rows(30_000..30_005);
+        later.extend(rows(20_000..20_001));
+        later.push(delete(0, 20_010));
+        built.commit(later);
+        built.flush();
+        assert_eq!(built.state.segments.len(), 4);
+        built.state.merge_visits = 0;
+        built.merge_of(1..3, Vec::new());
+        assert_eq!(built.state.segments.len(), 3);
+        // The run's 20 rows, two of them dead.
+        let visits = built.state.merge_visits;
+        assert_eq!(visits, 18, "entries visited");
+        assert_eq!(built.state.live.len(), 20_024);
+        assert!(live_leads_to_its_rows(&built.state));
+
+        // Reads find their segments now that ids and places differ: the
+        // later one has the id 3 and stands third.
+        let notes = CollectionName::new("notes").unwrap();
+        let filter = dense(0);
+        let listed = |state: &State| -> Vec<ObjectId> {
+            let page = state.list(&notes, Some(&filter), Some(oid(19_999)), 5);
+            page.unwrap().iter().map(Live::id).collect()
+        };
+        let next: Vec<ObjectId> = (20_000..20_005).map(oid).collect();
+        assert_eq!(listed(&built.state), next);
+        assert!(reads_its_rows(&built.state));
+        assert!(!built.state.vector_may_read_disk(&notes, oid(30_000)));
+
+        // And a run whose first id is not its first place.
+        built.commit(rows(40_000..40_003));
+        built.flush();
+        built.merge_of(2..4, Vec::new());
+        assert_eq!(built.state.segments.len(), 3);
+        assert!(live_leads_to_its_rows(&built.state));
+        assert_eq!(listed(&built.state), next);
+        assert!(reads_its_rows(&built.state));
+    }
+
+    /// Whether [`State::row`] gives every live key its own row.
+    fn reads_its_rows(state: &State) -> bool {
+        state.live.keys().all(|(collection, id)| {
+            let row = state.row(*collection, *id);
+            row.is_some_and(|row| row.id() == *id)
+        })
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+        /// The live map leads to the right rows after any run of writes,
+        /// deletes, merges and flushes, with rows written beside a flush and
+        /// without, the memtable they leave made beforehand or not.
+        #[test]
+        fn the_live_map_leads_to_its_rows_after_anything(
+            steps in proptest::collection::vec(
+                (0u8..7, 0u128..40, proptest::collection::vec((0u8..2, 0u128..40), 0..6)),
+                1..80,
+            ),
+        ) {
+            let mut built = Built::new(&["notes"]);
+            for (step, id, beside) in steps {
+                let beside = beside.into_iter().map(|(what, id)| match what {
+                    0 => delete(0, id),
+                    _ => upsert(0, id, id as i64),
+                });
+                match step {
+                    0 => built.commit(vec![upsert(0, id, id as i64)]),
+                    1 => built.commit(vec![delete(0, id)]),
+                    2 => built.commit(vec![without_vector(0, id)]),
+                    3 => built.flush_as(beside.collect(), false),
+                    4 => built.flush_as(beside.collect(), true),
+                    5 => {
+                        built.merge();
+                    }
+                    // Any two segments or more that lie together, with rows
+                    // written after the merged one is made.
+                    _ => {
+                        let held = built.state.segments.len();
+                        if held >= 2 {
+                            let start = id as usize % (held - 1);
+                            let end = start + 2 + id as usize / 7 % (held - start - 1);
+                            built.merge_of(start..end, beside.collect());
+                        }
+                    }
+                }
+                proptest::prop_assert!(live_leads_to_its_rows(&built.state));
+                proptest::prop_assert!(reads_its_rows(&built.state));
             }
         }
     }

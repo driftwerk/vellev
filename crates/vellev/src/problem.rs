@@ -204,7 +204,8 @@ fn code(error: &StorageError) -> Code {
         | E::UnsupportedVersion { .. }
         | E::Exhausted(_)
         | E::Encode(_)
-        | E::Background(_) => Code::Internal,
+        | E::Background(_)
+        | E::Panicked(_) => Code::Internal,
     }
 }
 
@@ -265,6 +266,17 @@ impl From<&StorageError> for ApiError {
                 told
             }
             (code, root) => {
+                // A restore refused for what the backup lacks is the
+                // operator's to mend, and the answer is all that says so:
+                // no secret is in it.
+                if let StorageError::BackupLacks {
+                    tenant,
+                    backup,
+                    file,
+                } = root
+                {
+                    tracing::warn!(%tenant, %backup, file, "a restore was refused: the backup lacks a file");
+                }
                 let mut told = Self::new(code, root.to_string());
                 told.problem.limit = limit(root);
                 told.problem.version = root.stored_version();
@@ -273,6 +285,10 @@ impl From<&StorageError> for ApiError {
         }
     }
 }
+
+/// How long a backup asked for under a name, while another is made, is told
+/// to wait before it asks again.
+pub const BACKUP_ASKED_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl From<NodeError> for ApiError {
     fn from(error: NodeError) -> Self {
@@ -290,17 +306,26 @@ impl From<NodeError> for ApiError {
             NodeError::NotServedHere { .. } => Self::new(Code::NotServedHere, error.to_string()),
             NodeError::BackingUp(_)
             | NodeError::Restoring(_)
+            | NodeError::SetAsideUnnamed { .. }
             | NodeError::NotLost(_)
             | NodeError::NotRestartable(_)
             | NodeError::Keyed(_) => Self::new(Code::Conflict, error.to_string()),
             NodeError::Purging { wait, .. } => {
                 Self::new(Code::Purging, error.to_string()).after(wait)
             }
-            NodeError::Opening { wait, .. } | NodeError::CopyHeld { wait, .. } => {
+            NodeError::Opening { wait, .. }
+            | NodeError::CopyHeld { wait, .. }
+            | NodeError::WaitingToReopen { wait, .. } => {
                 Self::unavailable(error.to_string()).after(wait)
             }
-            NodeError::Reused { .. } => {
+            NodeError::Reused { .. } | NodeError::ReusedBackup { .. } => {
                 Self::refused(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
+            }
+            // A backup asked for under a name, while another is made: the
+            // first may be its own, so it is to be asked for again, and is
+            // not a conflict, which a client takes as final.
+            NodeError::BackingUpAgain { .. } => {
+                Self::unavailable(error.to_string()).after(BACKUP_ASKED_AGAIN_AFTER)
             }
             NodeError::Elsewhere { .. }
             | NodeError::OlderNode { .. }
@@ -508,6 +533,70 @@ mod tests {
         assert!(problem.message.contains("position 9"), "{problem:?}");
     }
 
+    /// Everything logged while it is listened for, each line led by its level.
+    #[derive(Clone, Default)]
+    struct Warned(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warned {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!(" {}={value:?}", field.name()));
+                }
+            }
+            let mut fields = Fields(event.metadata().level().to_string());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+    }
+
+    #[test]
+    fn a_restore_refused_for_a_file_its_backup_lacks_is_logged_at_warn_by_tenant_backup_and_file() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let backup = uuid::Uuid::new_v4();
+        let lacks = StorageError::BackupLacks {
+            tenant: TenantId::new("acme").unwrap(),
+            backup,
+            file: "acme/0/segment/1.segment".into(),
+        };
+        let warned = Warned::default();
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(warned.clone()),
+            || {
+                let _ = ApiError::from(&lacks);
+            },
+        );
+        let said = warned.0.lock().unwrap().clone();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("WARN "), "{said:?}");
+        for part in ["acme", &backup.to_string(), "acme/0/segment/1.segment"] {
+            assert!(said[0].contains(part), "{part} not in {said:?}");
+        }
+        // A refusal that is not this one logs nothing at all.
+        let other = Warned::default();
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(other.clone()),
+            || {
+                // Answered as a conflict too, by the same arm, and not this
+                // refusal.
+                let _ = ApiError::from(StorageError::CollectionExists(
+                    CollectionName::new("notes").unwrap(),
+                ));
+            },
+        );
+        let logged = other.0.lock().unwrap().clone();
+        assert!(logged.is_empty(), "{logged:?}");
+    }
+
     #[test]
     fn a_backup_lacking_a_file_is_a_conflict_that_says_which_and_a_corrupt_file_is_not_told() {
         let backup = uuid::Uuid::new_v4();
@@ -541,6 +630,18 @@ mod tests {
             (StatusCode::INTERNAL_SERVER_ERROR, Code::Internal)
         );
         assert!(!problem.message.contains("segment"), "{problem:?}");
+    }
+
+    #[test]
+    fn work_that_panicked_is_answered_as_work_that_did_not_finish() {
+        for failure in [StorageError::Background, StorageError::Panicked] {
+            assert_eq!(
+                told(failure("gone".into())),
+                (StatusCode::INTERNAL_SERVER_ERROR, Code::Internal)
+            );
+            let shared = StorageError::Shared(Arc::new(failure("gone".into())));
+            assert_eq!(told(shared).1, Code::Uncertain);
+        }
     }
 
     #[test]
@@ -583,6 +684,46 @@ mod tests {
     #[test]
     fn a_request_reused_for_another_restore_is_unprocessable_and_final() {
         let reused = NodeError::Reused {
+            tenant: vellev_core::TenantId::new("acme").unwrap(),
+            request: vellev_core::RequestId::generate(),
+        };
+        let ApiError {
+            status, problem, ..
+        } = reused.into();
+        assert_eq!(
+            (status, problem.code),
+            (StatusCode::UNPROCESSABLE_ENTITY, Code::Invalid)
+        );
+    }
+
+    #[test]
+    fn a_backup_asked_for_under_a_name_while_another_is_made_is_to_be_asked_again() {
+        let request = vellev_core::RequestId::generate();
+        let again = NodeError::BackingUpAgain {
+            tenant: vellev_core::TenantId::new("acme").unwrap(),
+            request,
+        };
+        let said = again.to_string();
+        let ApiError {
+            status,
+            problem,
+            retry_after,
+        } = again.into();
+        assert_eq!(
+            (status, problem.code, retry_after),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Code::Unavailable,
+                Some(std::time::Duration::from_secs(5))
+            ),
+            "{said}"
+        );
+        assert!(problem.message.contains(&request.to_string()), "{said}");
+    }
+
+    #[test]
+    fn a_name_asked_for_another_backup_than_it_made_is_unprocessable() {
+        let reused = NodeError::ReusedBackup {
             tenant: vellev_core::TenantId::new("acme").unwrap(),
             request: vellev_core::RequestId::generate(),
         };

@@ -517,6 +517,13 @@ merges have no such limit. A share that holds, halved, under 400,000 rows of
 `vellev_segments_full_unclustered` counts the segments too large to merge
 that are searched by a scan.
 
+A restore that finds a segment's index file damaged goes on without it. The
+segment is searched by a scan until the node builds the index again, one
+segment at a time, between its merges and under the same limits.
+`vellev_segments_index_missing` counts the segments without the file. One too
+large to build under those limits is logged, searched by a scan and counted
+for good.
+
 Merges are also held to what the node is measured to hold. While its
 anonymous memory is at or past `VELLEV_MEMORY_HARD_LINE_PERCENT` (85) of the
 cgroup's `memory.max`, the node stops the merge planned last, a `compact`
@@ -863,6 +870,13 @@ call "http://127.0.0.1:8080/v1/tenants/acme/backups"                      # list
 call -X POST "http://127.0.0.1:8080/v1/tenants/acme/restore" -d '{"backup":"<id>"}'
 ```
 
+A backup asked for under an `x-vellev-request` name, as the client crate names
+every one, is made once: asked for again within a day, with the same settings,
+it is answered with the backup it made; asked for while the first is being
+made it is answered `503` with `Retry-After`, to be asked again under the same
+name; asked for with other settings under the name it is refused (422).
+Without a name a backup is made each time.
+
 A cluster that has lost a tenant takes it up again from a backup only when
 told to adopt it. Listing the backups of a tenant the cluster does not
 have, or has and has never written to, lists every backup kept under that
@@ -903,7 +917,7 @@ anything: it fails at restore for as long as it is kept.
 The same from the command line, with an admin key in `VELLEV_API_KEY`:
 
 ```sh
-vellev backup --tenant acme take
+vellev backup --tenant acme take                                # waits out a backup under way, up to an hour
 vellev backup --tenant acme list
 vellev backup --tenant acme points
 vellev backup --tenant acme restore --at 2026-10-07T08:00:00Z   # or --position N, or --backup ID
@@ -1837,6 +1851,12 @@ port never serves metrics. Unset, no metrics are served.
   each counted as at least 64 KiB.
 - `vellev_tenant_opens_total{kind}`: tenants opened as their `writer` or as
   a `copy` to read from.
+- `vellev_read_copy_reopened_total`: copies a node keeps for reads that it let
+  go because they were ahead of what the coordinator says is committed, as
+  after the coordinator's database was restored to an earlier time and
+  written on from there. The next read opens the copy afresh. At most one for
+  each tenant in a minute; a read that needs the committed state, within the
+  minute of one, is answered with a 503.
 - `vellev_reads_in_flight` and `vellev_reads_waiting`: reads holding a
   turn, and waiting for one, now.
 - `vellev_reads_in_flight_at_start`: a histogram with one observation for

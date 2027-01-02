@@ -14,7 +14,10 @@ use vellev_embed::Embedders;
 use vellev_storage::account::Account;
 use vellev_storage::coordinator::{Committed, CoordinatorError, Incarnation, LogPosition};
 use vellev_storage::format::FORMAT_VERSION;
-use vellev_storage::{Figures, Follower, Mutation, Observer, Partition, State, StorageError};
+use vellev_storage::timings::{EntryState, OpenKind};
+use vellev_storage::{
+    CaughtUp, Figures, Follower, Mutation, Observer, Partition, State, Stood, StorageError,
+};
 
 use crate::{key, Asked, Inner, Node, NodeError, Outcome, Result, Tenant};
 
@@ -83,6 +86,16 @@ impl Reader {
     /// not from the tenant's writer.
     pub fn follows(&self) -> bool {
         matches!(self.from, From::Follower(_))
+    }
+
+    /// Whether both reads are answered from the very same copy of the
+    /// tenant. For tests.
+    #[doc(hidden)]
+    pub fn same_copy(&self, other: &Reader) -> bool {
+        match (&self.from, &other.from) {
+            (From::Follower(this), From::Follower(that)) => Arc::ptr_eq(this, that),
+            _ => false,
+        }
     }
 
     /// Whether the read itself had anything costly done: the coordinator
@@ -396,7 +409,78 @@ impl Inner {
     }
 }
 
+/// How seldom a tenant's copy is let go for being ahead of the committed
+/// state (DW-1190): once in this time, reads and polling counted together.
+const REOPEN_EVERY: Duration = Duration::from_secs(60);
+
+/// A copy let go as it was ahead of the committed state, kept for
+/// [`REOPEN_EVERY`] from then, and no longer.
+#[derive(Debug)]
+pub(crate) struct Reopened {
+    at: Instant,
+    /// Whether a read refused for it within that time has been said.
+    said: bool,
+}
+
+/// What came of asking to let a copy go for being ahead of the committed
+/// state.
+#[derive(Debug, PartialEq, Eq)]
+enum LetGo {
+    /// The copy was let go, and counted.
+    Gone,
+    /// The node no longer follows this copy: another read or sweep has
+    /// replaced or dropped it. Nothing is counted.
+    Replaced,
+    /// One was let go for this less than a minute ago. `say` is whether to
+    /// say so: once in that time.
+    Within { say: bool },
+}
+
+/// Whether a committed state is below where a copy stood: the generation
+/// first, and then the position.
+fn below(committed: &Committed, stood: &Stood) -> bool {
+    (committed.generation, committed.log_position) < (stood.generation, stood.position)
+}
+
 impl crate::Open {
+    /// Forget what is older than [`REOPEN_EVERY`].
+    fn prune_reopened(&mut self, now: Instant) {
+        self.reopened
+            .retain(|_, reopened| now.saturating_duration_since(reopened.at) < REOPEN_EVERY);
+    }
+
+    /// Let go of `followed`, the copy of `tenant`, as it is ahead of the
+    /// committed state, if the node still follows this very copy and none
+    /// was let go for this in the last minute. Decided and recorded under
+    /// the one lock, so that two that find the same copy ahead at once let
+    /// it go once.
+    fn let_go_ahead(&mut self, tenant: &TenantId, followed: &Arc<Followed>, now: Instant) -> LetGo {
+        self.prune_reopened(now);
+        if !self.follows(tenant, followed) {
+            return LetGo::Replaced;
+        }
+        if let Some(reopened) = self.reopened.get_mut(tenant) {
+            let say = !std::mem::replace(&mut reopened.said, true);
+            return LetGo::Within { say };
+        }
+        self.drop_copy(tenant);
+        self.reopened.insert(
+            tenant.clone(),
+            Reopened {
+                at: now,
+                said: false,
+            },
+        );
+        LetGo::Gone
+    }
+
+    /// Whether a copy of `tenant` was let go for being ahead in the last
+    /// minute.
+    fn let_go_lately(&mut self, tenant: &TenantId, now: Instant) -> bool {
+        self.prune_reopened(now);
+        self.reopened.contains_key(tenant)
+    }
+
     /// What to wait on where no copy of `tenant` is open and none may be
     /// begun.
     fn no_copy_yet(&self, tenant: &TenantId) -> Option<watch::Receiver<()>> {
@@ -831,7 +915,7 @@ impl Node {
         tenant: &TenantId,
         warmed: Option<usize>,
     ) -> Result<(Arc<Followed>, bool)> {
-        let (following, joined, asking) = {
+        let (following, joined, asking, writer) = {
             let mut open = self.0.opened();
             if open.stopped {
                 return Err(NodeError::Stopped);
@@ -840,6 +924,12 @@ impl Node {
             if self.0.replays.marked(tenant) || open.no_copy_yet(tenant).is_some() {
                 return Err(still_opening(tenant));
             }
+            // The writer's entry as this asks, for what is recorded.
+            let writer = match open.tenants.get(tenant) {
+                Some(writer) if writer.get().is_some() => Some(EntryState::Open),
+                Some(_) => Some(EntryState::Opening),
+                None => open.closing.has(tenant).then_some(EntryState::Closing),
+            };
             let following = open.followers.entry(tenant.clone()).or_default().clone();
             following.asking.fetch_add(1, Ordering::Relaxed);
             // Beside the count, so that the read is counted as gone however
@@ -847,7 +937,7 @@ impl Node {
             let asking = Asking(self.0.clone(), tenant.clone(), following.clone());
             // What had failed before this read asked, and nothing after.
             let joined = following.failures();
-            (following, joined, asking)
+            (following, joined, asking, writer)
         };
         let opened = Arc::new(AtomicBool::new(false));
         let (inner, id, opening) = (self.0.clone(), tenant.clone(), opened.clone());
@@ -858,7 +948,17 @@ impl Node {
                     return Err(error);
                 }
                 opening.store(true, Ordering::Relaxed);
+                let partition = || key(&id).to_string();
+                let span = inner.timings.opening(partition, OpenKind::Copy, writer);
                 let opened = inner.following(&id, warmed, &following).await;
+                match &opened {
+                    Ok(copy) => {
+                        let figures = copy.figures();
+                        let rows = figures.clustered_rows + figures.plain_rows;
+                        span.opened(rows, figures.resident as u64);
+                    }
+                    Err(_) => span.failed(),
+                }
                 opened.map_err(|error| following.fails(error))
             };
             let opened = following.copy.get_or_try_init(open).await.cloned();
@@ -883,22 +983,64 @@ impl Node {
     /// `followed` brought up to what is committed now, or a copy opened
     /// afresh when it cannot follow there, with the committed state it
     /// was brought to.
+    ///
+    /// A committed state older than the copy is read once more (DW-1190): it
+    /// may have been read before another catch-up moved the copy on, which is
+    /// the ordinary race, or the database may have been restored to an
+    /// earlier time and written on, which leaves the copy holding a history
+    /// that was taken back. The second reading is compared with where the
+    /// copy stood when it judged the first, never with where it is now.
     async fn caught_up(
         &self,
         tenant: &TenantId,
         followed: Arc<Followed>,
     ) -> Result<(Arc<Followed>, Committed)> {
         let committed = self.committed(tenant).await?;
-        match followed.follower.catch_up(&committed).await {
-            Ok(_) => Ok((followed, committed)),
-            Err(error) if outgrown(&error) => {
-                self.0.forget_follower(tenant, &followed);
+        let stood = match followed.follower.catch_up_judging(&committed).await {
+            Ok(CaughtUp::To(_)) => return Ok((followed, committed)),
+            Ok(CaughtUp::Behind(stood)) => stood,
+            Err(error) => return self.outgrown_copy(tenant, followed, committed, error).await,
+        };
+        let committed = self.committed(tenant).await?;
+        if below(&committed, &stood) {
+            return match self
+                .0
+                .let_go_ahead_copy(tenant, &followed, &stood, &committed, "a read")
+            {
                 // Let go first: a writer may be waiting for it.
-                drop(followed);
-                Ok((self.copy_of(tenant).await?.0, committed))
-            }
-            Err(error) => Err(error.into()),
+                LetGo::Gone | LetGo::Replaced => {
+                    drop(followed);
+                    Ok((self.copy_of(tenant).await?.0, committed))
+                }
+                LetGo::Within { .. } => Err(NodeError::Behind(tenant.clone())),
+            };
         }
+        // At or above where the copy stood: the first reading was older than
+        // the copy only for want of a second, so the copy follows the second.
+        match followed.follower.catch_up_judging(&committed).await {
+            // Behind again is the ordinary race: the copy was moved on once
+            // more. It is answered from, as it was.
+            Ok(_) => Ok((followed, committed)),
+            Err(error) => self.outgrown_copy(tenant, followed, committed, error).await,
+        }
+    }
+
+    /// What a failure to bring `followed` up to `committed` comes to: a copy
+    /// that cannot follow there is let go and opened afresh.
+    async fn outgrown_copy(
+        &self,
+        tenant: &TenantId,
+        followed: Arc<Followed>,
+        committed: Committed,
+        error: StorageError,
+    ) -> Result<(Arc<Followed>, Committed)> {
+        if !outgrown(&error) {
+            return Err(error.into());
+        }
+        self.0.forget_follower(tenant, &followed);
+        // Let go first: a writer may be waiting for it.
+        drop(followed);
+        Ok((self.copy_of(tenant).await?.0, committed))
     }
 }
 
@@ -1150,7 +1292,8 @@ impl Inner {
                 // Both under one look: a writer that took the copy out puts
                 // it back under this lock, and its mark goes only after.
                 let (follows, marked) = {
-                    let open = inner.opened();
+                    let mut open = inner.opened();
+                    open.prune_reopened(Instant::now());
                     (open.follows(&tenant, &copy), inner.replays.marked(&tenant))
                 };
                 if !follows {
@@ -1178,8 +1321,44 @@ impl Inner {
                         continue;
                     }
                 };
-                match copy.follower.catch_up(&committed).await {
-                    Ok(_) => {}
+                match copy.follower.catch_up_judging(&committed).await {
+                    Ok(CaughtUp::To(_)) => {}
+                    // A reading older than the copy: read again, as a read
+                    // does (DW-1190). Below where the copy stood, it is let go
+                    // and nothing is opened: the next read does.
+                    Ok(CaughtUp::Behind(stood)) => {
+                        // One was let go in the last minute: none is now,
+                        // whatever a second reading says, so it is not asked
+                        // for. The next look is after it.
+                        if inner.opened().let_go_lately(&tenant, Instant::now()) {
+                            continue;
+                        }
+                        let again = inner.coordinator.committed(&key(&tenant)).await;
+                        let committed = match again {
+                            Ok(Some(committed)) => committed,
+                            Ok(None) | Err(CoordinatorError::UnknownPartition(_)) => {
+                                inner.forget_follower(&tenant, &copy);
+                                continue;
+                            }
+                            Err(error) => {
+                                tracing::warn!(%tenant, %error, "reading the committed state failed");
+                                continue;
+                            }
+                        };
+                        if below(&committed, &stood) {
+                            inner.let_go_ahead_copy(&tenant, &copy, &stood, &committed, "polling");
+                            continue;
+                        }
+                        // At or above: followed with that. Behind again is
+                        // the ordinary race, and the next look follows.
+                        match copy.follower.catch_up_judging(&committed).await {
+                            Ok(_) => {}
+                            Err(error) if outgrown(&error) => inner.forget_follower(&tenant, &copy),
+                            Err(error) => {
+                                tracing::warn!(%tenant, %error, "following the tenant failed")
+                            }
+                        }
+                    }
                     // The last thing this turn does, so the next look follows.
                     Err(error) if outgrown(&error) => inner.forget_follower(&tenant, &copy),
                     Err(error) => {
@@ -1193,6 +1372,45 @@ impl Inner {
     /// Whether `followed` is still the copy of `tenant` the node keeps.
     fn follows(&self, tenant: &TenantId, followed: &Arc<Followed>) -> bool {
         self.opened().follows(tenant, followed)
+    }
+
+    /// Let go of `followed`, the copy of `tenant` that stood at `stood`, as
+    /// `committed`, read twice, is below it (DW-1190): a database restored to
+    /// an earlier time and written on leaves a copy holding a history that was
+    /// taken back, and nothing else tells it. Once in [`REOPEN_EVERY`] for each
+    /// tenant, whoever asks, so that a coordinator that keeps answering with
+    /// an earlier state cannot have the node open a copy again and again. A
+    /// copy let go is counted and said; one refused within the time is said
+    /// once in it. `by` is who asked.
+    fn let_go_ahead_copy(
+        &self,
+        tenant: &TenantId,
+        followed: &Arc<Followed>,
+        stood: &Stood,
+        committed: &Committed,
+        by: &str,
+    ) -> LetGo {
+        let decided = self.opened().let_go_ahead(tenant, followed, Instant::now());
+        let (copy_generation, copy_position) = (stood.generation.0, stood.position.0);
+        let (generation, position) = (committed.generation.0, committed.log_position.0);
+        match &decided {
+            LetGo::Gone => {
+                self.copies_reopened.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    %tenant, by, copy_generation, copy_position, generation, position,
+                    "a copy for reads was ahead of the committed state, as after the \
+                     coordinator's database was restored: it is let go and opened afresh"
+                );
+            }
+            LetGo::Within { say: true } => tracing::warn!(
+                %tenant, by, copy_generation, copy_position, generation, position,
+                "a copy for reads is ahead of the committed state again within a minute of \
+                 the last time it was let go: reads that need the committed state are \
+                 refused until the minute is up"
+            ),
+            LetGo::Within { say: false } | LetGo::Replaced => {}
+        }
+        decided
     }
 
     /// Let go of the copy of `tenant` if it is still `followed`, so that the
@@ -1226,6 +1444,7 @@ impl Inner {
     /// number, so that the copies a node keeps fit in its memory.
     fn bound_followers(&self) {
         let mut open = self.opened();
+        open.prune_reopened(Instant::now());
         let most = self.settings.followers;
         let mut opened: Vec<(TenantId, std::time::Duration)> = open
             .followers
@@ -1572,5 +1791,55 @@ mod tests {
             "an opening no read asks for was left"
         );
         reading.copy_of(&tenant).await.unwrap();
+    }
+
+    /// A read that stops asking for an opening lets go of the one it asked
+    /// for, and of no other: where another opening has since taken the place
+    /// of the opening it asked for, as one let go and made again does, that
+    /// one is left alone.
+    #[tokio::test]
+    async fn a_read_leaving_an_opening_that_another_has_taken_the_place_of_leaves_the_other() {
+        let store = Arc::new(FailsOnce {
+            inner: ObjectBlobs::new(Arc::new(object_store::memory::InMemory::new())),
+            fails: AtomicBool::new(false),
+            panics: AtomicBool::new(false),
+        });
+        let settings = Settings {
+            warm: None,
+            ..Settings::new(NodeId::generate("node"))
+        };
+        let reading = Node::new(
+            Arc::new(MemoryCoordinator::default()),
+            store,
+            Arc::new(Embedders::new(EmbedSettings::default())),
+            settings,
+        );
+        let tenant = TenantId::new("acme").unwrap();
+        // The read that is leaving asked for this opening.
+        let leaving = {
+            let mut open = reading.0.opened();
+            open.followers.entry(tenant.clone()).or_default().clone()
+        };
+        leaving.asking.fetch_add(1, Ordering::Relaxed);
+        // Another opening, not yet opened, takes its place among the
+        // node's copies. One read asks for it, which the check under test
+        // does not look at: it goes by the opening the leaving read asked for.
+        let kept = {
+            let mut open = reading.0.opened();
+            open.drop_copy(&tenant);
+            open.followers.entry(tenant.clone()).or_default().clone()
+        };
+        kept.asking.fetch_add(1, Ordering::Relaxed);
+        // What the test stands on, not what it tests.
+        assert!(!Arc::ptr_eq(&leaving, &kept));
+
+        reading.0.asked(&tenant, &leaving);
+
+        let now = reading.0.opened().followers.get(&tenant).cloned();
+        assert!(
+            now.is_some_and(|now| Arc::ptr_eq(&now, &kept)),
+            "the opening that took its place was let go"
+        );
+        assert_eq!(leaving.asking.load(Ordering::Relaxed), 0);
     }
 }

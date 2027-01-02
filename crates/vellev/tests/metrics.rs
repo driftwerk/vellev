@@ -396,6 +396,11 @@ async fn what_waits_for_a_flush_and_flushes_that_failed_are_reported() {
     }
     let given_up = value("vellev_opens_given_up_for_a_copy_total");
     assert_eq!(given_up, Some(0.0), "{text}");
+    assert_eq!(
+        value("vellev_read_copy_reopened_total"),
+        Some(0.0),
+        "{text}"
+    );
     assert_eq!(value("vellev_tenants_freeing_bytes"), Some(0.0), "{text}");
     assert!(
         value("vellev_unflushed_rows").is_some_and(|rows| rows >= 1.0),
@@ -550,6 +555,21 @@ async fn tenants_with_a_flush_or_merge_due_are_counted() {
     served.stop().await;
 }
 
+/// PR 12: what merges wrote and lost, in rows, is on /metrics; none yet on
+/// a node that has merged nothing.
+#[tokio::test]
+async fn the_rows_merges_wrote_and_lost_are_reported() {
+    let (served, _) = embedded().await;
+    let text = served.app.metrics().encoded();
+    for family in [
+        "vellev_merge_rows_written_total",
+        "vellev_merge_rows_lost_total",
+    ] {
+        assert_eq!(sample(&text, family, &[]), Some(0.0), "{text}");
+    }
+    served.stop().await;
+}
+
 /// The segments a node's tenants hold are reported by whether they are
 /// clustered, with their rows; three notes are in no segment yet.
 #[tokio::test]
@@ -576,6 +596,70 @@ async fn segments_are_reported_by_whether_they_are_clustered() {
             "{text}"
         );
     }
+    served.stop().await;
+}
+
+/// VEL-84: a segment held without the index file it is due is counted on
+/// /metrics, and no longer once it has been given one.
+#[tokio::test]
+async fn a_segment_missing_its_index_file_is_counted() {
+    let cluster = Cluster::new();
+    // One index for a few thousand rows, and nothing sweeps.
+    let settings = |settings| Settings {
+        memory: None,
+        clustered_above: 4_000,
+        ..settings
+    };
+    let acme = TenantId::new("acme").unwrap();
+    let served = cluster.serve_unstarted_with(settings).await;
+    note_in(&served, "acme", 1).await;
+    let tenant = served.node.tenant(&acme).await.unwrap();
+    let rows: Vec<u64> = (2..=4_100).collect();
+    for batch in rows.chunks(500) {
+        let row = |&n: &u64| vellev_storage::Mutation::Upsert {
+            collection: vellev_core::CollectionName::new("notes").unwrap(),
+            id: vellev_core::ObjectId(uuid::Uuid::from_u128(u128::from(n))),
+            properties: json!({ "title": "fox", "n": n })
+                .as_object()
+                .unwrap()
+                .clone(),
+            vector: Some(vec![(n as f32).cos(), (n as f32).sin()]),
+            only_if_version: None,
+        };
+        tenant
+            .write(batch.iter().map(row).collect::<Vec<_>>())
+            .await
+            .unwrap();
+    }
+    tenant.flush().await.unwrap();
+    drop(tenant);
+    served.stop().await;
+
+    let blobs = cluster.blobs();
+    let files = blobs.list("").await.unwrap();
+    let indexes: Vec<_> = files
+        .iter()
+        .filter(|file| file.key.ends_with(".index"))
+        .collect();
+    assert!(!indexes.is_empty(), "no clustered index was made");
+    for index in indexes {
+        // The last byte, so that the checksum no longer holds.
+        let mut bytes = blobs.get(&index.key).await.unwrap().to_vec();
+        *bytes.last_mut().unwrap() ^= 0xff;
+        blobs.put(&index.key, bytes.into()).await.unwrap();
+    }
+
+    let served = cluster.serve_unstarted_with(settings).await;
+    let tenant = served.node.tenant(&acme).await.unwrap();
+    let missing = |served: &Served| {
+        let text = served.app.metrics().encoded();
+        sample(&text, "vellev_segments_index_missing", &[])
+    };
+    assert_eq!(missing(&served), Some(1.0));
+    let repaired = tenant.writer().indexes_pass(&|| false).await.unwrap();
+    assert!(repaired.is_some(), "the segment was given no index file");
+    assert_eq!(missing(&served), Some(0.0));
+    drop(tenant);
     served.stop().await;
 }
 
@@ -1194,7 +1278,7 @@ fn linux_files(current: u64, max: &str, high: &str) -> (tempfile::TempDir, Memor
     write("memory.events", "low 0\nhigh 3\nmax 4\noom 1\noom_kill 2\n");
     write(
         "memory.stat",
-        "anon 1048576\nfile 2097152\nkernel 4096\nshmem 0\nfile_mapped 8192\n",
+        "anon 1048576\nfile 2097152\nfile_dirty 12288\nkernel 4096\nshmem 0\nfile_mapped 8192\n",
     );
     let files = MemoryFiles::at(status, Some(cgroup));
     (dir, files)
@@ -1255,6 +1339,11 @@ async fn the_process_and_its_cgroups_memory_are_reported_as_linux_says() {
     assert_eq!(
         value(stat, &[("kind", "file")]),
         Some(2_097_152.0),
+        "{text}"
+    );
+    assert_eq!(
+        value(stat, &[("kind", "file_dirty")]),
+        Some(12_288.0),
         "{text}"
     );
     served.stop().await;
