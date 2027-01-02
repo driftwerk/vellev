@@ -170,16 +170,17 @@ async fn two_nodes_asking_at_once_under_one_name_make_one_backup() {
     let other = cluster.node();
     let name = RequestId::generate();
 
+    let acme = acme();
     let (a, b) = tokio::join!(
-        one.back_up_as(&acme(), Choices::new(), name),
-        other.back_up_as(&acme(), Choices::new(), name)
+        one.back_up_as(&acme, Choices::new(), name),
+        other.back_up_as(&acme, Choices::new(), name)
     );
     let mut answered = Vec::new();
     for (node, first) in [(&one, a), (&other, b)] {
         match first {
             Ok(made) => answered.push(made),
             Err(NodeError::BackingUpAgain { .. }) => {
-                let again = node.back_up_as(&acme(), Choices::new(), name).await;
+                let again = node.back_up_as(&acme, Choices::new(), name).await;
                 answered.push(again.unwrap());
             }
             Err(other) => panic!("{other}"),
@@ -338,10 +339,11 @@ impl Blobs for Held {
 async fn claim_is_free(cluster: &Cluster) -> bool {
     let probe = uuid::Uuid::new_v4();
     let hold = Duration::from_secs(60);
-    let taken = cluster.coordinator.claim_backup(&acme(), probe, None, hold);
+    let acme = acme();
+    let taken = cluster.coordinator.claim_backup(&acme, probe, None, hold);
     let taken = taken.await.unwrap();
     if taken {
-        let released = cluster.coordinator.release_backup(&acme(), probe, false);
+        let released = cluster.coordinator.release_backup(&acme, probe, false);
         released.await.unwrap();
     }
     taken
@@ -368,7 +370,10 @@ async fn made_between_the_look_and_the_claim(same: bool) {
     held.armed.store(true, Ordering::SeqCst);
     let asked = tokio::spawn({
         let second = second.clone();
-        async move { second.back_up_as(&acme(), choices, name).await }
+        async move {
+            let acme = acme();
+            second.back_up_as(&acme, choices, name).await
+        }
     });
     tokio::time::timeout(LIMIT, held.reached.notified())
         .await
