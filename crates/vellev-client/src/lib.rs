@@ -318,6 +318,24 @@ pub struct Options {
     /// [`Error::Limited`], or [`Error::Unsettled`] if an earlier try may
     /// have made the change. See also [`Client::patient`].
     pub turned_away_for: Duration,
+    /// How long a backup asked for under a name goes on being asked for,
+    /// while a node says it is being made, or the tenant's backups are
+    /// pruned, and to ask again after a wait: counted from the first
+    /// such answer. Each wait is the node's, five seconds, once for every
+    /// address asked, and none of these answers spends one of the
+    /// request's [`Self::attempts`]; other failures keep their tries. The
+    /// name makes it safe: a try that finds the backup made is answered
+    /// with it, and one that does not makes it, so it is not made twice.
+    /// Only an answer that says the request's own name counts: a node
+    /// that is unavailable for another reason keeps the request to its
+    /// tries. Once the time is up the request ends with the error of the
+    /// last answer, which says the name, for a caller that chose it with
+    /// [`Tenant::back_up_as`] to ask again under. A backup
+    /// takes as long as the tenant is large: the default is an hour, and a
+    /// backup claim lasts at most a day. Used by [`Tenant::back_up`],
+    /// [`Tenant::back_up_choosing`] and the `_as` calls; no other request
+    /// waits so.
+    pub backup_wait: Duration,
     /// The most objects [`Records::store_all`] sends in one request.
     pub batch_objects: usize,
     /// The most bytes, near enough, it sends in one request. Keep it under
@@ -379,6 +397,12 @@ impl Options {
     }
 
     #[must_use]
+    pub fn backup_wait(mut self, backup_wait: Duration) -> Self {
+        self.backup_wait = backup_wait;
+        self
+    }
+
+    #[must_use]
     pub fn batch_objects(mut self, batch_objects: usize) -> Self {
         self.batch_objects = batch_objects;
         self
@@ -404,6 +428,7 @@ impl Default for Options {
             attempts: 4,
             backoff: Duration::from_millis(100),
             turned_away_for: Duration::ZERO,
+            backup_wait: Duration::from_secs(60 * 60),
             batch_objects: 500,
             batch_bytes: 8 * 1024 * 1024,
             better_within: Duration::from_secs(2),
@@ -440,6 +465,9 @@ pub struct Client {
     inner: Arc<Inner>,
     timeout: Duration,
     turned_away_for: Duration,
+    /// Zero but for a backup asked for under a name: see
+    /// [`Options::backup_wait`].
+    backup_wait: Duration,
     strong: bool,
 }
 
@@ -503,6 +531,7 @@ impl Client {
         Ok(Self {
             timeout: options.timeout,
             turned_away_for: options.turned_away_for,
+            backup_wait: Duration::ZERO,
             strong: false,
             inner: Arc::new(Inner {
                 nodes,
@@ -549,11 +578,21 @@ impl Client {
         }
     }
 
+    /// This client waiting [`Options::backup_wait`] on a backup it is told
+    /// to ask for again.
+    fn waiting_for_backup(&self) -> Self {
+        Self {
+            backup_wait: self.inner.options.backup_wait,
+            ..self.clone()
+        }
+    }
+
     /// How many tries have been turned away for asking too much, or have
-    /// failed while such a turning away was being waited out, of this
-    /// client and every other that shares its connections, as those made
-    /// by [`Self::patient`] do: a long wait that shows no other sign can
-    /// be told of by watching it.
+    /// failed while such a turning away was being waited out, or have been
+    /// answered that a backup is to be asked for again, of this client and
+    /// every other that shares its connections, as those made by
+    /// [`Self::patient`] do: a long wait that shows no other sign can be told
+    /// of by watching it.
     pub fn times_waited(&self) -> u64 {
         self.inner.waited.load(Ordering::Relaxed)
     }
@@ -718,6 +757,8 @@ impl Client {
         let mut unsure = false;
         // When the request was first turned away.
         let mut turned_away = None;
+        // When a backup was first told to be asked for again.
+        let mut told_again = None;
         // A node's word that it cannot use the model for this write.
         let mut cannot = None;
         loop {
@@ -727,6 +768,9 @@ impl Client {
                 Kind::Write(request) => (None, Some(request)),
             };
             let answer = asking.once(node, &method, path, body, after, request).await;
+            // Whether this try's failure gave its try back already, as a
+            // backup told to ask again does.
+            let mut spared = false;
             let tried = match answer {
                 Ok(answer) if whole(&answer) => {
                     self.learnt().entry(tenant.cloned()).or_default().node = node;
@@ -785,6 +829,29 @@ impl Client {
                     let Some(tried) = tried else {
                         return settled(Err(failure), unsure);
                     };
+                    // A named backup told to ask again spends no try while
+                    // it is within its time. It is told so by the node saying
+                    // its own name, as no other refusal does: a node that is
+                    // unavailable for some other reason keeps the tries.
+                    if let (
+                        Kind::Write(name),
+                        Error::Api {
+                            code: Code::Unavailable,
+                            wait: Some(_),
+                            message,
+                            ..
+                        },
+                    ) = (kind, &failure)
+                    {
+                        if !self.backup_wait.is_zero() && message.contains(&name.to_string()) {
+                            let since = *told_again.get_or_insert_with(Instant::now);
+                            if since.elapsed() < self.backup_wait {
+                                schedule.spare();
+                                spared = true;
+                                self.inner.waited.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
                     let write = matches!(kind, Kind::Write(_));
                     if write && failure.code() == Some(Code::ModelUnavailable) {
                         cannot.get_or_insert(failure);
@@ -816,7 +883,7 @@ impl Client {
             // Turned away and still waiting, however else a try fails.
             let waiting =
                 turned_away.is_some_and(|since: Instant| since.elapsed() < self.turned_away_for);
-            if waiting && matches!(tried, Tried::MayPass | Tried::Busy(_)) {
+            if waiting && !spared && matches!(tried, Tried::MayPass | Tried::Busy(_)) {
                 schedule.spare();
                 self.inner.waited.fetch_add(1, Ordering::Relaxed);
             }
@@ -1034,16 +1101,63 @@ impl Tenant {
     }
 
     /// Back this tenant up now; needs an admin key, and a node with a
-    /// backup store. A try sent again after its answer was lost makes
-    /// another backup, or is refused as a conflict while the first runs.
+    /// backup store. The call names the backup afresh, and sends the name on
+    /// every try, so that a try sent again after its answer was lost is
+    /// answered with the backup the first made and not makes another, and
+    /// one that meets the first still being made asks again for up to
+    /// [`Options::backup_wait`]. A call of yours that fails, or whose
+    /// process ends, and is made again names a backup afresh: to go on
+    /// asking for the one, and to ask under the name an error says, name it
+    /// yourself with [`Self::back_up_as`].
+    ///
+    /// Before this name was sent, a try sent again made another backup, or
+    /// was refused as a conflict while the first ran. A node of a release
+    /// before it ignores the name, and a backup asked for while another is
+    /// made is refused so still.
     pub async fn back_up(&self) -> Result<Backup> {
-        self.repeated(Method::POST, "/backups", None::<&()>).await
+        self.back_up_as(RequestId::generate()).await
     }
 
     /// [`Self::back_up`], holding or leaving out the collections `asked`
     /// names, for this backup alone.
     pub async fn back_up_choosing(&self, asked: &BackupRequest) -> Result<Backup> {
-        self.repeated(Method::POST, "/backups", Some(asked)).await
+        self.back_up_choosing_as(RequestId::generate(), asked).await
+    }
+
+    /// [`Self::back_up`] under a name of the caller's own, kept for as long
+    /// as the caller wants the one backup: asked again under it, after a
+    /// failure, a restart of the caller's process or a wait longer than
+    /// [`Options::backup_wait`], it is answered with the backup the name
+    /// made, or makes it, and does not make another. A backup is answered
+    /// so for a day after it was taken; a name is of one tenant, and
+    /// another backup under it is made after that. The same name asked
+    /// with other settings is refused.
+    pub async fn back_up_as(&self, name: RequestId) -> Result<Backup> {
+        self.named_backup(name, None).await
+    }
+
+    /// [`Self::back_up_choosing`] under a name of the caller's own: see
+    /// [`Self::back_up_as`].
+    pub async fn back_up_choosing_as(
+        &self,
+        name: RequestId,
+        asked: &BackupRequest,
+    ) -> Result<Backup> {
+        self.named_backup(name, Some(asked)).await
+    }
+
+    async fn named_backup(&self, name: RequestId, asked: Option<&BackupRequest>) -> Result<Backup> {
+        let path = self.path("/backups");
+        self.client
+            .waiting_for_backup()
+            .ask(
+                Kind::Write(name),
+                Method::POST,
+                &path,
+                asked,
+                Some(&self.id),
+            )
+            .await
     }
 
     /// This tenant's backups, oldest first; needs an admin key.

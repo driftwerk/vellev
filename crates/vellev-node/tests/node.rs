@@ -19,8 +19,8 @@ use vellev_core::{
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{
     BackupStage, ClaimClock, Freshness, Marked, Node, NodeError, OpeningHeld, Reader,
-    RequestBounds, Served, Settings, ShippedPoint, Tenant, LET_GO_FLUSH_WITHIN, LOOKED_OVER_EVERY,
-    RELEASES_AT_ONCE, RELEASE_WITHIN, REMEMBERED, WORST_BACKUPS,
+    RequestBounds, Served, Settings, ShippedPoint, Tenant, WithoutOpening, LET_GO_FLUSH_WITHIN,
+    LOOKED_OVER_EVERY, RELEASES_AT_ONCE, RELEASE_WITHIN, REMEMBERED, WORST_BACKUPS,
 };
 use vellev_storage::backups::{Backup, Backups, DELETED_AT_ONCE};
 use vellev_storage::blobs::{Blobs, CachedBlobs, Listed, ObjectBlobs};
@@ -29,7 +29,7 @@ use vellev_storage::coordinator::{
     KeyHash, Lease, LogPosition, ManualClock, MemoryCoordinator, PartitionKey, Point, RestorePoint,
     Restored, TenantKey, Versions, MAX_BACKUP_HOLD,
 };
-use vellev_storage::format::{decode_head, Head};
+use vellev_storage::format::{decode_head, Head, Manifest};
 use vellev_storage::{
     Batch, Mutation, Outcome, Receipt, Refused, State, StorageError, Transfers, Writer,
 };
@@ -82,6 +82,14 @@ struct Store {
     /// Set for every read to fail as one does whose work off the async
     /// threads panicked.
     reads_panicked: AtomicBool,
+    /// Set for every read of a log file to fail as one does whose work off
+    /// the async threads panicked, as a replay does that cannot get through
+    /// one.
+    logs_panicked: AtomicBool,
+    /// As `logs_panicked`, for every read of a checkpoint.
+    checkpoints_panicked: AtomicBool,
+    /// As `logs_panicked`, for every read of the one file under this key.
+    panicked_file: std::sync::Mutex<Option<String>>,
     /// Set for the next read to fail, and no other.
     failing_once: AtomicBool,
     /// How long each read takes, when reads are to be slow.
@@ -263,7 +271,11 @@ impl Blobs for Store {
             self.segments_waited_for.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
         }
-        if self.reads_panicked.load(Ordering::SeqCst) {
+        let log = key.ends_with(".log") && self.logs_panicked.load(Ordering::SeqCst);
+        let checkpoint =
+            key.ends_with(".manifest") && self.checkpoints_panicked.load(Ordering::SeqCst);
+        let named = self.panicked_file.lock().unwrap().as_deref() == Some(key);
+        if log || checkpoint || named || self.reads_panicked.load(Ordering::SeqCst) {
             return Err(StorageError::Panicked(format!("{key} panicked")));
         }
         let once = self.failing_once.swap(false, Ordering::SeqCst);
@@ -349,6 +361,9 @@ impl Cluster {
                 panicking_flushes: std::sync::Mutex::default(),
                 panicking_reads: std::sync::Mutex::default(),
                 reads_panicked: AtomicBool::new(false),
+                logs_panicked: AtomicBool::new(false),
+                checkpoints_panicked: AtomicBool::new(false),
+                panicked_file: std::sync::Mutex::default(),
                 segments_written: AtomicUsize::new(0),
                 logs_written: AtomicUsize::new(0),
                 failing_once_landed: AtomicBool::new(false),
@@ -6201,6 +6216,420 @@ async fn a_restore_from_shipped_of_what_was_not_shipped_is_refused_and_changes_n
     }
     let opened = node.tenant(&acme).await.unwrap();
     assert!(opened.read(|state| state.get(&notes(), id(2)).is_some()));
+}
+
+/// The position "acme" is committed to.
+async fn committed_at(cluster: &Cluster) -> LogPosition {
+    let committed = cluster.coordinator.committed(&key("acme")).await;
+    committed.unwrap().unwrap().log_position
+}
+
+/// Restore `name` from elsewhere without opening it, as `by` says, to the
+/// backup `kept` or to what was shipped up to `at`, accepting `accepting`
+/// set aside: the commit that restored it, and what came of it.
+async fn restored_without_opening(
+    node: &Node,
+    name: &TenantId,
+    by: RestoreBy,
+    kept: &Backup,
+    at: LogPosition,
+    request: RequestId,
+    accepting: Option<(LogPosition, LogPosition)>,
+) -> Result<(LogPosition, Option<WithoutOpening>), NodeError> {
+    match by {
+        RestoreBy::Point => unreachable!("restored from elsewhere only"),
+        RestoreBy::Backup => node
+            .restore_backup_without_opening(name, kept.id, request, accepting)
+            .await
+            .map(|(restored, without)| (restored.position, without)),
+        RestoreBy::Shipped => node
+            .restore_shipped_without_opening(name, ShippedPoint::Position(at), request, accepting)
+            .await
+            .map(|restored| (restored.restored.position, restored.without_opening)),
+    }
+}
+
+/// The checkpoint "acme" is committed to, whose head is one.
+async fn committed_checkpoint(cluster: &Cluster) -> Manifest {
+    let committed = cluster.coordinator.committed(&key("acme")).await;
+    let head = committed.unwrap().unwrap().manifest.unwrap().0;
+    let bytes = cluster.store.get(&head).await.unwrap();
+    match decode_head(&head, &bytes).unwrap() {
+        Head::Manifest(manifest) => manifest,
+        Head::Log(_) => panic!("{head} is no checkpoint"),
+    }
+}
+
+/// "acme" backed up, shipped, and written to since, its node shut down.
+struct Since {
+    cluster: Cluster,
+    backup: Arc<dyn Blobs>,
+    kept: Backup,
+    /// The position shipped.
+    at: LogPosition,
+    /// The request that made the collection "more", since.
+    request: RequestId,
+}
+
+impl Since {
+    async fn new() -> Self {
+        let (cluster, first, backup) = shipping_cluster();
+        let acme = tenant("acme");
+        // A collection left out of backups needs a later format.
+        let format = vellev_storage::format::LEFT_OUT_FORMAT;
+        cluster.coordinator.raise_format(format).await.unwrap();
+        first.ready().await.unwrap();
+        created_with_notes(&first, &acme).await;
+        written(&first, &acme, vec![note(1, "fox", None)])
+            .await
+            .unwrap();
+        // A checkpoint, which the restore's is to follow.
+        first.tenant(&acme).await.unwrap().flush().await.unwrap();
+        let kept = first.back_up(&acme).await.unwrap();
+        shipped_through(&cluster, &first, &backup, &acme).await;
+        let at = committed_at(&cluster).await;
+        let request = RequestId::generate();
+        let opened = first.tenant(&acme).await.unwrap();
+        opened.write(more(request)).await.unwrap();
+        written(&first, &acme, vec![note(2, "hen", None)])
+            .await
+            .unwrap();
+        timely("the first node's shutdown", first.shutdown()).await;
+        Self {
+            cluster,
+            backup,
+            kept,
+            at,
+            request,
+        }
+    }
+
+    async fn node(&self) -> Node {
+        let node = self.cluster.node_from(Settings {
+            backups: Some(self.backup.clone()),
+            backups_scheduled: false,
+            ..self.cluster.settings()
+        });
+        node.ready().await.unwrap();
+        node
+    }
+
+    /// The first position a restore `by` sets aside, and the last.
+    async fn aside(&self, by: RestoreBy) -> (LogPosition, LogPosition) {
+        let from = match by {
+            RestoreBy::Backup => self.kept.partitions[0].position,
+            RestoreBy::Point | RestoreBy::Shipped => self.at,
+        };
+        (LogPosition(from.0 + 1), committed_at(&self.cluster).await)
+    }
+}
+
+/// A batch that makes the collection "more", as `request` asks.
+fn more(request: RequestId) -> Batch {
+    let Mutation::CreateCollection(mut collection) = schema(EmbeddingProvider::None) else {
+        unreachable!("a schema makes a collection");
+    };
+    collection.name = CollectionName::new("more").unwrap();
+    collection.backup = false;
+    Batch {
+        request: Some(request),
+        mutations: vec![Mutation::CreateCollection(collection)],
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_whose_replay_panics_is_restored_from_elsewhere_once_what_is_set_aside_is_named() {
+    for by in [RestoreBy::Backup, RestoreBy::Shipped] {
+        let since = Since::new().await;
+        let (cluster, acme) = (&since.cluster, tenant("acme"));
+        let aside = since.aside(by).await;
+        cluster.store.logs_panicked.store(true, Ordering::SeqCst);
+        let node = since.node().await;
+        let opened = node.tenant(&acme).await;
+        assert!(opened.is_err(), "{by:?}: it opens");
+
+        let request = RequestId::generate();
+        let short = (aside.0, LogPosition(aside.1 .0 - 1));
+        let long = (aside.0, LogPosition(aside.1 .0 + 1));
+        let restore = |accepting| {
+            restored_without_opening(&node, &acme, by, &since.kept, since.at, request, accepting)
+        };
+        for accepting in [None, Some(short), Some(long)] {
+            let refused = restore(accepting).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(NodeError::SetAsideUnnamed { first, last, .. }) if (first, last) == aside
+                ),
+                "{by:?}, accepting {accepting:?}: {refused:?}"
+            );
+        }
+        assert_eq!(
+            committed_at(cluster).await,
+            aside.1,
+            "{by:?}: refused, yet committed"
+        );
+
+        let (_, without) = restore(Some(aside)).await.unwrap();
+
+        let without = without.unwrap();
+        assert_eq!(without.set_aside, Some(aside), "{by:?}");
+        assert!(without.unread > 0, "{by:?}");
+        assert!(!without.checkpoint_unreached, "{by:?}");
+        // No id a commit it could not read made is given again.
+        let manifest = committed_checkpoint(cluster).await;
+        assert!(manifest.next_collection_id > 1 << 20, "{by:?}");
+        // The logs still panic: what was restored replays none of them.
+        let opened = timely("the open after", node.tenant(&acme)).await.unwrap();
+        assert!(opened.read(|state| state.get(&notes(), id(1)).is_some()));
+        assert!(opened.read(|state| state.get(&notes(), id(2)).is_none()));
+    }
+}
+
+#[tokio::test]
+async fn a_restore_without_opening_keeps_ids_answers_and_the_chain_and_can_be_asked_again() {
+    for by in [RestoreBy::Backup, RestoreBy::Shipped] {
+        let since = Since::new().await;
+        let (cluster, acme) = (&since.cluster, tenant("acme"));
+        let aside = since.aside(by).await;
+        let node = since.node().await;
+        let request = RequestId::generate();
+        let restore = |accepting| {
+            restored_without_opening(&node, &acme, by, &since.kept, since.at, request, accepting)
+        };
+
+        let (position, without) = restore(Some(aside)).await.unwrap();
+
+        assert_eq!(without.unwrap().unread, 0, "{by:?}");
+        assert!(position > aside.1);
+        let manifest = committed_checkpoint(cluster).await;
+        // "notes" and "more" were made: neither id is given again.
+        assert_eq!(manifest.next_collection_id, 2, "{by:?}");
+        // "more" was made left out of backups, and stays noted as such.
+        assert_eq!(manifest.left_out.len(), 1, "{by:?}");
+        assert!(
+            manifest
+                .answered
+                .iter()
+                .any(|(_, answered)| answered.request == since.request),
+            "{by:?}"
+        );
+        let prev = manifest.prev.expect("the checkpoint before");
+        assert!(prev.contains("/manifest/"), "{by:?}: {prev}");
+        // Asked again, it is answered as it was and not made twice.
+        let again = restore(Some(aside)).await.unwrap();
+        assert_eq!(again, (position, None), "{by:?}");
+        // The same request accepting something else asks another restore.
+        let other = restore(None).await;
+        assert!(
+            matches!(other, Err(NodeError::Reused { .. })),
+            "{by:?}: {other:?}"
+        );
+        // A write answered before the restore is not made again by it.
+        let opened = node.tenant(&acme).await.unwrap();
+        opened.write(more(since.request)).await.unwrap();
+        let name = CollectionName::new("more").unwrap();
+        assert!(opened.read(|state| state.collection(&name).is_none()));
+    }
+}
+
+#[tokio::test]
+async fn a_restore_that_reaches_no_checkpoint_gives_out_no_id_made_after_what_it_restores() {
+    let since = Since::new().await;
+    let (cluster, acme) = (&since.cluster, tenant("acme"));
+    let aside = since.aside(RestoreBy::Backup).await;
+    cluster.store.logs_panicked.store(true, Ordering::SeqCst);
+    let node = since.node().await;
+    let restore = |kept: Backup, accepting| {
+        let (node, acme) = (node.clone(), acme.clone());
+        async move {
+            // Past the millisecond the last restore gave ids out from.
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let request = RequestId::generate();
+            node.restore_backup_without_opening(&acme, kept.id, request, Some(accepting))
+                .await
+                .unwrap()
+                .1
+                .unwrap()
+        }
+    };
+    let first = restore(since.kept.clone(), aside).await;
+    assert!(!first.checkpoint_unreached);
+    cluster.store.logs_panicked.store(false, Ordering::SeqCst);
+    // A backup whose ids are past those passed over once, and a collection
+    // made after it, which takes the next of them.
+    let kept = node.back_up(&acme).await.unwrap();
+    let target = committed_checkpoint(cluster).await.next_collection_id;
+    let opened = node.tenant(&acme).await.unwrap();
+    opened.write(more(RequestId::generate())).await.unwrap();
+    let from = kept.partitions[0].position;
+    let aside = (LogPosition(from.0 + 1), committed_at(cluster).await);
+    cluster.store.logs_panicked.store(true, Ordering::SeqCst);
+    cluster
+        .store
+        .checkpoints_panicked
+        .store(true, Ordering::SeqCst);
+
+    let second = restore(kept, aside).await;
+
+    assert!(second.checkpoint_unreached);
+    cluster
+        .store
+        .checkpoints_panicked
+        .store(false, Ordering::SeqCst);
+    let manifest = committed_checkpoint(cluster).await;
+    // "more" took the id `target`.
+    assert!(manifest.next_collection_id > target + 1);
+    assert_eq!(manifest.prev, None);
+
+    // Once more, to the older backup, with what passed ids over unread:
+    // the ids given out since are passed over too.
+    let opened = node.tenant(&acme).await.unwrap();
+    opened.write(more(RequestId::generate())).await.unwrap();
+    let taken = manifest.next_collection_id;
+    let from = since.kept.partitions[0].position;
+    let aside = (LogPosition(from.0 + 1), committed_at(cluster).await);
+    cluster.store.logs_panicked.store(true, Ordering::SeqCst);
+    cluster
+        .store
+        .checkpoints_panicked
+        .store(true, Ordering::SeqCst);
+    restore(since.kept.clone(), aside).await;
+    cluster
+        .store
+        .checkpoints_panicked
+        .store(false, Ordering::SeqCst);
+    let manifest = committed_checkpoint(cluster).await;
+    assert!(manifest.next_collection_id > taken);
+}
+
+#[tokio::test]
+async fn a_walk_back_to_the_first_commit_counts_as_whole_without_a_checkpoint() {
+    let (cluster, first, backup) = shipping_cluster();
+    let acme = tenant("acme");
+    created_with_notes(&first, &acme).await;
+    let kept = first.back_up(&acme).await.unwrap();
+    written(&first, &acme, vec![note(1, "fox", None)])
+        .await
+        .unwrap();
+    timely("the first node's shutdown", first.shutdown()).await;
+    let committed = cluster.coordinator.committed(&key("acme")).await;
+    let committed = committed.unwrap().unwrap();
+    let head = committed.manifest.unwrap().0;
+    assert!(head.ends_with(".log"), "{head}: never a checkpoint");
+    *cluster.store.panicked_file.lock().unwrap() = Some(head);
+    let node = cluster.node_from(Settings {
+        backups: Some(backup),
+        backups_scheduled: false,
+        ..cluster.settings()
+    });
+    let from = kept.partitions[0].position;
+    let aside = (LogPosition(from.0 + 1), committed.log_position);
+
+    let (_, without) = node
+        .restore_backup_without_opening(&acme, kept.id, RequestId::generate(), Some(aside))
+        .await
+        .unwrap();
+
+    let without = without.unwrap();
+    assert_eq!(without.unread, 1);
+    assert!(!without.checkpoint_unreached);
+}
+
+#[tokio::test]
+async fn a_restore_without_opening_is_refused_where_another_node_holds_the_tenant() {
+    let since = Since::new().await;
+    let acme = tenant("acme");
+    let aside = since.aside(RestoreBy::Backup).await;
+    let holder = since.node().await;
+    let held = holder.tenant(&acme).await.unwrap();
+    let other = since.node().await;
+
+    // Twice: a refusal leaves nothing behind that would refuse the next.
+    for _ in 0..2 {
+        let refused = other
+            .restore_backup_without_opening(
+                &acme,
+                since.kept.id,
+                RequestId::generate(),
+                Some(aside),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(NodeError::Elsewhere { .. })),
+            "{refused:?}"
+        );
+    }
+    held.write(vec![note(3, "owl", None)]).await.unwrap();
+}
+
+#[tokio::test]
+async fn shipping_goes_on_past_a_restore_without_opening_and_can_bring_back_what_it_set_aside() {
+    let since = Since::new().await;
+    let (cluster, acme) = (&since.cluster, tenant("acme"));
+    let aside = since.aside(RestoreBy::Backup).await;
+    let node = cluster.node_from(Settings {
+        backups: Some(since.backup.clone()),
+        backups_scheduled: false,
+        shipping: true,
+        ..cluster.settings()
+    });
+    node.ready().await.unwrap();
+    let before = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    assert!(before.base.is_some(), "{before:?}");
+    restored_without_opening(
+        &node,
+        &acme,
+        RestoreBy::Backup,
+        &since.kept,
+        since.at,
+        RequestId::generate(),
+        Some(aside),
+    )
+    .await
+    .unwrap();
+    let after = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    assert_eq!(
+        after.base, before.base,
+        "the run of shipping was based again"
+    );
+
+    shipped_through(cluster, &node, &since.backup, &acme).await;
+    let forward = ShippedPoint::Position(aside.1);
+    let restored = node
+        .restore_shipped(&acme, forward, RequestId::generate())
+        .await;
+
+    restored.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    assert!(opened.read(|state| state.get(&notes(), id(2)).is_some()));
+}
+
+#[tokio::test]
+async fn a_restore_without_opening_refused_leaves_the_tenant_this_node_serves_as_it_was() {
+    for by in [RestoreBy::Backup, RestoreBy::Shipped] {
+        let since = Since::new().await;
+        let acme = tenant("acme");
+        let node = since.node().await;
+        let opened = node.tenant(&acme).await.unwrap();
+
+        let refused = restored_without_opening(
+            &node,
+            &acme,
+            by,
+            &since.kept,
+            since.at,
+            RequestId::generate(),
+            None,
+        )
+        .await;
+
+        assert!(
+            matches!(refused, Err(NodeError::SetAsideUnnamed { .. })),
+            "{by:?}: {refused:?}"
+        );
+        opened.write(vec![note(3, "owl", None)]).await.unwrap();
+    }
 }
 
 #[tokio::test]

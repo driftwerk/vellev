@@ -57,6 +57,8 @@ use crate::timings::{
 use crate::{Refusal, Result, StorageError};
 use vellev_index::stop::Stop;
 
+mod unreplayed;
+
 /// How many times a commit whose outcome is unknown is tried. Repeating is
 /// safe because the coordinator accepts an identical commit twice.
 const COMMIT_ATTEMPTS: u32 = 3;
@@ -3361,6 +3363,10 @@ pub struct Writer {
     /// Set while the writer was opened where what is committed is lost,
     /// and nothing has yet been put back: see [`Self::open_lost`].
     lost: AtomicBool,
+    /// See [`Self::unread`].
+    unread: usize,
+    /// See [`Self::checkpoint_unreached`].
+    checkpoint_unreached: bool,
     /// Set while a sweep spares the tenant for the merge under way, so that
     /// no other merge or rows pass begins: read and set under `merge_stop`'s
     /// lock, and cleared by a use of the tenant.
@@ -4094,6 +4100,8 @@ impl Writer {
             passed_over: AtomicU64::new(0),
             merges_closed: AtomicBool::new(false),
             lost: AtomicBool::new(false),
+            unread: 0,
+            checkpoint_unreached: false,
             merges_spared: AtomicBool::new(false),
             merges_refused: AtomicU64::new(0),
             rows_passes: Arc::default(),

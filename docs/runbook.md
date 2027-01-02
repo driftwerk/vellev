@@ -279,6 +279,66 @@ each, and a tenant's backup claim keeps two nodes from backing it up at
 once, as before; a backup not made before the next is due is not made again
 beside it.
 
+## A backup asked for twice
+
+`POST /v1/tenants/{tenant}/backups` takes the request name every write and
+restore takes, `x-vellev-request`, a UUID. The backup made under a name
+keeps the name in its own record, in the backup store, and answers it for a
+day after it was taken:
+
+- **Asked again after the first finished:** the same backup is answered
+  (`201`, same id and position); nothing is copied or pruned, and the
+  schedule's last backup time does not move.
+- **Asked again while the first is still being made** (or its tenant's
+  backups are being pruned, or a scheduled pass has the claim, and no backup
+  carries the name yet): `503`, code `unavailable`, `Retry-After: 5`, saying
+  to ask again under the same request. A name whose backup is complete is
+  answered `201` even while another holds the claim. It is not a `409`: a client takes a conflict as final and would ask under another name,
+  making a second backup. It counts in no backup metric (a claim not taken
+  is not a failure), but it is a `5xx` of the route.
+- **The same name with other settings** (another `collections` choice):
+  `422`, and nothing is made. A name stands for what was asked, not for what
+  came of it.
+- **The first failed:** no record, so the name is free and the ask makes the
+  backup.
+- **After a day, or once pruning has removed the backup:** the name is free
+  and the ask makes a new backup.
+- **With no name:** as before: a backup each time, and `409` while another
+  is made.
+
+The client crate names every backup: `Tenant::back_up` and
+`back_up_choosing` generate a name for the call and send it on every try, and
+ask again, for up to `Options::backup_wait` (an hour by default; it does not
+use up the request's tries), while the node says to ask again. **What changes
+for a caller of `back_up`, and for `vellev backup take`:** a backup asked for
+while another is made no longer fails at once with a conflict; it waits for
+the first, up to an hour, and a try sent again after its answer was lost
+returns the backup the first made. A caller that wants a backup to go on
+being asked for across calls, or a restart of its process, keeps a name of its
+own and uses `back_up_as` or `back_up_choosing_as`. One that wants the old
+answer sends the request itself with no name. `vellev backup take` prints
+nothing while it waits, and gives up after an hour or so with the last
+refusal; only a refusal that names the request's own name is waited out that
+way, so a node that is unavailable for another reason ends the command as
+it did, after a few tries.
+
+Looking for a name lists the tenant's backup records and reads those of the
+last day, each time it is asked, before the claim and again under it: a
+client waiting out a backup adds one such look every five seconds.
+
+During a rolling deploy a repeat that reaches a node of the release before
+makes another backup, as it did: that node ignores the name. Ask for no
+backup under a name while one runs, or accept the second.
+
+**Before deploying, check the rules on the `5xx` share of requests.** A client
+waiting out a backup sends a try about every five seconds, and each is a `503`
+that the node counts in the route's `5xx` class (`vellev_http_requests_total`
+with `status="5xx"`), where before it was a single `409`. The backup alerts
+here stand on `vellev_backups_overdue` and
+`vellev_backup_failures_total` and are not affected. An alert on the `5xx`
+share of all requests, or of this route, may see a long backup; read it
+before the release and exempt or re-scope it if it would.
+
 ## Alerting on continuous backup (DW-668)
 
 With `VELLEV_BACKUP_SHIPPING=true` (off unless set; needs
@@ -717,7 +777,10 @@ Three clocks matter, and nothing checks that they agree:
 - **The object store** dates every file as it is written.
 - **Each node's clock** decides, at clean-up, how old a file is: a file is
   old once the store's date for it is more than the window and the grace
-  behind the node's clock.
+  behind the node's clock. A restore without opening that cannot read every
+  commit also gives out collection ids from it: they are not used again only
+  if that node's clock is not behind the clock that gave out the last such
+  ids by more than the time between.
 
 What can go wrong, each in one direction only:
 
@@ -956,9 +1019,69 @@ Above 0, find the panic in the log and see whether it began with a release. If
 it did, roll back. If it is one tenant's, its data is the suspect. A restore
 is let through while the tenant waits, and ends the wait if it succeeds, but
 it opens the tenant first. So it helps where a flush, maintenance or a commit
-panics: restore the tenant to before the trouble. It does not help where
-opening panics: there, roll back the release if it began with one, and
-otherwise tell the maintainers. Tell them the panic's message either way.
+panics: restore the tenant to before the trouble.
+
+Where opening panics, in this order:
+
+1. If it began with a release, roll back. Nothing is lost.
+2. Otherwise send the maintainers the panic's message: a release that reads
+   the log loses nothing either.
+3. Only where the tenant must be back before a fix, restore it without
+   opening it (below), knowing what that sets aside.
+
+Tell the maintainers the panic's message whatever the case.
+
+### Restoring without opening the tenant
+
+For a tenant whose log cannot be replayed, on a node with a backup store:
+
+    vellev backup restore --without-opening --shipped-position <n>
+
+or with `--backup <id>`, `--shipped-at` or `--shipped-latest`. Pick a point
+**before** the commit at fault: what is restored is loaded, and one that
+holds that commit fails as opening did. `--shipped-latest` usually holds it.
+Over the API it is `{"without_opening": {"from": {"backup": "..."}}}` or
+`{"without_opening": {"from": {"shipped": "latest"}}}` on
+`POST /v1/tenants/{tenant}/restore`, an admin's call like any restore.
+
+Everything committed after what is restored is **set aside**: every write
+acknowledged since leaves the tenant, sound ones with the one at fault. So
+the first try is refused as a conflict that names the positions, and changes
+nothing. Ask again with `--accepting <first> <last>` (`"accepting":
+{"first": n, "last": m}`). If more has been committed meanwhile, it is
+refused again with the new positions. A point from which nothing was
+committed since needs no `accepting`.
+
+The answer says `set_aside`, and the node logs `a restore set aside what was
+committed`. The restore deletes nothing, and shipping goes on over the
+set-aside commits, so once the fault is fixed a restore from the shipped log
+to one of those positions brings the writes back (and sets aside what was
+written in between). The node's cleaning removes them from the tenant's own
+store as it does other history, once it is older than the restore window.
+
+The restore reads the log, to keep collection ids unused again and requests
+already answered from being made twice. A commit it cannot read is passed
+over, and the answer counts them in `unread`. Their requests are then not
+remembered: a client that retries a write answered in one makes it again.
+
+`checkpoint_unreached` in the answer says more may not be kept than `unread`
+commits hold: neither a checkpoint nor the tenant's first commit was reached,
+so nothing from before what was read is kept. Requests answered there are
+forgotten, and collections left out of backups there are no longer noted.
+Collection ids are still not used again, provided the clocks agree (see
+"Clocks"). The restore's checkpoint then follows none, so cleaning removes
+none of the older history until that checkpoint is itself older than the
+restore window.
+
+If such a commit is missing and was not yet shipped, shipping stops when it
+meets it (`vellev_shipping_partitions_stalled`). Asking the same restore
+again, with the same `x-vellev-request`, bases it at the restore's
+checkpoint. Only the API can name a request, so where commits may be missing,
+restore over the API with that header.
+
+It is not a way past a checkpoint, segment or log of the chosen point that
+cannot be loaded from the backup store, nor past a fault in the code that
+loads them: the restore then fails before its commit and changes nothing.
 
 The limits: each node keeps its own count, so another may try the tenant once
 the lease runs out, and a restart forgets it. An open that ends in a panic is
