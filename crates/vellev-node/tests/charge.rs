@@ -1588,7 +1588,8 @@ fn cost_of_booking_a_build() {
     ] {
         for built in [Built::ByFlush] {
             for run in 1..=3 {
-                for mode in [Mode::Plain, Mode::Booked] {
+                // Booked first this time: the run before had Plain first.
+                for mode in [Mode::Booked, Mode::Plain] {
                     alone(async {
                         let global = cost(shape, lot, built, mode, run).await;
                         if mode == Mode::Booked {
@@ -1605,6 +1606,13 @@ fn cost_of_booking_a_build() {
             globals.push((shape, LOT, Built::ByMerge, Mode::Broken, global));
         });
     }
+    for (shape, lot) in [
+        (Shape::Notes, LOT),
+        (Shape::Passages, LOT),
+        (Shape::Passages, 50_000),
+    ] {
+        alone(weighed(shape, lot));
+    }
     // The planted break is caught, and nothing else is taken for it.
     for (shape, lot, built, mode, global) in globals {
         assert_eq!(
@@ -1613,6 +1621,57 @@ fn cost_of_booking_a_build() {
             "{shape:?} {lot} {built:?} {mode:?}: {global} bytes given to the global pool"
         );
     }
+}
+
+/// What makes up the difference between what is held and what is counted: a
+/// node that has merged (booked) and one that only read the segment back, each
+/// with its state's structures emptied one at a time.
+async fn weighed(shape: Shape, lot: u128) {
+    use vellev_storage::measure;
+    measure::BOOK.store(false, Ordering::SeqCst);
+    measure::BREAK.store(false, Ordering::SeqCst);
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = unflushing(&coordinator, &blobs);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    first.create_tenant(&tenant).await.unwrap();
+    let writer = first.tenant(&tenant).await.unwrap();
+    writer.write(vec![shaped(shape)]).await.unwrap();
+    for at in 0..3 {
+        lot_flushed(&writer, shape, lot, at).await;
+    }
+    drop(writer);
+    first.shutdown().await;
+    drop(first);
+
+    for merged_here in [true, false] {
+        let holding = unflushing(&coordinator, &blobs);
+        let writer = holding.tenant(&tenant).await.unwrap();
+        if merged_here {
+            lot_flushed(&writer, shape, lot, 3).await;
+            quiet(&holding, "after the fourth flush").await;
+            measure::BOOK.store(true, Ordering::SeqCst);
+            let account = vellev_storage::account::Account::new();
+            account.of(writer.writer().merge()).await.unwrap();
+            measure::BOOK.store(false, Ordering::SeqCst);
+            quiet(&holding, "after the merge").await;
+        }
+        assert_eq!(segment_rows(&writer).len(), 1);
+        holding.sweep_now().await;
+        let counted = holding.resident();
+        let uncharged = writer.read(|state| state.uncharged_share());
+        let with = settled(None).await;
+        let parts = writer.writer().weigh_state(&|| HELD.load(Ordering::SeqCst));
+        drop(writer);
+        holding.shutdown().await;
+        drop(holding);
+        let held = with - settled(None).await;
+        figure(format!(
+            "WEIGH {shape:?} lot {lot} merged_here {merged_here}: held {held}; counted {counted}; \
+             uncharged_share {uncharged}; parts {parts:?}"
+        ));
+    }
+    measure::taken();
 }
 
 /// This much given to the global pool's threads by a booked build is a

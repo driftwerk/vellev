@@ -7064,6 +7064,11 @@ impl Writer {
         self.partition.state.republish();
     }
 
+    /// Measured, not for merge: see [`State::weigh`].
+    pub fn weigh_state(&self, held: &dyn Fn() -> isize) -> Vec<(&'static str, isize)> {
+        self.partition.changing(|state| state.weigh(held))
+    }
+
     /// Carry out the merge the partition most needs, if any: replace a run
     /// of segments with one holding their live rows, in a checkpoint that
     /// also flushes what is unflushed, as [`Self::flush`] does. Both

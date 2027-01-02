@@ -3059,6 +3059,36 @@ impl State {
         segments + self.built_charge() + self.memtable.charged
     }
 
+    /// Measured, not for merge: empty each of these in turn, and say what
+    /// `held` fell by as it went. The state is of no use afterwards.
+    pub(crate) fn weigh(&mut self, held: &dyn Fn() -> isize) -> Vec<(&'static str, isize)> {
+        let mut parts = vec![
+            (
+                "row_size",
+                isize::try_from(std::mem::size_of::<Row>()).unwrap_or(0),
+            ),
+            (
+                "memtable_rows_capacity",
+                isize::try_from(self.memtable.rows.capacity()).unwrap_or(0),
+            ),
+        ];
+        macro_rules! gone {
+            ($name:literal, $part:expr) => {{
+                let before = held();
+                drop(std::mem::take($part));
+                parts.push(($name, before - held()));
+            }};
+        }
+        gone!("memtable_rows", &mut self.memtable.rows);
+        gone!("memtable_dead", &mut self.memtable.dead);
+        gone!("memtable_rest", &mut self.memtable);
+        gone!("answers", &mut self.answers);
+        gone!("since", &mut self.since);
+        gone!("corpora", &mut self.corpora);
+        gone!("live", &mut self.live);
+        parts
+    }
+
     /// Measured, not for merge: what [`Self::built_charge`] would add were it
     /// not capped at the rows live when it was charged.
     pub fn uncharged_share(&self) -> isize {
