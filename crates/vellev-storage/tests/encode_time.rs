@@ -5,7 +5,6 @@ mod common;
 use std::time::Instant;
 
 use common::*;
-use serde_json::Map;
 use vellev_core::Object;
 use vellev_storage::format::Op;
 
@@ -15,8 +14,7 @@ fn object(n: u32, words: usize, vector: bool) -> Object {
     let text: Vec<String> = (0..words)
         .map(|at| format!("pas{}", (n as usize * 7 + at * 13) % 5_000))
         .collect();
-    let mut properties = Map::new();
-    properties.insert("body".into(), text.join(" ").into());
+    let properties = BTreeMap::from([("body".to_string(), Value::Text(text.join(" ")))]);
     Object {
         id: ObjectId(uuid::Uuid::from_u128(u128::from(n))),
         properties,
