@@ -1588,8 +1588,11 @@ fn cost_of_booking_a_build() {
     ] {
         for built in [Built::ByFlush] {
             for run in 1..=3 {
-                // Booked first this time: the run before had Plain first.
-                for mode in [Mode::Booked, Mode::Plain] {
+                // Which of the two is booked, the merge that sets the flush up
+                // and the flush, each way; in another order each run.
+                let mut modes = [Mode::Plain, Mode::Booked, Mode::SetupOnly, Mode::FlushOnly];
+                modes.rotate_left(run - 1);
+                for mode in modes {
                     alone(async {
                         let global = cost(shape, lot, built, mode, run).await;
                         if mode == Mode::Booked {
@@ -1606,13 +1609,6 @@ fn cost_of_booking_a_build() {
             globals.push((shape, LOT, Built::ByMerge, Mode::Broken, global));
         });
     }
-    for (shape, lot) in [
-        (Shape::Notes, LOT),
-        (Shape::Passages, LOT),
-        (Shape::Passages, 50_000),
-    ] {
-        alone(weighed(shape, lot));
-    }
     // The planted break is caught, and nothing else is taken for it.
     for (shape, lot, built, mode, global) in globals {
         assert_eq!(
@@ -1623,55 +1619,17 @@ fn cost_of_booking_a_build() {
     }
 }
 
-/// What makes up the difference between what is held and what is counted: a
-/// node that has merged (booked) and one that only read the segment back, each
-/// with its state's structures emptied one at a time.
-async fn weighed(shape: Shape, lot: u128) {
-    use vellev_storage::measure;
-    measure::BOOK.store(false, Ordering::SeqCst);
-    measure::BREAK.store(false, Ordering::SeqCst);
-    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
-    let blobs = Watched::new();
-    let first = unflushing(&coordinator, &blobs);
-    let tenant = TenantId::new(TENANTS[0]).unwrap();
-    first.create_tenant(&tenant).await.unwrap();
-    let writer = first.tenant(&tenant).await.unwrap();
-    writer.write(vec![shaped(shape)]).await.unwrap();
-    for at in 0..3 {
-        lot_flushed(&writer, shape, lot, at).await;
-    }
-    drop(writer);
-    first.shutdown().await;
-    drop(first);
-
-    for merged_here in [true, false] {
-        let holding = unflushing(&coordinator, &blobs);
-        let writer = holding.tenant(&tenant).await.unwrap();
-        if merged_here {
-            lot_flushed(&writer, shape, lot, 3).await;
-            quiet(&holding, "after the fourth flush").await;
-            measure::BOOK.store(true, Ordering::SeqCst);
-            let account = vellev_storage::account::Account::new();
-            account.of(writer.writer().merge()).await.unwrap();
-            measure::BOOK.store(false, Ordering::SeqCst);
-            quiet(&holding, "after the merge").await;
-        }
-        assert_eq!(segment_rows(&writer).len(), 1);
-        holding.sweep_now().await;
-        let counted = holding.resident();
-        let uncharged = writer.read(|state| state.uncharged_share());
-        let with = settled(None).await;
-        let parts = writer.writer().weigh_state(&|| HELD.load(Ordering::SeqCst));
-        drop(writer);
-        holding.shutdown().await;
-        drop(holding);
-        let held = with - settled(None).await;
-        figure(format!(
-            "WEIGH {shape:?} lot {lot} merged_here {merged_here}: held {held}; counted {counted}; \
-             uncharged_share {uncharged}; parts {parts:?}"
-        ));
-    }
-    measure::taken();
+/// The page faults and the CPU time, in clock ticks, of the process so far.
+fn spent() -> (u64, u64) {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    // The fields after the command's name, which may hold spaces.
+    let after = stat.rsplit(')').next().unwrap_or_default();
+    let fields: Vec<u64> = after
+        .split_whitespace()
+        .map(|field| field.parse().unwrap_or(0))
+        .collect();
+    let at = |n: usize| fields.get(n).copied().unwrap_or(0);
+    (at(7), at(11) + at(12))
 }
 
 /// This much given to the global pool's threads by a booked build is a
@@ -1686,6 +1644,10 @@ enum Mode {
     Booked,
     /// Booked, with the planted break.
     Broken,
+    /// The merge that sets a flush up booked, and the flush not.
+    SetupOnly,
+    /// The flush booked, and the merge that set it up not.
+    FlushOnly,
 }
 
 /// The rows measured: those the counts were first taken of, or rows shaped as
@@ -1823,7 +1785,7 @@ async fn cost(shape: Shape, lot: u128, built: Built, mode: Mode, run: usize) -> 
     if built == Built::ByFlush {
         // Booked as the flush measured is, so that what is counted of the
         // tenant afterwards has the merged segment's charge too.
-        if mode == Mode::Booked {
+        if matches!(mode, Mode::Booked | Mode::SetupOnly) {
             measure::BOOK.store(true, Ordering::SeqCst);
             let account = vellev_storage::account::Account::new();
             account.of(writer.writer().merge()).await.unwrap();
@@ -1838,10 +1800,12 @@ async fn cost(shape: Shape, lot: u128, built: Built, mode: Mode, run: usize) -> 
     measure::taken();
     let before = settled(None).await;
     PEAK.store(HELD.load(Ordering::SeqCst), Ordering::SeqCst);
-    measure::BOOK.store(mode != Mode::Plain, Ordering::SeqCst);
+    let booked = !matches!(mode, Mode::Plain | Mode::SetupOnly);
+    measure::BOOK.store(booked, Ordering::SeqCst);
     measure::BREAK.store(mode == Mode::Broken, Ordering::SeqCst);
     GLOBAL.store(0, Ordering::SeqCst);
     let account = vellev_storage::account::Account::new();
+    let (faults, ticks) = spent();
     let began = Instant::now();
     let measured = async {
         match built {
@@ -1852,11 +1816,12 @@ async fn cost(shape: Shape, lot: u128, built: Built, mode: Mode, run: usize) -> 
         }
     };
     match mode {
-        Mode::Plain => measured.await,
+        Mode::Plain | Mode::SetupOnly => measured.await,
         // Everything the merge or flush does is booked, up to its charge.
-        Mode::Booked | Mode::Broken => account.of(measured).await,
+        Mode::Booked | Mode::Broken | Mode::FlushOnly => account.of(measured).await,
     }
     let wall = began.elapsed();
+    let (faults, ticks) = (spent().0 - faults, spent().1 - ticks);
     quiet(&holding, "after what is measured").await;
     let peak = PEAK.load(Ordering::SeqCst);
     let costs = measure::taken();
@@ -1882,7 +1847,8 @@ async fn cost(shape: Shape, lot: u128, built: Built, mode: Mode, run: usize) -> 
     figure(format!(
         "BOOK {shape:?} lot {lot} {built:?} {mode:?} run {run}: rows {}; build_us {}; wall_ms {}; \
          peak_rise {rise}; peak {peak}; held {held}; counted {counted}; charged {}; \
-         uncharged_share {uncharged}; global {global}; segments {segments:?}",
+         uncharged_share {uncharged}; global {global}; segments {segments:?}; faults {faults}; \
+         cpu_ticks {ticks}",
         cost.rows,
         cost.build.as_micros(),
         wall.as_millis(),
