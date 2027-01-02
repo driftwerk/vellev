@@ -1183,7 +1183,10 @@ const CODING_EACH_ROW: f64 = 64.0;
 const CODE_EACH_ROW: f64 = 12.0;
 /// What a segment's encoding holds at its crest, for each byte of its frame:
 /// the frame, once, as it is counted first and written where it stays (see
-/// [`crate::format::encode_as`]).
+/// [`crate::format::encode_as`]). An index file holds beside it what each of
+/// its clusters is made into to be written, a cluster at a time: little where
+/// they are of a size, but up to twice the file again where one holds most of
+/// the rows, which nothing reckons.
 pub const ENCODED_AT_PEAK: f64 = 1.0;
 
 impl Reckoning {

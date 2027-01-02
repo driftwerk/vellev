@@ -414,9 +414,9 @@ pub fn encode<T: Serialize>(kind: Kind, value: &T) -> Result<Bytes> {
 /// `value` framed as a file of `kind`, stamped as format `version`.
 ///
 /// It is serialized twice, to be counted and then written after room for
-/// the header, so that the frame is all that is held of it: a body built
-/// first, in a buffer grown by doubling and then copied, holds two to three
-/// times as much.
+/// the header, so that no body is held beside the frame: one built first, in
+/// a buffer grown by doubling and then copied, holds two to three times as
+/// much.
 pub fn encode_as<T: Serialize>(kind: Kind, version: u16, value: &T) -> Result<Bytes> {
     let unencoded = |error: &dyn std::fmt::Display| StorageError::Encode(error.to_string());
     let mut counted = Counted(0);
@@ -450,8 +450,8 @@ impl std::io::Write for Counted {
     }
 }
 
-/// A frame whose body `fill` writes in place, for one too large to build
-/// first and copy. `fill` must append exactly `length` bytes.
+/// A frame whose body `fill` writes in place, its length known beforehand.
+/// `fill` must append exactly `length` bytes.
 pub(crate) fn framed(
     kind: Kind,
     version: u16,

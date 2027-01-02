@@ -1001,12 +1001,11 @@ const PEAK_TOLD_TO: f64 = 0.001;
 ///
 /// What this holds of the tokens themselves differs by shape, and only Wide
 /// text's peak tells of them. At 768 dimensions, passages lose a quarter from
-/// the stage that indexes them, but encoding the segment, with its body and
-/// its frame both held, comes to as much as that stage held before, and sets
-/// the peak now, so that a build keeping a chunk's tokens on for longer
-/// stays under it unseen here: the peak of an open, which encodes nothing,
-/// is what bites on tokens at passages (see below). Wide text's tokens hold
-/// more than encoding does, and chunks must save 15% of it. The count of
+/// the stage that indexes them, and another stage may then set the peak, so
+/// that a build keeping a chunk's tokens on for longer stays under it unseen
+/// here: the peak of an open, which encodes nothing, is what bites on tokens
+/// at passages (see below). Wide text's tokens set the peak of their build,
+/// and chunks must save 15% of it. The count of
 /// rows held is what the build says: it cannot see tokens kept on after they
 /// are indexed. Each merge holds the reckoning's bounds too.
 ///
@@ -1798,11 +1797,7 @@ async fn a_file_is_held_once_as_it_is_encoded() {
     use vellev_index::clustered::ClusteredIndex;
     use vellev_storage::format::Op;
     let _alone = ALONE.lock().await;
-    let text = |n: u32| {
-        let mut properties = Map::new();
-        properties.insert("body".into(), format!("{n:01000}").into());
-        properties
-    };
+    let text = |n: u32| BTreeMap::from([("body".to_string(), Value::Text(format!("{n:01000}")))]);
     let row = |n: u32, vector: Option<Vec<f32>>, properties| Object {
         id: ObjectId(uuid::Uuid::from_u128(u128::from(n))),
         properties,
@@ -1836,7 +1831,7 @@ async fn a_file_is_held_once_as_it_is_encoded() {
             ops: (0..rows)
                 .map(|n| Op::Upsert {
                     collection: CollectionId(0),
-                    object: row(n, Some(vec![n as f32; WIDE]), Map::new()),
+                    object: row(n, Some(vec![n as f32; WIDE]), BTreeMap::new()),
                 })
                 .collect(),
             answered: vec![],
