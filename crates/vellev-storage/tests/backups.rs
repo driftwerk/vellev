@@ -504,15 +504,12 @@ impl Blobs for Batches {
     async fn delete_many(
         &self,
         keys: &[String],
-        _tenant: &TenantId,
-        ask: Option<&dyn Held>,
+        tenant: &TenantId,
+        held: &dyn Held,
     ) -> vellev_storage::Result<()> {
-        let noted = (keys.len(), ask.is_some());
+        let noted = (keys.len(), held.asked_at_send());
         self.batches.lock().unwrap().push(noted);
-        for key in keys {
-            self.inner.delete(key).await?;
-        }
-        Ok(())
+        self.inner.delete_many(keys, tenant, held).await
     }
 }
 
@@ -554,6 +551,47 @@ async fn files_are_deleted_a_batch_a_call_and_only_such_a_right_goes_with_it() {
     let lost = delete(store.as_ref(), &tenant, &keys, &Claimed(false)).await;
     assert!(lost.is_err());
     assert!(store.batches.lock().unwrap().is_empty());
+}
+
+/// A right that is still held for so many times of asking.
+struct StillFor(AtomicUsize);
+
+#[async_trait]
+impl Held for StillFor {
+    async fn held(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
+    fn still(&self) -> bool {
+        let left = self
+            .0
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            });
+        left.is_ok()
+    }
+}
+
+/// Deleted one a request, each key asks the right as its own delete starts:
+/// one lost between two of a batch stops the rest.
+#[tokio::test]
+async fn a_right_lost_within_a_batch_stops_the_deletes_not_yet_started() {
+    let tenant = TenantId::new("a").unwrap();
+    let keys: Vec<_> = (0..4).map(|n| format!("k/{n}")).collect();
+    let bulk_off = ObjectBlobs::new(Arc::new(InMemory::new())).deleting_singly();
+    for store in [memory(), Arc::new(bulk_off) as Arc<dyn Blobs>] {
+        for key in &keys {
+            store.put(key, Bytes::from("x")).await.unwrap();
+        }
+        // Once for the batch, and once for its first key.
+        let right = StillFor(AtomicUsize::new(2));
+        assert!(delete(store.as_ref(), &tenant, &keys, &right)
+            .await
+            .is_err());
+        assert_eq!(store.list("k/").await.unwrap().len(), 3);
+    }
 }
 
 #[tokio::test]

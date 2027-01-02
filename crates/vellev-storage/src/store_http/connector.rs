@@ -3,6 +3,7 @@
 //! side's pool: GET and HEAD are reads, everything else, LIST too, is other.
 //! A request for any other host goes to the library's plain client.
 
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -12,6 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::stream::{FuturesUnordered, StreamExt as _};
 use http::Method;
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
@@ -21,25 +23,89 @@ use object_store::client::{
 };
 use object_store::ClientOptions;
 use tokio::sync::{mpsc, oneshot};
+use vellev_core::TenantId;
 
 use super::pool::{failed, Pool};
 use super::share::{Permit, Share};
+use crate::backups::Held;
+use crate::StorageError;
 
-/// What goes with one bulk delete, and with the single deletes that stand in
-/// for one: set over the call, and read here in the same task.
+/// What goes with the deletes of one batch, set over them by [`under_right`]
+/// and read here in the same task.
 #[derive(Clone, Debug)]
-pub(crate) struct BulkCall {
+struct BulkCall {
     /// The batch's tenant, which a `?delete`, naming no key, is ranked by.
-    pub(crate) tenant: String,
+    tenant: String,
     /// The status of the last reply to a `?delete`; 0 before any.
-    pub(crate) status: Arc<AtomicU16>,
+    status: Arc<AtomicU16>,
     /// Where the caller's right to delete is asked again, once a connection
-    /// is in hand; none where there is no right to lose.
-    pub(crate) asking: Option<mpsc::UnboundedSender<oneshot::Sender<bool>>>,
+    /// is in hand.
+    asking: mpsc::UnboundedSender<oneshot::Sender<bool>>,
 }
 
 tokio::task_local! {
-    pub(crate) static BULK: BulkCall;
+    static BULK: BulkCall;
+}
+
+/// Run `deletes`, of `tenant` under `held`, and say beside them whether each
+/// request of theirs may still be sent. Every request, and every try of one,
+/// asks once it has its permit and its connection: [`Held::still`], after
+/// [`Held::held`] where the right is [`Held::asked_at_send`]. A no gives the
+/// request up unsent and fails the call as `Unheld`. A store that is not
+/// built on [`StoreConnector`] asks nothing here, and its caller's own check
+/// before each delete stands.
+///
+/// What no check covers is a request already sent: a right lost after it
+/// covers every key in it, [`crate::backups::DELETED_AT_ONCE`] (16) for a
+/// bulk delete. A claim is taken for held for two thirds of its hold, and
+/// nothing is sent after that; the last third is at least the longest one
+/// request may take, so it ends before another can claim. The clean-up of a
+/// removed tenant has no claim and no deadline, so that does not bound how
+/// old its yes may be: only the request's own bound does. And the last ask is
+/// made as the request is handed to its connection, not at the socket's write.
+///
+/// `status` is left with that of the last reply to a bulk delete.
+pub(crate) async fn under_right<T>(
+    tenant: &TenantId,
+    held: &dyn Held,
+    status: Arc<AtomicU16>,
+    deletes: impl Future<Output = crate::Result<T>>,
+) -> crate::Result<T> {
+    let (asking, mut asked) = mpsc::unbounded_channel::<oneshot::Sender<bool>>();
+    let call = BulkCall {
+        tenant: tenant.to_string(),
+        status,
+        asking,
+    };
+    let deletes = BULK.scope(call, deletes);
+    tokio::pin!(deletes);
+    // Answered beside the requests, each of which waits for its answer
+    // inside its own bound.
+    let mut answering = FuturesUnordered::new();
+    let mut refused = false;
+    let done = loop {
+        tokio::select! {
+            biased;
+            done = &mut deletes => break done,
+            Some(told) = answering.next() => {
+                let (answer, yes): (oneshot::Sender<bool>, bool) = told;
+                refused |= !yes;
+                // Gone if its request was given up meanwhile.
+                let _ = answer.send(yes);
+            }
+            Some(answer) = asked.recv() => {
+                answering.push(async move {
+                    let renewed =
+                        !held.asked_at_send() || held.held().await.unwrap_or(false);
+                    (answer, renewed && held.still())
+                });
+            }
+        }
+    };
+    match done {
+        Err(_) if refused => Err(StorageError::Unheld(tenant.clone())),
+        done => done,
+    }
 }
 
 /// Whether the caller still says yes. No answer is a no.
@@ -208,7 +274,7 @@ impl HttpService for Routed {
         };
         let call = BULK.try_with(Clone::clone).ok();
         let asking = match delete {
-            true => call.as_ref().and_then(|call| call.asking.clone()),
+            true => call.as_ref().map(|call| call.asking.clone()),
             false => None,
         };
         let sending = side.pool.send(request, allowed(asking));

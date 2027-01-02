@@ -30,16 +30,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::stream::{FuturesUnordered, StreamExt as _};
+use futures::stream::StreamExt as _;
 use futures::FutureExt as _;
 use object_store::{
     GetOptions, GetRange, GetResultPayload, MultipartUpload, ObjectStore, PutMode, PutOptions,
     PutPayload,
 };
-use tokio::sync::{mpsc, oneshot};
 use vellev_core::TenantId;
 
-use crate::backups::Held;
+use crate::backups::{still, Held};
 use crate::budget::{Budget, CacheMax, CacheStats, EVICTING_MARK, EVICT_LOCK};
 use crate::cache_counts::CacheCounts;
 use crate::coordinator::{Generation, LogPosition, PartitionKey};
@@ -47,8 +46,33 @@ use crate::failures::{store_fault, Failures, StoreFault, StoreOp};
 use crate::format::verify;
 use crate::spill::{left_behind, SpillsCounted, SPILL_EXTENSION};
 pub use crate::spill::{Spill, SpillFigures, Spills, SpillsTold};
-use crate::store_http::{BulkCall, BULK};
+use crate::store_http::under_right;
 use crate::{Result, StorageError};
+
+/// Delete `key` if `held` still is, asked as this delete starts.
+async fn delete_held<B: Blobs + ?Sized>(
+    store: &B,
+    tenant: &TenantId,
+    key: &str,
+    held: &dyn Held,
+) -> Result<()> {
+    still(held, tenant)?;
+    store.delete(key).await
+}
+
+/// One [`Blobs::delete`] a key of `keys`, together, each through
+/// [`delete_held`]. Run under [`under_right`], so that a request which then
+/// waits for a permit asks again once it has it.
+pub(crate) async fn each_deleted<B: Blobs + ?Sized>(
+    store: &B,
+    tenant: &TenantId,
+    keys: &[String],
+    held: &dyn Held,
+) -> Result<()> {
+    let deletes = keys.iter().map(|key| delete_held(store, tenant, key, held));
+    futures::future::try_join_all(deletes).await?;
+    Ok(())
+}
 
 /// Every call must end: whatever a store waits on, another machine or a
 /// local disk, it gives up after a while of its own, as [`ObjectBlobs`] and
@@ -145,18 +169,16 @@ pub trait Blobs: fmt::Debug + Send + Sync {
     }
     /// Remove a file; one that is not there is no error.
     async fn delete(&self, key: &str) -> Result<()>;
-    /// Remove `keys`, all of `tenant`, as one call: by default one
-    /// [`Self::delete`] a key, together. With `ask`, a store that can asks it
-    /// once more right before each request is sent, and sends none on a no.
-    /// A store over another that bounds or notes a delete forwards this.
-    async fn delete_many(
-        &self,
-        keys: &[String],
-        _tenant: &TenantId,
-        _ask: Option<&dyn Held>,
-    ) -> Result<()> {
-        futures::future::try_join_all(keys.iter().map(|key| self.delete(key))).await?;
-        Ok(())
+    /// Remove `keys`, all of `tenant`, as one call, under `held`: by default
+    /// one [`Self::delete`] a key, together, each started only while `held`
+    /// still is. On a store built on [`crate::store_http::StoreConnector`]
+    /// each request, and each try of one, also asks once it has its permit
+    /// and its connection, and none is sent on a no; on any other store the
+    /// check as the delete starts is the last. A store over another that
+    /// bounds or notes a delete forwards this.
+    async fn delete_many(&self, keys: &[String], tenant: &TenantId, held: &dyn Held) -> Result<()> {
+        let deletes = each_deleted(self, tenant, keys, held);
+        under_right(tenant, held, Arc::default(), deletes).await
     }
     /// How long after a put or delete has failed, or been given up, a
     /// request it sent may still land: the longest the store waits on any
@@ -2056,55 +2078,24 @@ impl Blobs for ObjectBlobs {
         }
     }
 
-    async fn delete_many(
-        &self,
-        keys: &[String],
-        tenant: &TenantId,
-        ask: Option<&dyn Held>,
-    ) -> Result<()> {
-        let Some(bulk) = &self.bulk else {
-            futures::future::try_join_all(keys.iter().map(|key| self.delete(key))).await?;
-            return Ok(());
-        };
-        let (asking, mut asked) = mpsc::unbounded_channel::<oneshot::Sender<bool>>();
+    async fn delete_many(&self, keys: &[String], tenant: &TenantId, held: &dyn Held) -> Result<()> {
         let status = Arc::new(AtomicU16::new(0));
-        let call = BulkCall {
-            tenant: tenant.to_string(),
-            status: status.clone(),
-            asking: ask.is_some().then_some(asking),
-        };
-        let in_one = keys.len() > 1 && bulk.load(Ordering::SeqCst);
-        let sent = BULK.scope(call, async {
-            if in_one {
-                return self.delete_in_one(keys).await;
+        let bulk = self.bulk.as_ref();
+        let bulk = bulk.filter(|bulk| keys.len() > 1 && bulk.load(Ordering::SeqCst));
+        let sent = under_right(tenant, held, status.clone(), async {
+            if bulk.is_none() {
+                return each_deleted(self, tenant, keys, held).await;
             }
-            futures::future::try_join_all(keys.iter().map(|key| self.delete(key))).await?;
-            Ok(())
+            // One request for all of them, asked about here and again once
+            // it has its permit: a right lost after it has gone covers
+            // every key in it ([`under_right`]).
+            still(held, tenant)?;
+            self.delete_in_one(keys).await
         });
-        tokio::pin!(sent);
-        // Answered beside the requests, each of which waits for its answer
-        // inside its own bound.
-        let mut answering = FuturesUnordered::new();
-        let sent = loop {
-            tokio::select! {
-                biased;
-                sent = &mut sent => break sent,
-                Some((answer, yes)) = answering.next() => {
-                    let answer: oneshot::Sender<bool> = answer;
-                    // Gone if its request was given up meanwhile.
-                    let _ = answer.send(yes);
-                }
-                Some(answer) = asked.recv() => {
-                    let Some(ask) = ask else { continue };
-                    answering.push(async move {
-                        (answer, ask.held().await.unwrap_or(false))
-                    });
-                }
-            }
-        };
+        let sent = sent.await;
         if sent.is_err()
             && matches!(status.load(Ordering::SeqCst), 501 | 405)
-            && bulk.swap(false, Ordering::SeqCst)
+            && bulk.is_some_and(|bulk| bulk.swap(false, Ordering::SeqCst))
         {
             tracing::warn!("the store cannot delete in bulk: deleting one file at a time from now");
         }

@@ -66,7 +66,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 use vellev_core::{CollectionName, Partition as PartitionNumber, TenantId};
 
-use crate::blobs::{is_plain, Blobs, Layout, Listed, Local, Transfers};
+use crate::blobs::{each_deleted, is_plain, Blobs, Layout, Listed, Local, Transfers};
 use crate::coordinator::{
     Clock, ClusterId, Coordinator, Identity, Incarnation, Lineage, LogPosition, PartitionKey,
     SystemClock, TenantKey,
@@ -75,6 +75,7 @@ use crate::format::{CollectionId, Framed};
 use crate::lean::{self, Lean};
 use crate::partition::Partition;
 use crate::piecewise::Attempt;
+use crate::store_http::under_right;
 use crate::summaries::{HeldBack, Memory, Names, Summaries, Summary, Tag};
 use crate::{Result, StorageError};
 
@@ -127,7 +128,7 @@ pub trait Held: Send + Sync {
 }
 
 /// `Unheld` for `tenant` unless `held` still is.
-fn still(held: &dyn Held, tenant: &TenantId) -> Result<()> {
+pub(crate) fn still(held: &dyn Held, tenant: &TenantId) -> Result<()> {
     if held.still() {
         return Ok(());
     }
@@ -1296,11 +1297,8 @@ impl Backups {
             if !held.held().await? {
                 return Err(StorageError::Unheld(tenant.clone()));
             }
-            let deletes = batch.iter().map(|key| async move {
-                still(held, tenant)?;
-                self.store.delete(key).await
-            });
-            futures::future::try_join_all(deletes).await?;
+            let deletes = each_deleted(self.store.as_ref(), tenant, batch, held);
+            under_right(tenant, held, Arc::default(), deletes).await?;
         }
         Ok(())
     }
@@ -1619,8 +1617,7 @@ pub async fn delete(
             return Err(StorageError::Unheld(tenant.clone()));
         }
         still(held, tenant)?;
-        let ask = held.asked_at_send().then_some(held);
-        store.delete_many(batch, tenant, ask).await?;
+        store.delete_many(batch, tenant, held).await?;
     }
     Ok(())
 }

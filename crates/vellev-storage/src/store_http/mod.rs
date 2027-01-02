@@ -16,4 +16,4 @@ pub use connector::{Side, StoreConnector};
 pub use pool::Pool;
 pub use share::{Permit, Share};
 
-pub(crate) use connector::{BulkCall, BULK};
+pub(crate) use connector::under_right;

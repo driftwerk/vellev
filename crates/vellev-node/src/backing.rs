@@ -1508,10 +1508,10 @@ impl Blobs for Within {
         &self,
         keys: &[String],
         tenant: &TenantId,
-        ask: Option<&dyn Held>,
+        held: &dyn Held,
     ) -> vellev_storage::Result<()> {
         let named = keys.first().map_or("", String::as_str);
-        self.bounded(named, self.inner.delete_many(keys, tenant, ask))
+        self.bounded(named, self.inner.delete_many(keys, tenant, held))
             .await
     }
     /// As the store gives the file, each part given up once it has taken
@@ -1603,10 +1603,10 @@ impl Blobs for Deleting {
         &self,
         keys: &[String],
         tenant: &TenantId,
-        ask: Option<&dyn Held>,
+        held: &dyn Held,
     ) -> vellev_storage::Result<()> {
         self.sent.store(true, Ordering::SeqCst);
-        self.inner.delete_many(keys, tenant, ask).await
+        self.inner.delete_many(keys, tenant, held).await
     }
 }
 
@@ -2432,13 +2432,29 @@ mod tests {
             &self,
             keys: &[String],
             _tenant: &TenantId,
-            _ask: Option<&dyn Held>,
+            _held: &dyn Held,
         ) -> vellev_storage::Result<()> {
             self.batches.lock().unwrap().push(keys.len());
             if self.hangs {
                 std::future::pending::<()>().await;
             }
             Ok(())
+        }
+    }
+
+    /// A right that is never lost.
+    struct Kept;
+
+    #[async_trait::async_trait]
+    impl Held for Kept {
+        async fn held(&self) -> vellev_storage::Result<bool> {
+            Ok(true)
+        }
+        async fn confirmed(&self) -> vellev_storage::Result<bool> {
+            Ok(true)
+        }
+        fn still(&self) -> bool {
+            true
         }
     }
 
@@ -2453,9 +2469,9 @@ mod tests {
         };
         let tenant = TenantId::new("a").unwrap();
         let keys = ["a".to_string(), "b".to_string()];
-        within.delete_many(&keys, &tenant, None).await.unwrap();
+        within.delete_many(&keys, &tenant, &Kept).await.unwrap();
         assert!(!sent.load(Ordering::SeqCst));
-        deleting.delete_many(&keys, &tenant, None).await.unwrap();
+        deleting.delete_many(&keys, &tenant, &Kept).await.unwrap();
         assert!(sent.load(Ordering::SeqCst), "noted as sent");
         assert_eq!(*inner.batches.lock().unwrap(), [2, 2]);
         assert_eq!(inner.alone.load(Ordering::SeqCst), 0);
@@ -2471,7 +2487,7 @@ mod tests {
         let tenant = TenantId::new("a").unwrap();
         let keys = ["file".to_string(), "other".to_string()];
         let started = Instant::now();
-        unanswered_within(within.delete_many(&keys, &tenant, None).await);
+        unanswered_within(within.delete_many(&keys, &tenant, &Kept).await);
         assert_eq!(started.elapsed(), WITHIN);
     }
 

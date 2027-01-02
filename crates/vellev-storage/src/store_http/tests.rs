@@ -14,8 +14,9 @@ use tokio::sync::Semaphore;
 use vellev_core::TenantId;
 
 use super::{Permit, Pool, Share, Side, StoreConnector};
-use crate::backups::Held;
-use crate::blobs::{Blobs, ObjectBlobs};
+use crate::backups::{delete, Held};
+use crate::blobs::{Blobs, CachedBlobs, ObjectBlobs};
+use crate::StorageError;
 
 /// The longest any wait of a test may take.
 const SOON: Duration = Duration::from_secs(10);
@@ -223,6 +224,25 @@ impl Held for Right {
     fn still(&self) -> bool {
         true
     }
+    fn asked_at_send(&self) -> bool {
+        true
+    }
+}
+
+/// A right that is never lost.
+struct Kept;
+
+#[async_trait::async_trait]
+impl Held for Kept {
+    async fn held(&self) -> crate::Result<bool> {
+        Ok(true)
+    }
+    async fn confirmed(&self) -> crate::Result<bool> {
+        Ok(true)
+    }
+    fn still(&self) -> bool {
+        true
+    }
 }
 
 async fn until(what: impl Fn() -> bool) {
@@ -384,10 +404,13 @@ async fn sixteen_files_are_deleted_in_one_request_and_one_file_alone() {
     let host = stand.clone().serve().await;
     let (reads, other) = (side(3, 1), side(3, 1));
     let blobs = store(&host, &reads, &other, false).deleting_in_bulk();
-    blobs.delete_many(&keys(16), &tenant(), None).await.unwrap();
+    blobs
+        .delete_many(&keys(16), &tenant(), &Kept)
+        .await
+        .unwrap();
     assert_eq!((stand.bulk(), stand.singles()), (1, 0));
     assert_eq!(stand.asked()[0].1.matches("<Key>").count(), 16);
-    blobs.delete_many(&keys(1), &tenant(), None).await.unwrap();
+    blobs.delete_many(&keys(1), &tenant(), &Kept).await.unwrap();
     assert_eq!((stand.bulk(), stand.singles()), (1, 1));
 }
 
@@ -397,7 +420,10 @@ async fn a_store_not_built_to_deletes_one_file_a_request() {
     let host = stand.clone().serve().await;
     let (reads, other) = (side(3, 1), side(3, 1));
     let blobs = store(&host, &reads, &other, false);
-    blobs.delete_many(&keys(16), &tenant(), None).await.unwrap();
+    blobs
+        .delete_many(&keys(16), &tenant(), &Kept)
+        .await
+        .unwrap();
     assert_eq!((stand.bulk(), stand.singles()), (0, 16));
 }
 
@@ -410,8 +436,14 @@ async fn a_key_refused_fails_the_batch_and_bulk_delete_stays_on() {
     let host = stand.clone().serve().await;
     let (reads, other) = (side(3, 1), side(3, 1));
     let blobs = store(&host, &reads, &other, false).deleting_in_bulk();
-    assert!(blobs.delete_many(&keys(16), &tenant(), None).await.is_err());
-    assert!(blobs.delete_many(&keys(16), &tenant(), None).await.is_err());
+    assert!(blobs
+        .delete_many(&keys(16), &tenant(), &Kept)
+        .await
+        .is_err());
+    assert!(blobs
+        .delete_many(&keys(16), &tenant(), &Kept)
+        .await
+        .is_err());
     assert_eq!((stand.bulk(), stand.singles()), (2, 0));
 }
 
@@ -424,7 +456,7 @@ async fn a_reply_naming_a_key_not_asked_for_fails_the_batch() {
     let host = stand.clone().serve().await;
     let (reads, other) = (side(3, 1), side(3, 1));
     let blobs = store(&host, &reads, &other, false).deleting_in_bulk();
-    assert!(blobs.delete_many(&keys(2), &tenant(), None).await.is_err());
+    assert!(blobs.delete_many(&keys(2), &tenant(), &Kept).await.is_err());
 }
 
 /// 405 and not 501, which the library retries, with its waits, before it
@@ -438,8 +470,14 @@ async fn a_store_that_cannot_delete_in_bulk_is_deleted_from_singly_from_the_next
     let host = stand.clone().serve().await;
     let (reads, other) = (side(3, 1), side(3, 1));
     let blobs = store(&host, &reads, &other, false).deleting_in_bulk();
-    assert!(blobs.delete_many(&keys(16), &tenant(), None).await.is_err());
-    blobs.delete_many(&keys(16), &tenant(), None).await.unwrap();
+    assert!(blobs
+        .delete_many(&keys(16), &tenant(), &Kept)
+        .await
+        .is_err());
+    blobs
+        .delete_many(&keys(16), &tenant(), &Kept)
+        .await
+        .unwrap();
     assert_eq!((stand.bulk(), stand.singles()), (1, 16));
 }
 
@@ -452,8 +490,14 @@ async fn a_refusal_that_is_not_405_or_501_does_not_switch() {
     let host = stand.clone().serve().await;
     let (reads, other) = (side(3, 1), side(3, 1));
     let blobs = store(&host, &reads, &other, false).deleting_in_bulk();
-    assert!(blobs.delete_many(&keys(16), &tenant(), None).await.is_err());
-    assert!(blobs.delete_many(&keys(16), &tenant(), None).await.is_err());
+    assert!(blobs
+        .delete_many(&keys(16), &tenant(), &Kept)
+        .await
+        .is_err());
+    assert!(blobs
+        .delete_many(&keys(16), &tenant(), &Kept)
+        .await
+        .is_err());
     assert_eq!(stand.singles(), 0);
 }
 
@@ -472,9 +516,7 @@ async fn a_right_lost_while_a_delete_waits_sends_nothing() {
             let (blobs, right) = (blobs.clone(), right.clone());
             tokio::spawn(async move {
                 let keys = keys(count);
-                blobs
-                    .delete_many(&keys, &tenant(), Some(right.as_ref()))
-                    .await
+                blobs.delete_many(&keys, &tenant(), right.as_ref()).await
             })
         };
         until(|| other.share.waiting() >= 1).await;
@@ -504,7 +546,7 @@ async fn a_bulk_delete_is_ranked_by_the_tenant_its_caller_names() {
     // Tenant `c`, holding nothing, waits behind the bulk delete of `a`.
     let deleting = {
         let blobs = blobs.clone();
-        tokio::spawn(async move { blobs.delete_many(&keys(16), &tenant(), None).await })
+        tokio::spawn(async move { blobs.delete_many(&keys(16), &tenant(), &Kept).await })
     };
     until(|| other.share.waiting() == 1).await;
     waiting(&other.share, "c", false, &told);
@@ -697,9 +739,7 @@ async fn a_right_lost_while_a_delete_waits_sends_nothing_with_bulk_off() {
         let (blobs, right) = (blobs.clone(), right.clone());
         tokio::spawn(async move {
             let keys = keys(16);
-            blobs
-                .delete_many(&keys, &tenant(), Some(right.as_ref()))
-                .await
+            blobs.delete_many(&keys, &tenant(), right.as_ref()).await
         })
     };
     until(|| other.share.waiting() >= 1).await;
@@ -724,6 +764,9 @@ impl Held for Once {
     fn still(&self) -> bool {
         true
     }
+    fn asked_at_send(&self) -> bool {
+        true
+    }
 }
 
 #[tokio::test]
@@ -738,10 +781,55 @@ async fn a_right_lost_between_two_tries_stops_the_second() {
         let blobs = store(&host, &reads, &other, false).deleting_in_bulk();
         let right = Once(AtomicUsize::new(0));
         let (keys, tenant) = (keys(count), tenant());
-        let deleted = blobs.delete_many(&keys, &tenant, Some(&right));
+        let deleted = blobs.delete_many(&keys, &tenant, &right);
         let deleted = tokio::time::timeout(Duration::from_secs(60), deleted);
         assert!(deleted.await.unwrap().is_err());
         assert_eq!(stand.asked().len(), 1, "the retry was not sent");
         assert!(right.0.load(Ordering::SeqCst) >= 2, "it was asked again");
+    }
+}
+
+/// A right the clock tells of, as a claim is: held until the store has been
+/// asked to delete anything, as by a machine that slept as that was sent.
+struct UntilSent(Arc<Stand>);
+
+#[async_trait::async_trait]
+impl Held for UntilSent {
+    async fn held(&self) -> crate::Result<bool> {
+        Ok(true)
+    }
+    async fn confirmed(&self) -> crate::Result<bool> {
+        Ok(true)
+    }
+    fn still(&self) -> bool {
+        self.0.singles() + self.0.bulk() == 0
+    }
+}
+
+/// One permit, so that every delete but the first waits for it having
+/// already been found held: each is asked again once it has it. By the
+/// trait's own `delete_many`, through a cache, and with bulk delete off.
+#[tokio::test]
+async fn a_right_lost_while_singles_wait_for_the_only_permit_sends_no_more() {
+    for way in ["no bulk", "bulk off", "through a cache"] {
+        let stand = Arc::new(Stand::default());
+        let host = stand.clone().serve().await;
+        let (reads, other) = (side(1, 0), side(1, 0));
+        let blobs = store(&host, &reads, &other, false);
+        let dir = tempfile::tempdir().unwrap();
+        let blobs: Arc<dyn Blobs> = match way {
+            "no bulk" => Arc::new(blobs),
+            "bulk off" => Arc::new(blobs.deleting_singly()),
+            _ => Arc::new(CachedBlobs::new(Arc::new(blobs), dir.path())),
+        };
+        let right = UntilSent(stand.clone());
+        let (keys, tenant) = (keys(4), tenant());
+        let deleted = delete(blobs.as_ref(), &tenant, &keys, &right);
+        let deleted = tokio::time::timeout(SOON, deleted).await.unwrap();
+        assert!(
+            matches!(deleted, Err(StorageError::Unheld(_))),
+            "{way}: {deleted:?}"
+        );
+        assert_eq!((stand.bulk(), stand.singles()), (0, 1), "{way}");
     }
 }
