@@ -885,8 +885,11 @@ impl Backups {
         // Only the records of the last day are read: a record's key starts
         // with when its backup was taken, and a tenant keeps weeks of them.
         let under = of_lineage(&owner.tenant, owner.lineage);
+        // Keys tell the time to the millisecond, rounded down: so is the
+        // time before which they are not read.
+        let keyed = since.map(|since| since.trunc_subsecs(3));
         let (found, _) = self
-            .complete_found_since(&under, &owner.tenant, since)
+            .complete_found_since(&under, &owner.tenant, keyed)
             .await?;
         Ok(found.into_iter().map(|(_, backup)| backup).find(|backup| {
             backup.cluster == owner.cluster
@@ -2005,9 +2008,8 @@ fn by_age(
     )
 }
 
-/// Whether the record under `key` was written longer than `kept` before
-/// `now`, by the time its key starts with. One whose key says no time is
-/// taken for written now.
+/// Whether the time the record under `key` starts with, in milliseconds, is
+/// before `before`. One whose key says no time is not.
 fn written_before_at(key: &str, before: DateTime<Utc>) -> bool {
     key.rsplit('/')
         .next()
@@ -2017,6 +2019,9 @@ fn written_before_at(key: &str, before: DateTime<Utc>) -> bool {
         .is_some_and(|written| written < before)
 }
 
+/// Whether the record under `key` was written longer than `kept` before
+/// `now`, by the time its key starts with. One whose key says no time is
+/// taken for written now.
 fn written_before(key: &str, now: DateTime<Utc>, kept: Duration) -> bool {
     let written = key
         .rsplit('/')
