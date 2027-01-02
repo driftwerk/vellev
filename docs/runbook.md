@@ -938,24 +938,27 @@ checked against breaks:** nothing is to switch it on until then.
 ## A tenant that keeps panicking
 
 A node that has panicked on a tenant twice or more, opening it, committing to
-it or in its flush or maintenance task, waits before it opens it again: 5 seconds after the
-second panic, twice as long after each one more, and 5 minutes at most. The
-count lasts until 30 minutes after the last panic, through openings that
-succeed, so a tenant that panics every 20 minutes waits longer each time.
-Meanwhile a write there is answered `503`, code `unavailable`, with
-`Retry-After`, or sent on if another node has taken the tenant; reads are
-answered from a read copy.
+it or in its flush or maintenance task, waits before it opens it again: 5
+seconds after the second panic, twice as long after each one more, and 5
+minutes at most. The count lasts until 30 minutes after the last panic,
+through openings that succeed, so a tenant that panics every 20 minutes waits
+longer each time. Meanwhile a write there is answered `503`, code
+`unavailable`, with `Retry-After`, or sent on if another node has taken the
+tenant; reads are answered from a read copy.
 
 `vellev_tenants_waiting_to_reopen` is how many tenants the node waits for now.
 The log names them: `a tenant's open panicked`, `a tenant's commit panicked;
 the tenant is given up` and `a tenant's task panicked; the tenant is given up`
-are errors that carry `tenant`, `panics`, the count, and `wait`, the wait that count brings (0 after the first). The panic itself
-is on stderr, just before.
+are errors that carry `tenant`, `panics`, the count, and `wait`, the wait that
+count brings (0 after the first). The panic itself is on stderr, just before.
 
 Above 0, find the panic in the log and see whether it began with a release. If
-it did, roll back. If it is one tenant's, its data is the suspect: restore it
-to before the trouble, which is let through while it waits and ends the wait,
-and tell the maintainers with the panic's message.
+it did, roll back. If it is one tenant's, its data is the suspect. A restore
+is let through while the tenant waits, and ends the wait if it succeeds, but
+it opens the tenant first. So it helps where a flush, maintenance or a commit
+panics: restore the tenant to before the trouble. It does not help where
+opening panics: there, roll back the release if it began with one, and
+otherwise tell the maintainers. Tell them the panic's message either way.
 
 The limits: each node keeps its own count, so another may try the tenant once
 the lease runs out, and a restart forgets it. An open that ends in a panic is
