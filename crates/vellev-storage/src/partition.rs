@@ -6068,13 +6068,18 @@ impl Writer {
         // Measured, not for merge: with an account current, the whole closure
         // runs on threads that carry it.
         let built = at_once(move || {
-            crate::measure::BUILDING.store(true, Ordering::SeqCst);
+            crate::measure::BUILDING.fetch_add(1, Ordering::SeqCst);
             let booked = account::current().filter(|_| crate::measure::BOOK.load(Ordering::SeqCst));
             let done = match booked {
-                Some(account) => account.on_pool(crate::measure::pool(), closure),
+                Some(account) => {
+                    let pool = crate::measure::lease();
+                    let done = account.on_pool(&pool, closure);
+                    crate::measure::give_back(pool);
+                    done
+                }
                 None => closure(),
             };
-            crate::measure::BUILDING.store(false, Ordering::SeqCst);
+            crate::measure::BUILDING.fetch_sub(1, Ordering::SeqCst);
             done
         });
         let built = built.await?.0?;

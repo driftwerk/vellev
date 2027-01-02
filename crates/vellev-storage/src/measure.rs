@@ -1,8 +1,8 @@
 //! A throwaway measurement, not for merge: what booking a build's allocations
 //! to an account costs, and what it counts.
 
-use std::sync::atomic::AtomicBool;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Whether a build with an account current runs on the booked pool, and its
@@ -13,8 +13,8 @@ pub static BOOK: AtomicBool = AtomicBool::new(false);
 /// global one.
 pub static BREAK: AtomicBool = AtomicBool::new(false);
 
-/// Whether a build's closure is running now.
-pub static BUILDING: AtomicBool = AtomicBool::new(false);
+/// How many builds' closures are running now.
+pub static BUILDING: AtomicUsize = AtomicUsize::new(0);
 
 /// One segment built: its rows, how long it took to build and, if booked,
 /// what it was charged.
@@ -36,10 +36,13 @@ pub fn taken() -> Vec<Cost> {
     std::mem::take(&mut *COSTS.lock().expect("costs lock"))
 }
 
-/// As many threads as the global pool has.
-pub(crate) fn pool() -> &'static rayon::ThreadPool {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
+static FREE: Mutex<Vec<rayon::ThreadPool>> = Mutex::new(Vec::new());
+
+/// A pool for one build: one given back before, or a new one, of as many
+/// threads as the global pool has.
+pub(crate) fn lease() -> rayon::ThreadPool {
+    let free = FREE.lock().expect("pools lock").pop();
+    free.unwrap_or_else(|| {
         crate::account::unbooked(|| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(rayon::current_num_threads())
@@ -48,6 +51,10 @@ pub(crate) fn pool() -> &'static rayon::ThreadPool {
                 .expect("the booked pool's threads")
         })
     })
+}
+
+pub(crate) fn give_back(pool: rayon::ThreadPool) {
+    crate::account::unbooked(|| FREE.lock().expect("pools lock").push(pool));
 }
 
 /// Run `mark` on each thread of the global pool.

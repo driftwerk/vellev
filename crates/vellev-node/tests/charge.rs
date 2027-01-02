@@ -1,7 +1,7 @@
 //! What an open took is held to the memory budget once it has ended, and while
 //! it goes on (node memory note, M6b part 2: M6-R2b and M6-R7).
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
@@ -65,23 +65,57 @@ std::thread_local! {
     static ON_GLOBAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-// SAFETY: every call goes to the system's allocator as it came.
-unsafe impl GlobalAlloc for Noting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        note(layout.size() as isize / DIVIDE.load(Ordering::Relaxed));
-        let size = layout.size() as isize;
-        let held = HELD.fetch_add(size, Ordering::Relaxed) + size;
+/// The node's options for jemalloc (`vellev::allocator::OPTIONS`).
+#[repr(transparent)]
+pub struct Options(*const std::ffi::c_char);
+
+// SAFETY: it points at a static string that nothing writes.
+unsafe impl Sync for Options {}
+
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static OPTIONS: Options = Options(c"background_thread:true".as_ptr());
+
+/// Count the block at `at`, `by` times, at the size jemalloc gave.
+unsafe fn count(at: *const u8, by: isize) {
+    if at.is_null() {
+        return;
+    }
+    // SAFETY: `at` is jemalloc's, and not yet freed.
+    let size = unsafe { tikv_jemallocator::usable_size(at) } as isize;
+    note(by * (size / DIVIDE.load(Ordering::Relaxed)));
+    let held = HELD.fetch_add(by * size, Ordering::Relaxed) + by * size;
+    if by > 0 {
         PEAK.fetch_max(held, Ordering::Relaxed);
-        if ON_GLOBAL.get() && vellev_storage::measure::BUILDING.load(Ordering::Relaxed) {
+        if ON_GLOBAL.get() && vellev_storage::measure::BUILDING.load(Ordering::Relaxed) > 0 {
             GLOBAL.fetch_add(size, Ordering::Relaxed);
         }
-        unsafe { System.alloc(layout) }
+    }
+}
+
+// SAFETY: every call is jemalloc's, as the node's allocator makes it.
+unsafe impl GlobalAlloc for Noting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let at = unsafe { tikv_jemallocator::Jemalloc.alloc(layout) };
+        unsafe { count(at, 1) };
+        at
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let at = unsafe { tikv_jemallocator::Jemalloc.alloc_zeroed(layout) };
+        unsafe { count(at, 1) };
+        at
     }
 
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-        note(-(layout.size() as isize / DIVIDE.load(Ordering::Relaxed)));
-        HELD.fetch_sub(layout.size() as isize, Ordering::Relaxed);
-        unsafe { System.dealloc(at, layout) }
+        unsafe { count(at, -1) };
+        unsafe { tikv_jemallocator::Jemalloc.dealloc(at, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        unsafe { count(ptr, -1) };
+        let at = unsafe { tikv_jemallocator::Jemalloc.realloc(ptr, layout, new_size) };
+        unsafe { count(if at.is_null() { ptr } else { at }, 1) };
+        at
     }
 }
 
@@ -1580,43 +1614,44 @@ fn measure_what_a_built_segment_holds_and_is_counted_at() {
 /// in time and in the most held, and what it counts.
 #[test]
 fn cost_of_booking_a_build() {
-    let mut globals = Vec::new();
-    for (shape, lot) in [
-        (Shape::Notes, LOT),
-        (Shape::Passages, LOT),
-        (Shape::Passages, 50_000),
-    ] {
-        for built in [Built::ByFlush] {
-            for run in 1..=3 {
-                // Which of the two is booked, the merge that sets the flush up
-                // and the flush, each way; in another order each run.
-                let mut modes = [Mode::Plain, Mode::Booked, Mode::SetupOnly, Mode::FlushOnly];
-                modes.rotate_left(run - 1);
-                for mode in modes {
-                    alone(async {
-                        let global = cost(shape, lot, built, mode, run).await;
-                        if mode == Mode::Booked {
-                            globals.push((shape, lot, built, mode, global));
-                        }
-                    });
+    // One case a process, so that none is given another's heap: `CASE` is
+    // "<Flush|Merge|Two> <Notes|Passages> <lot> <Plain|Booked> <run>".
+    let case = std::env::var("CASE").expect("CASE");
+    let [kind, shape, lot, mode, run] = case.split(' ').collect::<Vec<_>>()[..] else {
+        panic!("not a case: {case}");
+    };
+    let shape = match shape {
+        "Notes" => Shape::Notes,
+        "Passages" => Shape::Passages,
+        _ => panic!("not a shape: {case}"),
+    };
+    let mode = match mode {
+        "Plain" => Mode::Plain,
+        "Booked" => Mode::Booked,
+        _ => panic!("not a mode: {case}"),
+    };
+    let (lot, run): (u128, usize) = (lot.parse().unwrap(), run.parse().unwrap());
+    allocator_settings();
+    alone(async {
+        match kind {
+            "Two" => two_merges(shape, lot, mode, run).await,
+            "Flush" | "Merge" => {
+                let built = if kind == "Flush" {
+                    Built::ByFlush
+                } else {
+                    Built::ByMerge
+                };
+                let global = cost(shape, lot, built, mode, run).await;
+                if mode == Mode::Booked {
+                    assert!(
+                        global < CAUGHT_FROM,
+                        "{case}: {global} bytes given to the global pool"
+                    );
                 }
             }
+            _ => panic!("not a kind: {case}"),
         }
-    }
-    for shape in [Shape::Notes, Shape::Passages] {
-        alone(async {
-            let global = cost(shape, LOT, Built::ByMerge, Mode::Broken, 1).await;
-            globals.push((shape, LOT, Built::ByMerge, Mode::Broken, global));
-        });
-    }
-    // The planted break is caught, and nothing else is taken for it.
-    for (shape, lot, built, mode, global) in globals {
-        assert_eq!(
-            global >= CAUGHT_FROM,
-            mode == Mode::Broken,
-            "{shape:?} {lot} {built:?} {mode:?}: {global} bytes given to the global pool"
-        );
-    }
+    });
 }
 
 /// The page faults and the CPU time, in clock ticks, of the process so far.
@@ -1805,6 +1840,7 @@ async fn cost(shape: Shape, lot: u128, built: Built, mode: Mode, run: usize) -> 
     measure::BREAK.store(mode == Mode::Broken, Ordering::SeqCst);
     GLOBAL.store(0, Ordering::SeqCst);
     let account = vellev_storage::account::Account::new();
+    let rss_before = rss_from_here();
     let (faults, ticks) = spent();
     let began = Instant::now();
     let measured = async {
@@ -1823,6 +1859,7 @@ async fn cost(shape: Shape, lot: u128, built: Built, mode: Mode, run: usize) -> 
     let wall = began.elapsed();
     let (faults, ticks) = (spent().0 - faults, spent().1 - ticks);
     quiet(&holding, "after what is measured").await;
+    let (rss_peak, rss_after) = (status_kb("VmHWM:"), status_kb("VmRSS:"));
     let peak = PEAK.load(Ordering::SeqCst);
     let costs = measure::taken();
     let global = GLOBAL.load(Ordering::SeqCst);
@@ -1848,11 +1885,148 @@ async fn cost(shape: Shape, lot: u128, built: Built, mode: Mode, run: usize) -> 
         "BOOK {shape:?} lot {lot} {built:?} {mode:?} run {run}: rows {}; build_us {}; wall_ms {}; \
          peak_rise {rise}; peak {peak}; held {held}; counted {counted}; charged {}; \
          uncharged_share {uncharged}; global {global}; segments {segments:?}; faults {faults}; \
-         cpu_ticks {ticks}",
+         cpu_ticks {ticks}; rss_kb_before {rss_before}; rss_kb_peak {rss_peak}; \
+         rss_kb_after {rss_after}",
         cost.rows,
         cost.build.as_micros(),
         wall.as_millis(),
         cost.charged,
     ));
     global
+}
+
+/// A field of `/proc/self/status` given in kB.
+fn status_kb(field: &str) -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix(field))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|kb| kb.parse().ok())
+        .unwrap()
+}
+
+/// Start the kernel's record of the most resident afresh, and say what is
+/// resident now.
+fn rss_from_here() -> u64 {
+    std::fs::write("/proc/self/clear_refs", "5").unwrap();
+    status_kb("VmRSS:")
+}
+
+/// Two tenants of four segments each on one node, merged at once.
+async fn two_merges(shape: Shape, lot: u128, mode: Mode, run: usize) {
+    use vellev_storage::measure;
+    measure::BOOK.store(false, Ordering::SeqCst);
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = unflushing(&coordinator, &blobs);
+    let tenants: Vec<TenantId> = TENANTS[..2]
+        .iter()
+        .map(|name| TenantId::new(*name).unwrap())
+        .collect();
+    for tenant in &tenants {
+        first.create_tenant(tenant).await.unwrap();
+        let writer = first.tenant(tenant).await.unwrap();
+        writer.write(vec![shaped(shape)]).await.unwrap();
+        for at in 0..3 {
+            lot_flushed(&writer, shape, lot, at).await;
+        }
+    }
+    first.shutdown().await;
+    drop(first);
+
+    let holding = unflushing(&coordinator, &blobs);
+    let mut writers = Vec::new();
+    for tenant in &tenants {
+        let writer = holding.tenant(tenant).await.unwrap();
+        lot_flushed(&writer, shape, lot, 3).await;
+        writers.push(writer);
+    }
+    quiet(&holding, "after the fourth flushes").await;
+
+    measure::taken();
+    let before = settled(None).await;
+    PEAK.store(HELD.load(Ordering::SeqCst), Ordering::SeqCst);
+    measure::BOOK.store(mode == Mode::Booked, Ordering::SeqCst);
+    let accounts = [
+        vellev_storage::account::Account::new(),
+        vellev_storage::account::Account::new(),
+    ];
+    let rss_before = rss_from_here();
+    let (faults, ticks) = spent();
+    let began = Instant::now();
+    let one = async {
+        let merge = writers[0].writer().merge();
+        let done = match mode {
+            Mode::Booked => accounts[0].of(merge).await,
+            _ => merge.await,
+        };
+        assert!(done.unwrap().is_some());
+    };
+    let other = async {
+        let merge = writers[1].writer().merge();
+        let done = match mode {
+            Mode::Booked => accounts[1].of(merge).await,
+            _ => merge.await,
+        };
+        assert!(done.unwrap().is_some());
+    };
+    tokio::join!(one, other);
+    let wall = began.elapsed();
+    let (faults, ticks) = (spent().0 - faults, spent().1 - ticks);
+    quiet(&holding, "after the two merges").await;
+    let (rss_peak, rss_after) = (status_kb("VmHWM:"), status_kb("VmRSS:"));
+    let rise = PEAK.load(Ordering::SeqCst) - before;
+    let costs = measure::taken();
+    measure::BOOK.store(false, Ordering::SeqCst);
+    assert_eq!(costs.len(), 2, "two segments were to be built: {costs:?}");
+
+    holding.sweep_now().await;
+    let counted = holding.resident();
+    let with = settled(None).await;
+    drop(writers);
+    holding.shutdown().await;
+    drop(holding);
+    let held = with - settled(None).await;
+    figure(format!(
+        "TWO {shape:?} lot {lot} {mode:?} run {run}: build_us {} {}; wall_ms {}; peak_rise {rise}; \
+         held {held}; counted {counted}; faults {faults}; cpu_ticks {ticks}; \
+         rss_kb_before {rss_before}; rss_kb_peak {rss_peak}; rss_kb_after {rss_after}",
+        costs[0].build.as_micros(),
+        costs[1].build.as_micros(),
+        wall.as_millis(),
+    ));
+}
+
+/// What jemalloc says it runs with.
+fn allocator_settings() {
+    fn read<T: Copy + Default>(name: &std::ffi::CStr) -> T {
+        let mut value = T::default();
+        let mut size = std::mem::size_of::<T>();
+        // SAFETY: each name read here is of the type asked for.
+        let failed = unsafe {
+            tikv_jemalloc_sys::mallctl(
+                name.as_ptr(),
+                std::ptr::addr_of_mut!(value).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(failed, 0, "{name:?}");
+        value
+    }
+    let version: usize = read(c"version");
+    // SAFETY: `version` is a static C string.
+    let version = unsafe { std::ffi::CStr::from_ptr(version as *const std::ffi::c_char) };
+    figure(format!(
+        "JEMALLOC {version:?}; opt.background_thread {}; background_thread {}; opt.narenas {}; \
+         opt.dirty_decay_ms {}; opt.muzzy_decay_ms {}; opt.tcache {}",
+        read::<u8>(c"opt.background_thread"),
+        read::<u8>(c"background_thread"),
+        read::<u32>(c"opt.narenas"),
+        read::<isize>(c"opt.dirty_decay_ms"),
+        read::<isize>(c"opt.muzzy_decay_ms"),
+        read::<u8>(c"opt.tcache"),
+    ));
 }

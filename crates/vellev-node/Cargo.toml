@@ -32,4 +32,7 @@ object_store.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
+# Measured, not for merge: the node's allocator, in the test binary.
+tikv-jemallocator = "0.6"
+tikv-jemalloc-sys = "0.6"
 tokio = { workspace = true, features = ["io-util", "test-util"] }

@@ -23,7 +23,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: The runner
         run: nproc && free -b && uname -r
-      - name: Measure, optimised
+      - name: Build, optimised
+        run: cargo test --release -p vellev-node --test charge --no-run
+      # Booking is fast enough if the median operation time is at most 5% slower
+      # at each size. A difference smaller than the spread between identical
+      # runs (the larger of the two modes' highest less lowest) cannot be told
+      # apart: neither pass nor fail.
+      - name: Measure, one case a process, Plain first in odd runs
         run: |
-          cargo test --release --locked -p vellev-node --test charge -- \
-            --exact cost_of_booking_a_build --nocapture
+          set -e
+          for run in 1 2 3 4 5 6; do
+            if [ $((run % 2)) = 1 ]; then modes="Plain Booked"; else modes="Booked Plain"; fi
+            for case in "Flush Notes 5000" "Flush Passages 5000" "Flush Passages 50000" \
+              "Merge Notes 5000" "Merge Passages 5000" "Merge Passages 50000" \
+              "Two Passages 5000"; do
+              for mode in $modes; do
+                echo "== $case $mode $run"
+                CASE="$case $mode $run" cargo test --release -q -p vellev-node \
+                  --test charge -- --exact cost_of_booking_a_build --nocapture
+              done
+            done
+          done
