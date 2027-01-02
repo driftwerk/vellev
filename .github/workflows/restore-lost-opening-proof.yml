@@ -1,0 +1,66 @@
+name: Restore lost opening proof
+
+# PROOF, NEVER MERGE. On a branch that is never merged and has no pull
+# request: the two new tests run as they are, and again with the guard that
+# takes a tenant off the set of those being put back taken out of the opening
+# as lost, which must fail each at its own assertion.
+on:
+  push:
+    branches: [restore-lost-opening-proof]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  proof:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: as-written
+            mutation: ""
+            run: >-
+              cargo test --locked -p vellev-node --test node --
+              a_restore_of_a_lost_tenant_stopped_at_its_lease_call
+              a_restore_of_a_lost_tenant_whose_opening_panics
+          - name: guard-taken-out-stopped
+            mutation: no_opening_guard
+            run: cargo test --locked -p vellev-node --test node -- a_restore_of_a_lost_tenant_stopped_at_its_lease_call
+          - name: guard-taken-out-panics
+            mutation: no_opening_guard
+            run: cargo test --locked -p vellev-node --test node -- a_restore_of_a_lost_tenant_whose_opening_panics
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: restore-lost-opening-${{ matrix.name }}
+      - name: The guard taken out
+        if: matrix.mutation != ''
+        run: python3 .github/proof/mut_${{ matrix.mutation }}.py
+      - name: The tests
+        run: |
+          set +e
+          ${{ matrix.run }} 2>&1 | tee run.log
+          echo "status=${PIPESTATUS[0]}" | tee -a run.log
+          exit 0
+      - name: What it came to
+        run: |
+          grep -n "^status=\|^test .* \.\.\. \|panicked at\|test result\|was not accepted" run.log | head -80 || true
+          if [ -z "${{ matrix.mutation }}" ]; then
+            grep -q "^status=0" run.log || { echo "the tests as written did not all pass"; exit 1; }
+          else
+            grep -q "^status=101" run.log || { echo "the test did not fail with the guard taken out"; exit 1; }
+          fi
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-${{ matrix.name }}
+          path: run.log
