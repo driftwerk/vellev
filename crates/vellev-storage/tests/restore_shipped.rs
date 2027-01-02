@@ -3460,9 +3460,15 @@ async fn restarted(cluster: &Cluster, backup: &Arc<dyn Blobs>, timeline: &Timeli
     cluster.clock.advance(Duration::from_secs(60));
     let lost = primary_lost(cluster);
     let (lease, at) = lost.lease().await;
-    let writer = Writer::open_lost(lost.blobs.clone(), lost.coordinator.clone(), lease, &at)
-        .await
-        .unwrap();
+    let writer = Writer::open_lost(
+        lost.blobs.clone(),
+        lost.coordinator.clone(),
+        lease,
+        &at,
+        lost.clock.clone(),
+    )
+    .await
+    .unwrap();
     let assembled = assemble(backup, timeline, Point::Latest).await.unwrap();
     let restore = Restore {
         request: RequestId::generate(),
