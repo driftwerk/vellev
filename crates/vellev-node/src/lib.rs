@@ -46,6 +46,7 @@ mod keys;
 mod limits;
 mod mark;
 mod opens;
+mod panicked;
 mod purging;
 mod reading;
 mod unflushed;
@@ -58,6 +59,7 @@ mod warm;
 use keys::Keys;
 use limits::Asked;
 use limits::Limits;
+use panicked::{Panicked, Standing};
 
 pub use claim_clock::{BootClock, ClaimClock};
 pub use hard_line::{AnonBytes, HardLine};
@@ -851,6 +853,13 @@ pub enum NodeError {
     },
     #[error("tenant {tenant}: it is still being opened; try again in {wait:?}")]
     Opening { tenant: TenantId, wait: Duration },
+    /// The tenant's openings have ended in a panic more than once lately,
+    /// and it is not opened here for a while.
+    #[error(
+        "tenant {tenant}: this node failed on it more than once lately, and does not open it \
+         again yet; try again in {wait:?}"
+    )]
+    WaitingToReopen { tenant: TenantId, wait: Duration },
     #[error("tenant {0}: its opening got no further and was given up; try again")]
     OpenStalled(TenantId),
     #[error(
@@ -1253,6 +1262,9 @@ struct Hold {
     /// The tenant's writer, once it is open.
     writer: OnceLock<Weak<Writer>>,
     tasks: Mutex<Vec<AbortHandle>>,
+    /// How the tenant stood as the first of its tasks to panic was counted:
+    /// one opening counts once.
+    panicked: OnceLock<Standing>,
 }
 
 impl Hold {
@@ -1408,14 +1420,23 @@ struct GivesUp {
     task: &'static str,
     /// The node's count of tenants given up for a panic.
     given_up: Arc<AtomicU64>,
+    panicked: Arc<Panicked>,
 }
 
 impl Drop for GivesUp {
     fn drop(&mut self) {
         if std::thread::panicking() {
+            // Once for an opening, and before the hold is lost, so that
+            // whoever finds it lost finds the panic counted.
+            let standing = self
+                .hold
+                .panicked
+                .get_or_init(|| self.panicked.add(&self.tenant));
             tracing::error!(
                 tenant = %self.tenant,
                 task = self.task,
+                panics = standing.panics,
+                wait = ?standing.wait,
                 "a tenant's task panicked; the tenant is given up"
             );
             self.given_up.fetch_add(1, Ordering::Relaxed);
@@ -2937,6 +2958,14 @@ pub(crate) struct WriterOpening {
     followers: AtomicUsize,
 }
 
+/// Who asks for a tenant: after panics a request waits before it is opened
+/// again, and a restore does not.
+#[derive(Debug, Clone, Copy)]
+enum Opener {
+    Request,
+    Restore,
+}
+
 /// Held by an opening's task: takes out, as it is dropped, an entry that
 /// never opened, however the task ends.
 struct UnopenedEntry<'a> {
@@ -2947,6 +2976,12 @@ struct UnopenedEntry<'a> {
 
 impl Drop for UnopenedEntry<'_> {
     fn drop(&mut self) {
+        // Counted before the entry leaves, so that whoever finds it gone
+        // finds the panic counted.
+        if std::thread::panicking() {
+            let Standing { panics, wait } = self.node.panicked.add(self.tenant);
+            tracing::error!(tenant = %self.tenant, panics, ?wait, "a tenant's open panicked");
+        }
         let mut open = self.node.opened();
         let unopened = open
             .tenants
@@ -3535,6 +3570,8 @@ struct Inner {
     hard_line: hard_line::Watch,
     /// How many tenants were given up as their maintenance panicked.
     given_up: Arc<AtomicU64>,
+    /// The tenants whose openings ended in a panic lately.
+    panicked: Arc<Panicked>,
     /// Where every writer this node opens times its background work.
     timings: Arc<Timings>,
 }
@@ -3976,6 +4013,7 @@ impl Node {
             log_plans: log_plan::LogPlans::default(),
             hard_line: hard_line::Watch::default(),
             given_up: Arc::default(),
+            panicked: Arc::default(),
             timings: Arc::default(),
             limits: Arc::new(Limits::new(
                 settings.queries_per_second,
@@ -4145,6 +4183,12 @@ impl Node {
     /// How many tenants were given up as their maintenance panicked.
     pub fn tenants_given_up(&self) -> u64 {
         self.0.given_up.load(Ordering::Relaxed)
+    }
+
+    /// How many tenants this node waits to open again, as their openings
+    /// ended in a panic more than once lately.
+    pub fn tenants_waiting_to_reopen(&self) -> usize {
+        self.0.panicked.waiting()
     }
 
     /// How many tenants sweeps chose to let go, for being idle or for the
@@ -4499,6 +4543,7 @@ impl Node {
     pub async fn drop_tenant(&self, tenant: &TenantId) -> Result<bool> {
         let existed = self.0.coordinator.remove(&key(tenant)).await?;
         self.0.keys.forget(tenant);
+        self.0.panicked.forget(tenant);
         self.0.opened().drop_copy(tenant);
         let opening = self.0.opened().tenants.remove(tenant);
         if let Some(opened) = opening.as_ref().and_then(|opening| opening.get()) {
@@ -4593,7 +4638,9 @@ impl Node {
         F: Future<Output = Result<Restored>> + Send + 'static,
     {
         for _ in 0..=RESTORE_WAITS {
-            let (opened, lost) = match self.tenant(tenant).await {
+            // A restore is how a tenant that panics may be put right, so it
+            // does not wait.
+            let (opened, lost) = match self.tenant_for(tenant, Opener::Restore).await {
                 Ok(opened) => (opened, false),
                 Err(error)
                     if from_elsewhere
@@ -4621,6 +4668,7 @@ impl Node {
                 Box::pin(guard.done()).await;
             }
             if let Some(restored) = done? {
+                self.0.panicked.forget(tenant);
                 return Ok((restored, lost));
             }
         }
@@ -4726,8 +4774,12 @@ impl Node {
     /// the node does not serve is refused before anything is kept for it or
     /// its lease is asked for.
     pub async fn tenant(&self, tenant: &TenantId) -> Result<Arc<Tenant>> {
+        self.tenant_for(tenant, Opener::Request).await
+    }
+
+    async fn tenant_for(&self, tenant: &TenantId, opener: Opener) -> Result<Arc<Tenant>> {
         self.0.served(tenant)?;
-        let (opening, tell, followed) = {
+        let found = {
             let mut open = self.0.opened();
             if open.stopped {
                 return Err(NodeError::Stopped);
@@ -4747,16 +4799,41 @@ impl Node {
                 lost.work.hold.lose(Lost::Lease);
                 open.tenants.remove(tenant);
             }
-            let opening = open.tenants.entry(tenant.clone()).or_default().clone();
-            let tell = opening.announce();
-            let followed = match tell {
-                Some(_) => None,
-                None => opening.waiting(),
+            // Only what would begin an opening waits: never a tenant open,
+            // or opening already.
+            let wait = match opener {
+                Opener::Request if !open.tenants.contains_key(tenant) => {
+                    self.0.panicked.wait(tenant)
+                }
+                _ => None,
             };
-            if followed.is_some() {
-                opening.followers.fetch_add(1, Ordering::SeqCst);
+            match wait {
+                Some(wait) => Err(wait),
+                None => {
+                    let opening = open.tenants.entry(tenant.clone()).or_default().clone();
+                    let tell = opening.announce();
+                    let followed = match tell {
+                        Some(_) => None,
+                        None => opening.waiting(),
+                    };
+                    if followed.is_some() {
+                        opening.followers.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok((opening, tell, followed))
+                }
             }
-            (opening, tell, followed)
+        };
+        let (opening, tell, followed) = match found {
+            Ok(found) => found,
+            // One another node has taken is that node's to answer for.
+            Err(wait) => {
+                let holder = self.holder(tenant).await?;
+                let tenant = tenant.clone();
+                return Err(match holder {
+                    Some(holder) => NodeError::Elsewhere { tenant, holder },
+                    None => NodeError::WaitingToReopen { tenant, wait },
+                });
+            }
         };
         if let Some(outcome) = followed {
             return self.followed(tenant, &opening, outcome).await;
@@ -6046,6 +6123,7 @@ impl Inner {
             tenant: work.id.clone(),
             task: "flush",
             given_up: self.given_up.clone(),
+            panicked: self.panicked.clone(),
         };
         let work = Arc::downgrade(work);
         let unflushed = self.unflushed.clone();
@@ -6186,6 +6264,7 @@ impl Inner {
             tenant: work.id.clone(),
             task: "maintenance",
             given_up: self.given_up.clone(),
+            panicked: self.panicked.clone(),
         };
         let work = Arc::downgrade(work);
         let maintaining = tokio::spawn(async move {
@@ -6343,6 +6422,31 @@ mod tests {
     use vellev_core::EmbeddingProvider;
 
     use super::*;
+
+    #[test]
+    fn both_tasks_of_one_opening_panicking_count_once() {
+        let acme = TenantId::new("acme").unwrap();
+        let hold = Arc::new(Hold::default());
+        let given_up = Arc::new(AtomicU64::new(0));
+        let panicked = Arc::new(Panicked::default());
+        for task in ["flush", "maintenance"] {
+            let ends = GivesUp {
+                hold: hold.clone(),
+                tenant: acme.clone(),
+                task,
+                given_up: given_up.clone(),
+                panicked: panicked.clone(),
+            };
+            let ended = std::thread::spawn(move || {
+                let _ends = ends;
+                panic!("a task panics, as a test asks");
+            });
+            assert!(ended.join().is_err());
+        }
+
+        assert_eq!(given_up.load(Ordering::Relaxed), 2);
+        assert_eq!(panicked.wait(&acme), None, "counted as two panics");
+    }
 
     #[test]
     fn a_restore_is_asked_for_to_the_microsecond_as_it_is_recorded() {

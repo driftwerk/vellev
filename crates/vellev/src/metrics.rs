@@ -1355,6 +1355,13 @@ impl Collector for Counted {
             None,
             counter.metric_type(),
         )?)?;
+        let gauge = gauge_of(node.tenants_waiting_to_reopen());
+        gauge.encode(encoder.encode_descriptor(
+            "tenants_waiting_to_reopen",
+            "Tenants not opened here for now, as their opens or their tasks panicked more than once lately",
+            None,
+            gauge.metric_type(),
+        )?)?;
         let counter = ConstCounter::new(merges.stopped_for_budget);
         counter.encode(encoder.encode_descriptor(
             "merges_stopped_for_budget",

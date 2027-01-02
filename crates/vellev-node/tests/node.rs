@@ -2067,6 +2067,178 @@ async fn a_tenant_waiting_to_be_opened_again_is_still_read_from_a_copy() {
     assert_eq!(node.copies(), 1);
 }
 
+/// Open `name` on `node`, for the opening's task to end by panic.
+async fn open_panics(node: &Node, name: &TenantId) {
+    node.hold_openings(OpeningHeld::Dies);
+    let ended = opened_on_a_task(node, name).await;
+    node.hold_openings(OpeningHeld::Not);
+    assert!(
+        ended.is_err_and(|ended| ended.is_panic()),
+        "no opening was begun to panic"
+    );
+}
+
+/// What is left of the wait `name` is refused for.
+async fn refused_for(node: &Node, name: &TenantId) -> Duration {
+    match timely("a refused open", node.tenant(name)).await {
+        Err(NodeError::WaitingToReopen { wait, .. }) => wait,
+        other => panic!("not made to wait: {:?}", other.map(drop)),
+    }
+}
+
+/// Have openings of `name` on `node` panic until it waits the longest any
+/// tenant does.
+async fn waiting_the_longest(node: &Node, name: &TenantId) {
+    for before in [0, 0, 5, 10, 20, 40, 80, 160] {
+        tokio::time::sleep(Duration::from_secs(before) + Duration::from_millis(10)).await;
+        open_panics(node, name).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_doubles_with_each_panic_up_to_five_minutes() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let margin = Duration::from_millis(10);
+    open_panics(&node, &acme).await;
+
+    for wait in [5, 10, 20, 40, 80, 160, 300, 300].map(Duration::from_secs) {
+        open_panics(&node, &acme).await;
+        tokio::time::sleep(wait - margin).await;
+        let left = refused_for(&node, &acme).await;
+        assert!(left <= margin, "{left:?} left of a wait of {wait:?}");
+        tokio::time::sleep(margin * 2).await;
+    }
+
+    timely("the open after", node.tenant(&acme)).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tenant_s_panics_are_forgotten_half_an_hour_after_the_last() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let (half_an_hour, second) = (Duration::from_secs(30 * 60), Duration::from_secs(1));
+    open_panics(&node, &acme).await;
+    open_panics(&node, &acme).await;
+
+    tokio::time::sleep(half_an_hour - second).await;
+    open_panics(&node, &acme).await;
+    let left = refused_for(&node, &acme).await;
+    assert!(
+        left > Duration::from_secs(9),
+        "{left:?}: not counted as a third"
+    );
+
+    tokio::time::sleep(half_an_hour + second).await;
+    open_panics(&node, &acme).await;
+    timely("the open after a first panic", node.tenant(&acme))
+        .await
+        .expect("counted as more than a first");
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RestoreBy {
+    Point,
+    Backup,
+    Shipped,
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_kind_of_restore_is_made_while_a_tenant_waits_and_ends_its_wait() {
+    for by in [RestoreBy::Point, RestoreBy::Backup, RestoreBy::Shipped] {
+        let (cluster, first, backup) = shipping_cluster();
+        let acme = tenant("acme");
+        created_with_notes(&first, &acme).await;
+        let receipt = written(&first, &acme, vec![note(1, "fox", None)])
+            .await
+            .unwrap();
+        let kept = first.back_up(&acme).await.unwrap();
+        shipped_through(&cluster, &first, &backup, &acme).await;
+        timely("the first node's shutdown", first.shutdown()).await;
+        let node = cluster.node_from(Settings {
+            backups: Some(backup),
+            backups_scheduled: false,
+            restore_window: Duration::from_secs(24 * 60 * 60),
+            ..cluster.settings()
+        });
+        waiting_the_longest(&node, &acme).await;
+        refused_for(&node, &acme).await;
+
+        let request = RequestId::generate();
+        let restored = match by {
+            RestoreBy::Point => {
+                let point = Point::Position(receipt.position);
+                node.restore(&acme, point, request).await.map(drop)
+            }
+            RestoreBy::Backup => node.restore_backup(&acme, kept.id, request).await.map(drop),
+            RestoreBy::Shipped => node
+                .restore_shipped(&acme, ShippedPoint::Latest, request)
+                .await
+                .map(drop),
+        };
+
+        restored.unwrap_or_else(|error| panic!("{by:?}: {error}"));
+        // Opened again for the write: only a count cleared lets it be.
+        timely("the open", node.tenant(&acme))
+            .await
+            .unwrap()
+            .lose_hold();
+        written(&node, &acme, vec![note(2, "hen", None)])
+            .await
+            .unwrap_or_else(|error| panic!("{by:?}: {error}"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_node_sends_a_write_on_to_the_node_that_took_the_tenant() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let settings = cluster.settings();
+    let taker = settings.node.clone();
+    let other = cluster.node_from(settings);
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    open_panics(&node, &acme).await;
+    open_panics(&node, &acme).await;
+    timely("the other node's open", other.tenant(&acme))
+        .await
+        .unwrap();
+
+    let sent_on = timely("the open here", node.tenant(&acme)).await.map(drop);
+
+    assert!(
+        matches!(&sent_on, Err(NodeError::Elsewhere { holder, .. }) if *holder == taker),
+        "{sent_on:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_that_fails_with_an_error_never_makes_a_tenant_wait() {
+    let cluster = Cluster::new();
+    let first = cluster.node();
+    let acme = tenant("acme");
+    created_with_notes(&first, &acme).await;
+    written(&first, &acme, ten_notes(0)).await.unwrap();
+    timely("the first node's shutdown", first.shutdown()).await;
+    let node = cluster.node();
+    cluster.store.unreadable.store(true, Ordering::SeqCst);
+
+    for _ in 0..4 {
+        let failed = timely("a failing open", node.tenant(&acme)).await.map(drop);
+        assert!(
+            matches!(&failed, Err(error) if !matches!(error, NodeError::WaitingToReopen { .. })),
+            "{failed:?}"
+        );
+    }
+
+    cluster.store.unreadable.store(false, Ordering::SeqCst);
+    timely("the open after", node.tenant(&acme)).await.unwrap();
+}
+
 /// A flush that lands during a lapse asks for a round, and a round is no more
 /// to be run on a hold that may be lost than a flush begun: it comes once
 /// the hold is back.

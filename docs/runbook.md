@@ -935,6 +935,33 @@ tenant yet:
 **Before shipped history is ever cleared by retention, retention must be
 checked against breaks:** nothing is to switch it on until then.
 
+## A tenant that keeps panicking
+
+A node that has panicked on a tenant twice or more, opening it or in its
+flush or maintenance task, waits before it opens it again: 5 seconds after the
+second panic, twice as long after each one more, and 5 minutes at most. It
+forgets the count 30 minutes after the last panic. Meanwhile a write there is
+answered `503`, code `unavailable`, with `Retry-After`, or sent on if another
+node has taken the tenant; reads are answered from a read copy.
+
+`vellev_tenants_waiting_to_reopen` is how many tenants the node waits for now.
+The log names them: `a tenant's open panicked` and `a tenant's task panicked;
+the tenant is given up` are errors that carry `tenant`, `panics`, the count,
+and `wait`, the wait that count brings (0 after the first). The panic itself
+is on stderr, just before.
+
+Above 0, find the panic in the log and see whether it began with a release. If
+it did, roll back. If it is one tenant's, its data is the suspect: restore it
+to before the trouble, which is let through while it waits and ends the wait,
+and tell the maintainers with the panic's message.
+
+The limits: each node keeps its own count, so another may try the tenant once
+the lease runs out, and a restart forgets it. A failure that comes back as an
+error is not counted, and a panic in most of the work done off the async
+threads, as most of replaying a log and of building a segment is, comes back
+as one. If a tenant's data makes every load panic, each read still loads a
+copy and panics.
+
 ## Collection identities, restores and the coordinator's database
 
 Every collection is described (`GET /v1/tenants/{t}/collections` and the

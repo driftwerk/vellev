@@ -35,6 +35,15 @@ by hand from main instead publishes the crates but does not name the image.
 
 ## 0.2.0
 
+A node that has panicked on a tenant twice or more lately, opening it or in
+its flush or maintenance task, waits before it opens it again, from 5 seconds
+up to 5 minutes. A write, or starting shipping again, is answered 503
+with `Retry-After` meanwhile; reads are answered from a read copy, and every
+restore is let through and ends the wait. Before, it was opened again for the
+next request, however often it had panicked. The wait is each node's own and
+is lost at a restart. `vellev_tenants_waiting_to_reopen` is new. See
+`docs/runbook.md`.
+
 `vellev_tenants_unsettled` now counts every tenant with a merge due, so it
 can stay above 0 for an hour or more after a node restarts, and for as long
 as there is no room for a merge.
