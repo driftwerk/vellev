@@ -3154,6 +3154,8 @@ pub struct Writer {
     writing: Mutex<()>,
     /// Set for good once an attempt fails or is given up part way.
     closed: AtomicBool,
+    /// Whether a panic is what closed it: see [`Self::closed_by_panic`].
+    panicked: AtomicBool,
     /// Set while the group under way only asks who is current, and left set
     /// if it is dropped there: see [`Self::only_asking`].
     asking: AtomicBool,
@@ -3917,6 +3919,7 @@ impl Writer {
             in_lots: AtomicBool::new(false),
             writing: Mutex::new(()),
             closed: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
             asking: AtomicBool::new(false),
             building: Arc::new(Mutex::new(())),
             restoring: Arc::default(),
@@ -4148,6 +4151,12 @@ impl Writer {
         self.closed.load(Ordering::SeqCst)
     }
 
+    /// Whether a commit that panicked closed the writer, on its own task or
+    /// off the async threads: never one that failed any other way.
+    pub fn closed_by_panic(&self) -> bool {
+        self.panicked.load(Ordering::SeqCst)
+    }
+
     /// Whether this writer was opened over a partition whose files were
     /// lost, and has not yet restored it (see [`Self::open_lost`]).
     pub fn is_primary_lost(&self) -> bool {
@@ -4190,11 +4199,18 @@ impl Writer {
     async fn attempt<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
         let mut attempt = Attempt {
             closed: &self.closed,
+            panicked: &self.panicked,
             succeeded: false,
         };
-        let done = work.await?;
-        attempt.succeeded = true;
-        Ok(done)
+        let done = work.await;
+        match &done {
+            Ok(_) => attempt.succeeded = true,
+            Err(error) if matches!(error.root(), StorageError::Panicked(_)) => {
+                self.panicked.store(true, Ordering::SeqCst);
+            }
+            Err(_) => {}
+        }
+        done
     }
 
     /// Commit `mutations` as one atomic step. A rejected mutation fails the
@@ -8333,12 +8349,17 @@ fn following(position: LogPosition) -> Result<LogPosition> {
 /// succeeded: a failure and a future dropped part way alike.
 struct Attempt<'a> {
     closed: &'a AtomicBool,
+    panicked: &'a AtomicBool,
     succeeded: bool,
 }
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         if !self.succeeded {
+            // Noted first, so that whoever finds it closed finds why.
+            if std::thread::panicking() {
+                self.panicked.store(true, Ordering::SeqCst);
+            }
             self.closed.store(true, Ordering::SeqCst);
         }
     }
@@ -9718,6 +9739,7 @@ mod tests {
             "{failed:?}"
         );
         assert!(writer.is_closed());
+        assert!(writer.closed_by_panic());
     }
 
     /// Have `follower` run `then` as it replays logs.

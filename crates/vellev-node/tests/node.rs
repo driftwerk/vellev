@@ -58,6 +58,13 @@ enum Fault {
     Gated,
     /// The next write panics, and then they go right again.
     Panics,
+    /// The next write waits for a permit, from [`Store::log_gate`] for a
+    /// log file and [`Store::gate`] for any other, and panics, and then they
+    /// go right again.
+    GatedPanics,
+    /// The next write fails as one does whose work off the async threads
+    /// panicked, and then they go right again.
+    PanickedOffThreads,
     /// The next write waits for a permit from [`Store::gate`] and fails,
     /// and then they go right again.
     GatedFailsOnce,
@@ -94,7 +101,9 @@ struct Store {
     vectors_written: std::sync::Mutex<Vec<tokio::time::Instant>>,
     /// Permits for [`Fault::Gated`] writes, none to begin with.
     gate: tokio::sync::Semaphore,
-    /// How many writes have come to the gate.
+    /// As [`Self::gate`], for a log file's [`Fault::GatedPanics`].
+    log_gate: tokio::sync::Semaphore,
+    /// How many writes have come to a gate.
     gated: AtomicUsize,
     /// Whether the next write of a file of a merge's panics.
     merged_panics: AtomicBool,
@@ -152,6 +161,8 @@ impl Store {
                 | Fault::RefusedOnce
                 | Fault::LandsThenFailsOnce
                 | Fault::Panics
+                | Fault::GatedPanics
+                | Fault::PanickedOffThreads
                 | Fault::GatedFailsOnce,
             ) = fault
             {
@@ -167,6 +178,18 @@ impl Store {
             !matches!(fault, Some(Fault::Panics)),
             "a write panics, as a test asks"
         );
+        if let Some(Fault::GatedPanics) = fault {
+            let gate = match key.ends_with(".log") {
+                true => &self.log_gate,
+                false => &self.gate,
+            };
+            self.gated.fetch_add(1, Ordering::SeqCst);
+            gate.acquire().await.expect("gate open").forget();
+            panic!("a write held at a gate panics, as a test asks");
+        }
+        if let Some(Fault::PanickedOffThreads) = fault {
+            return Err(StorageError::Panicked(format!("{key} panicked")));
+        }
         if let Some(Fault::NeverAnswers) = fault {
             std::future::pending::<()>().await;
         }
@@ -188,7 +211,7 @@ impl Store {
             return Ok(());
         }
         let failed = fault.is_some_and(|fault| match fault {
-            Fault::Gated | Fault::Panics => false,
+            Fault::Gated | Fault::Panics | Fault::GatedPanics | Fault::PanickedOffThreads => false,
             Fault::FailsUntil(until) => tokio::time::Instant::now() < until,
             _ => true,
         });
@@ -320,6 +343,7 @@ impl Cluster {
                 forgotten: std::sync::Mutex::default(),
                 vectors_written: std::sync::Mutex::default(),
                 gate: tokio::sync::Semaphore::new(0),
+                log_gate: tokio::sync::Semaphore::new(0),
                 gated: AtomicUsize::new(0),
                 merged_panics: AtomicBool::new(false),
                 panicking_flushes: std::sync::Mutex::default(),
@@ -1898,6 +1922,11 @@ async fn written(node: &Node, name: &TenantId, rows: Vec<Mutation>) -> Result<Re
 /// `name` created, with the collection notes are written to.
 async fn created_with_notes(node: &Node, name: &TenantId) {
     node.create_tenant(name).await.unwrap();
+    created_schema(node, name).await;
+}
+
+/// The collection notes are written to, made in `name`.
+async fn created_schema(node: &Node, name: &TenantId) {
     written(node, name, vec![schema(EmbeddingProvider::None)])
         .await
         .unwrap();
@@ -2350,6 +2379,144 @@ async fn restarting_shipping_waits_as_any_request_does() {
         "{refused:?}"
     );
     assert_eq!(node.leases().acquired, before, "a lease was taken");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tenant_whose_commits_keep_panicking_waits() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    created_with_notes(&node, &acme).await;
+
+    for n in 0..2 {
+        cluster.store.fault(Some(("log", Fault::Panics)));
+        let failed = written(&node, &acme, vec![note(n, "owl", None)]).await;
+        assert!(failed.is_err(), "{failed:?}");
+    }
+
+    refused_for(&node, &acme).await;
+    assert_eq!(
+        node.tenants_given_up(),
+        0,
+        "a commit's panic was counted as a task's"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_commit_the_store_fails_never_makes_a_tenant_wait() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    created_with_notes(&node, &acme).await;
+
+    for n in 0..3 {
+        cluster.store.fault(Some(("log", Fault::RefusedOnce)));
+        let failed = written(&node, &acme, vec![note(n, "owl", None)]).await;
+        assert!(failed.is_err(), "{failed:?}");
+    }
+
+    assert_eq!(node.tenants_waiting_to_reopen(), 0);
+    written(&node, &acme, vec![note(3, "owl", None)])
+        .await
+        .expect("made to wait");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tenant_that_waits_is_told_so_though_its_holder_cannot_be_read() {
+    let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let node = node_leasing(&cluster, coordinator.clone(), LEASE);
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    open_panics(&node, &acme).await;
+    open_panics(&node, &acme).await;
+    coordinator.holder_unread.store(true, Ordering::SeqCst);
+
+    refused_for(&node, &acme).await;
+}
+
+#[test]
+fn the_wait_is_told_in_whole_seconds_rounded_up() {
+    for (wait, told) in [(4_999, "in 5s"), (5_000, "in 5s"), (1, "in 1s")] {
+        let refused = NodeError::WaitingToReopen {
+            tenant: tenant("acme"),
+            wait: Duration::from_millis(wait),
+        };
+        let refused = refused.to_string();
+        assert!(refused.ends_with(told), "{refused}");
+    }
+}
+
+/// Write a note to `name` that panics as it is committed, once whoever asked
+/// has gone, beside `held` writes already at a gate.
+async fn commit_panics_unheard(cluster: &Cluster, node: &Node, name: &TenantId, held: usize) {
+    cluster.store.fault(Some(("log", Fault::GatedPanics)));
+    let writing = tokio::spawn({
+        let (node, name) = (node.clone(), name.clone());
+        async move { written(&node, &name, vec![note(100, "owl", None)]).await }
+    });
+    let gated = || cluster.store.gated.load(Ordering::SeqCst) == held + 1;
+    until("the commit at its gate", gated).await;
+    writing.abort();
+    assert!(writing.await.unwrap_err().is_cancelled());
+    cluster.store.log_gate.add_permits(1);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_commit_that_panics_off_the_async_threads_is_counted() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    created_with_notes(&node, &acme).await;
+
+    for n in 0..2 {
+        cluster
+            .store
+            .fault(Some(("log", Fault::PanickedOffThreads)));
+        let failed = written(&node, &acme, vec![note(n, "owl", None)]).await;
+        assert!(failed.is_err(), "{failed:?}");
+    }
+
+    refused_for(&node, &acme).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_commit_that_panics_once_its_caller_has_gone_is_counted_before_the_next_open() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    // A first panic, so that the commit's is the one that brings a wait.
+    open_panics(&node, &acme).await;
+    created_schema(&node, &acme).await;
+    commit_panics_unheard(&cluster, &node, &acme, 0).await;
+
+    // Told to the next caller, whose write finds the writer closed.
+    let next = written(&node, &acme, vec![note(1, "owl", None)]).await;
+
+    assert!(next.is_err(), "{next:?}");
+    refused_for(&node, &acme).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_commit_s_panic_and_a_task_s_in_one_opening_count_once() {
+    let cluster = Cluster::new();
+    let node = node_taking_a_backlog(&cluster);
+    let acme = tenant("acme");
+    created_with_notes(&node, &acme).await;
+    cluster.store.fault(Some(("segment", Fault::GatedPanics)));
+    written(&node, &acme, ten_notes(0)).await.unwrap();
+    let flushing = || cluster.store.gated.load(Ordering::SeqCst) == 1;
+    until("the flush at its gate", flushing).await;
+    commit_panics_unheard(&cluster, &node, &acme, 1).await;
+
+    cluster.store.gate.add_permits(1);
+    until("the flush's panic", || node.tenants_given_up() == 1).await;
+
+    // Counted twice, it would wait.
+    assert_eq!(node.tenants_waiting_to_reopen(), 0);
+    timely("the open after", node.tenant(&acme)).await.unwrap();
 }
 
 /// A flush that lands during a lapse asks for a round, and a round is no more
@@ -3692,6 +3859,8 @@ struct Unrenewing {
     landed: tokio::sync::Notify,
     /// Forgetting what is kept of a removed tenant fails.
     failing_forgets: AtomicBool,
+    /// Asking who holds a tenant fails.
+    holder_unread: AtomicBool,
     /// How many times forgetting it was asked for.
     forgets: AtomicUsize,
     /// How many times forgetting a tenant's old commits was asked for: once
@@ -3895,6 +4064,7 @@ impl Unrenewing {
             hang_after_commit: AtomicBool::new(false),
             landed: tokio::sync::Notify::new(),
             failing_forgets: AtomicBool::new(false),
+            holder_unread: AtomicBool::new(false),
             forgets: AtomicUsize::new(0),
             lose_answers: AtomicUsize::new(0),
             refused_restores: AtomicBool::new(false),
@@ -4040,6 +4210,9 @@ impl Coordinator for Unrenewing {
         }
     }
     async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>, CoordinatorError> {
+        if self.holder_unread.load(Ordering::SeqCst) {
+            return Err(CoordinatorError::Backend("connection reset".into()));
+        }
         self.inner.holder(key).await
     }
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {

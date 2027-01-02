@@ -937,20 +937,20 @@ checked against breaks:** nothing is to switch it on until then.
 
 ## A tenant that keeps panicking
 
-A node that has panicked on a tenant twice or more, opening it or in its
-flush or maintenance task, waits before it opens it again: 5 seconds after the
-second panic, twice as long after each one more, and 5 minutes at most. The
-count lasts until 30 minutes after the last panic, through openings that
-succeed, so a tenant that panics every 20 minutes waits longer each time.
-Meanwhile a write there is answered `503`, code `unavailable`, with
-`Retry-After`, or sent on if another node has taken the tenant; reads are
-answered from a read copy.
+A node that has panicked on a tenant twice or more, opening it, committing to
+it or in its flush or maintenance task, waits before it opens it again: 5
+seconds after the second panic, twice as long after each one more, and 5
+minutes at most. The count lasts until 30 minutes after the last panic,
+through openings that succeed, so a tenant that panics every 20 minutes waits
+longer each time. Meanwhile a write there is answered `503`, code
+`unavailable`, with `Retry-After`, or sent on if another node has taken the
+tenant; reads are answered from a read copy.
 
 `vellev_tenants_waiting_to_reopen` is how many tenants the node waits for now.
-The log names them: `a tenant's open panicked` and `a tenant's task panicked;
-the tenant is given up` are errors that carry `tenant`, `panics`, the count,
-and `wait`, the wait that count brings (0 after the first). The panic itself
-is on stderr, just before.
+The log names them: `a tenant's open panicked`, `a tenant's commit panicked;
+the tenant is given up` and `a tenant's task panicked; the tenant is given up`
+are errors that carry `tenant`, `panics`, the count, and `wait`, the wait that
+count brings (0 after the first). The panic itself is on stderr, just before.
 
 Above 0, find the panic in the log and see whether it began with a release. If
 it did, roll back. If it is one tenant's, its data is the suspect. A restore
@@ -963,11 +963,10 @@ otherwise tell the maintainers. Tell them the panic's message either way.
 The limits: each node keeps its own count, so another may try the tenant once
 the lease runs out, and a restart forgets it. An open that ends in a panic is
 counted, whether the panic ends its task or comes back to it as an error, as
-one off the async threads does; no other failure is. Nor is a panic in the
-work a flush or a commit does off the async threads. A flush that panics so
-fails, to be tried again with backoff and the tenant kept. A commit that
-panics so closes the writer, so a tenant whose commits keep panicking is still
-opened again on each write, without a wait. If a tenant's data makes every
+one off the async threads does, and so is a commit that panics and closes the
+writer, a flush's among them; no other failure is. Nor is a panic in what a
+flush builds off the async threads before it commits: the flush fails, to be
+tried again with backoff and the tenant kept. If a tenant's data makes every
 load panic, each read still loads a copy and panics.
 
 ## Collection identities, restores and the coordinator's database
