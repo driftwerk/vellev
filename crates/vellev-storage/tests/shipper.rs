@@ -3264,3 +3264,118 @@ async fn a_store_that_cannot_say_whether_there_is_a_break_stops_this_node() {
     let run = cluster.coordinator.shipping(&cluster.key).await.unwrap();
     assert_eq!(run.stalled, None);
 }
+
+/// A run that has shipped the commits at 4 and 5 of [`written`], with a
+/// checkpoint committed at 6 after them, not yet shipped. The shipper's
+/// first batch of the run has been made, so it does not ask again what the
+/// backup store holds past what is committed.
+///
+/// With `lost`, the link at 5 is of another commit than the one the database
+/// has at 5: the shipper noted 5 of a history the database has since left,
+/// having been restored to an earlier time (to 4, say) and written on from
+/// there, past 5, while the shipper ran (DW-1350). The test makes the state
+/// that leaves, not the restore: its positions 4 and 5 are those of the
+/// history the database has, and the link at 5 is of the history it lost.
+async fn a_run_at_5_and_a_checkpoint_at_6(
+    lost: bool,
+) -> (Cluster, Arc<dyn Blobs>, Shipper, Timeline) {
+    let (cluster, writer) = written().await;
+    begun(&cluster).await;
+    writer.flush().await.unwrap();
+    let backup = a_backup();
+    let shipper = shipper_of(&cluster, &backup);
+    ship(&shipper, &cluster, 1).await;
+    let shipped = ship(&shipper, &cluster, 2).await;
+    assert_eq!(
+        shipped,
+        Batch::Shipped {
+            through: Some(LogPosition(5)),
+            stalled: None
+        },
+        "the run ships 4 and 5 and leaves the checkpoint at 6"
+    );
+    let now = cluster.committed().await.incarnation;
+    let timeline = shipper.timeline(now);
+    if lost {
+        let link = links(&backup, &timeline)
+            .await
+            .remove(&LogPosition(5))
+            .unwrap();
+        // Another commit at 5, a moment before the one the database has.
+        let header = Header {
+            committed_at: link.header.committed_at - chrono::Duration::microseconds(1),
+            ..link.header
+        };
+        backup.delete(&timeline.link(LogPosition(5))).await.unwrap();
+        put_link(&backup, &header, link.frame.as_deref()).await;
+    }
+    (cluster, backup, shipper, timeline)
+}
+
+/// A checkpoint is linked on the link before it, which says only what the
+/// commit before it was. Where that link is of a history the database has
+/// left, the checkpoint is not linked on it, and the run stalls: a link on a
+/// lost history would read as shipped, and the status as well (DW-1350).
+#[tokio::test]
+async fn a_checkpoint_is_not_linked_on_a_link_of_a_history_the_database_has_left() {
+    let (cluster, backup, shipper, timeline) = a_run_at_5_and_a_checkpoint_at_6(true).await;
+    let batch = ship(&shipper, &cluster, 100).await;
+    let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    let links = links(&backup, &timeline).await;
+    assert!(
+        !links.contains_key(&LogPosition(6)),
+        "no link is made at 6, on the link at 5 of another history: {batch:?}"
+    );
+    assert!(
+        shipping.stalled.is_some(),
+        "the run stalls at the checkpoint at 6: {batch:?}"
+    );
+    assert_eq!(shipping.shipped, Some(LogPosition(5)));
+}
+
+/// What must stay true beside it: a checkpoint after a sound run is linked on
+/// the row before it, whether that is the position before it or, where a
+/// restore's commit skipped positions, one further back.
+#[tokio::test]
+async fn a_checkpoint_after_a_sound_run_is_linked_on_the_commit_before_it_skips_or_not() {
+    let (cluster, backup, shipper, timeline) = a_run_at_5_and_a_checkpoint_at_6(false).await;
+    let shipped = ship(&shipper, &cluster, 100).await;
+    assert_eq!(
+        shipped,
+        Batch::Shipped {
+            through: Some(LogPosition(6)),
+            stalled: None
+        },
+        "the checkpoint at 6 is shipped"
+    );
+    let links = links(&backup, &timeline).await;
+    let before = links[&LogPosition(6)].header.before.clone().unwrap();
+    assert_eq!(before.position, LogPosition(5));
+    assert_eq!(before.sum, links[&LogPosition(5)].header.sum);
+
+    // The same where the position before the checkpoint is skipped: the
+    // commit at 5 is not in the rows, and the checkpoint is made on 4.
+    let (cluster, writer) = written().await;
+    begun(&cluster).await;
+    writer.flush().await.unwrap();
+    let backup = a_backup();
+    let (shipper, rows) = shipper_over_rows(&cluster, &backup);
+    rows.rows.lock().unwrap().insert(LogPosition(5), None);
+    ship(&shipper, &cluster, 1).await;
+    ship(&shipper, &cluster, 1).await;
+    let shipped = ship(&shipper, &cluster, 100).await;
+    assert_eq!(
+        shipped,
+        Batch::Shipped {
+            through: Some(LogPosition(6)),
+            stalled: None
+        },
+        "the checkpoint after a skipped position is shipped"
+    );
+    let now = cluster.committed().await.incarnation;
+    let links = links(&backup, &shipper.timeline(now)).await;
+    assert!(!links.contains_key(&LogPosition(5)));
+    let before = links[&LogPosition(6)].header.before.clone().unwrap();
+    assert_eq!(before.position, LogPosition(4));
+    assert_eq!(before.sum, links[&LogPosition(4)].header.sum);
+}
