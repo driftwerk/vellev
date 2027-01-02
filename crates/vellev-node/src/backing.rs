@@ -118,7 +118,8 @@ pub use vellev_storage::restore_shipped::Point as ShippedPoint;
 use vellev_storage::{StorageError, Transfers};
 
 use crate::{
-    key, Asking, ClaimClock, Inner, Node, NodeError, RequestBounds, Result, Target, Tenant,
+    key, Asking, ClaimClock, Inner, Node, NodeError, Replay, RequestBounds, Result, SetAside,
+    Target, Tenant,
 };
 
 /// How many times the coordinator is asked to take, renew or let go of a
@@ -403,7 +404,25 @@ impl Node {
     ) -> Result<Restored> {
         // On the heap, so that the caller's own future, which a test or a
         // handler awaits this in, does not carry this one's large state.
-        Box::pin(self.restore_backup_boxed(tenant, id, request)).await
+        Box::pin(self.restore_backup_boxed(tenant, id, request, Replay::Tried))
+            .await
+            .map(|(restored, _)| restored)
+    }
+
+    /// As [`Self::restore_backup`], without opening the tenant first, for
+    /// one whose log cannot be replayed. Everything committed after the
+    /// backup is set aside: refused, [`NodeError::SetAsideUnnamed`], until
+    /// `accepting` covers it. Also says what was, unless the request was
+    /// answered from its record.
+    pub async fn restore_backup_without_opening(
+        &self,
+        tenant: &TenantId,
+        id: Uuid,
+        request: RequestId,
+        accepting: Option<(LogPosition, LogPosition)>,
+    ) -> Result<(Restored, Option<(LogPosition, LogPosition)>)> {
+        let replay = Replay::Skipped { accepting };
+        Box::pin(self.restore_backup_boxed(tenant, id, request, replay)).await
     }
 
     async fn restore_backup_boxed(
@@ -411,26 +430,29 @@ impl Node {
         tenant: &TenantId,
         id: Uuid,
         request: RequestId,
-    ) -> Result<Restored> {
+        replay: Replay,
+    ) -> Result<(Restored, SetAside)> {
         let backups = self.0.backups()?;
-        let asking = Asking::of(request, Target::Backup(id));
+        let asking = Asking::of(request, Target::Backup(id)).replaying(replay);
         let known = self.0.known(tenant).await?;
         let (_, owner) = known.ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))?;
         let Some(backup) = backups.find(&owner, id).await? else {
             // A restore made from a backup pruned since is answered still.
             let coordinator = self.0.coordinator.as_ref();
             let recorded = asking.recorded(coordinator, tenant).await?;
-            return recorded.ok_or_else(|| NodeError::UnknownBackup(tenant.clone(), id));
+            return recorded
+                .map(|recorded| (recorded, None))
+                .ok_or_else(|| NodeError::UnknownBackup(tenant.clone(), id));
         };
         // As for a restore from shipped history: asked again after the
         // node stopped before shipping was based again, it is based now.
         let coordinator = self.0.coordinator.as_ref();
         if let Some(recorded) = asking.recorded(coordinator, tenant).await? {
             self.rebase_after(tenant, &recorded, true).await;
-            return Ok(recorded);
+            return Ok((recorded, None));
         }
         // Boxed: built in place it takes most of a 2 MiB stack in a debug build.
-        Box::pin(self.restored(backups, backup, Asked::ItsOwn, asking)).await
+        Box::pin(self.restored(backups, backup, Asked::ItsOwn, asking, replay)).await
     }
 
     /// Put `tenant` back as it stood at `point` of what was shipped to the
@@ -452,7 +474,20 @@ impl Node {
     ) -> Result<ShippedRestored> {
         // On the heap, so that the caller's own future, which a test or a
         // handler awaits this in, does not carry this one's large state.
-        Box::pin(self.restore_shipped_boxed(tenant, point, request)).await
+        Box::pin(self.restore_shipped_boxed(tenant, point, request, Replay::Tried)).await
+    }
+
+    /// As [`Self::restore_shipped`], without opening the tenant first, as
+    /// [`Self::restore_backup_without_opening`] does.
+    pub async fn restore_shipped_without_opening(
+        &self,
+        tenant: &TenantId,
+        point: ShippedPoint,
+        request: RequestId,
+        accepting: Option<(LogPosition, LogPosition)>,
+    ) -> Result<ShippedRestored> {
+        let replay = Replay::Skipped { accepting };
+        Box::pin(self.restore_shipped_boxed(tenant, point, request, replay)).await
     }
 
     async fn restore_shipped_boxed(
@@ -460,9 +495,10 @@ impl Node {
         tenant: &TenantId,
         point: ShippedPoint,
         request: RequestId,
+        replay: Replay,
     ) -> Result<ShippedRestored> {
         let store = self.0.backup_store()?;
-        let asking = Asking::of(request, Target::Shipped(point));
+        let asking = Asking::of(request, Target::Shipped(point)).replaying(replay);
         let known = self.0.known(tenant).await?;
         let (_, owner) = known.ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))?;
         let coordinator = self.0.coordinator.as_ref();
@@ -477,11 +513,12 @@ impl Node {
                 restored: recorded,
                 newest_shipped: None,
                 lost: None,
+                set_aside: None,
             });
         }
         let newest = Arc::new(std::sync::Mutex::new(Told::default()));
         let (restored, lost) = self
-            .restoring_from_elsewhere(tenant, asking, |node, opened| {
+            .restoring_from_elsewhere(tenant, asking, replay, |node, opened| {
                 let (store, asked, newest) = (store.clone(), owner.clone(), newest.clone());
                 async move {
                     let tenant = opened.id();
@@ -494,7 +531,7 @@ impl Node {
                     let restored = match claim.during(node.0.known(tenant)).await {
                         Ok(Some((_, owner))) if owner == asked => {
                             node.restored_shipped(
-                                &store, &owner, &opened, point, asking, &claim, &newest,
+                                &store, &owner, &opened, point, asking, replay, &claim, &newest,
                             )
                             .await
                         }
@@ -512,11 +549,13 @@ impl Node {
         let Told {
             newest_shipped,
             lost,
+            set_aside,
         } = *newest.lock().expect("newest lock");
         Ok(ShippedRestored {
             restored,
             newest_shipped,
             lost,
+            set_aside,
         })
     }
 
@@ -548,6 +587,7 @@ impl Node {
         opened: &Tenant,
         point: ShippedPoint,
         asking: Asking,
+        replay: Replay,
         claim: &Claim,
         newest: &std::sync::Mutex<Told>,
     ) -> Result<Restored> {
@@ -568,10 +608,12 @@ impl Node {
             .during(async { assemble(store, &timeline, point).await.map_err(told) })
             .await?;
         let restore = asking.to(assembled.position, assembled.committed_at);
+        let set_aside = opened.set_aside(assembled.position, replay)?;
         // Where the files were lost, what was committed beyond what was
         // shipped is gone: told as the positions, before the restore's own
         // commit is made over them.
-        let lost = match opened.work.writer.is_primary_lost() {
+        let found_lost = matches!(replay, Replay::Tried) && opened.work.writer.is_primary_lost();
+        let lost = match found_lost {
             true => {
                 let committed = opened
                     .work
@@ -597,9 +639,13 @@ impl Node {
         let position = prepared.commit().await.map_err(told)?;
         // Only of a try that made the restore: one that ended unrecorded and
         // was asked again is not what the answer then given came from.
+        if let Some((first, last)) = set_aside {
+            tracing::warn!(%tenant, first = first.0, last = last.0, "a restore set aside what was committed");
+        }
         *newest.lock().expect("newest lock") = Told {
             newest_shipped: Some(assembled.newest_shipped),
             lost,
+            set_aside,
         };
         let restored = Restored {
             restore,
@@ -673,7 +719,9 @@ impl Node {
         self.0.adoptable(tenant).await?;
         self.0.register(tenant).await?;
         let asked = Asked::ToAdopt { with_keys };
-        self.restored(backups, backup, asked, asking).await
+        self.restored(backups, backup, asked, asking, Replay::Tried)
+            .await
+            .map(|(restored, _)| restored)
     }
 
     /// Restore its tenant from `backup` as `asking` asks, under a claim,
@@ -686,17 +734,22 @@ impl Node {
         backup: Backup,
         asked: Asked,
         asking: Asking,
-    ) -> Result<Restored> {
+        replay: Replay,
+    ) -> Result<(Restored, SetAside)> {
         let tenant = backup.tenant.clone();
+        let newest = Arc::new(std::sync::Mutex::new(Told::default()));
+        let told = newest.clone();
         let (restored, lost) = self
-            .restoring_from_elsewhere(&tenant, asking, move |node, opened| {
-                let (backups, backup) = (backups.clone(), backup.clone());
+            .restoring_from_elsewhere(&tenant, asking, replay, move |node, opened| {
+                let (backups, backup, newest) = (backups.clone(), backup.clone(), told.clone());
                 async move {
                     let tenant = opened.id();
                     let claim = node.0.claim(tenant, None).await?;
                     let claim = claim.ok_or_else(|| NodeError::BackingUp(tenant.clone()))?;
                     let restored = node
-                        .restored_from(&backups, &opened, &backup, asked, asking, &claim)
+                        .restored_from(
+                            &backups, &opened, &backup, asked, asking, replay, &claim, &newest,
+                        )
                         .await;
                     if restored.is_err() {
                         let lease = opened.lease();
@@ -714,7 +767,8 @@ impl Node {
         if lost {
             self.rebase_after(&tenant, &restored, false).await;
         }
-        Ok(restored)
+        let set_aside = newest.lock().expect("newest lock").set_aside;
+        Ok((restored, set_aside))
     }
 
     /// The restore of [`Self::restored`] into `opened`, under `claim`,
@@ -731,6 +785,7 @@ impl Node {
     /// the backup, so a claim lost once it has begun takes nothing from it.
     ///
     /// [`Writer::restore_from`]: vellev_storage::Writer::restore_from
+    #[allow(clippy::too_many_arguments)]
     async fn restored_from(
         &self,
         backups: &Backups,
@@ -738,7 +793,9 @@ impl Node {
         backup: &Backup,
         asked: Asked,
         asking: Asking,
+        replay: Replay,
         claim: &Claim,
+        newest: &std::sync::Mutex<Told>,
     ) -> Result<Restored> {
         let (tenant, id) = (&backup.tenant, backup.id);
         claim.during(self.0.still_asked(backup, asked)).await?;
@@ -750,6 +807,7 @@ impl Node {
                 key: id.to_string(),
                 reason: format!("backup {id} holds nothing of tenant {tenant}"),
             })?;
+        let set_aside = opened.set_aside(taken.position, replay)?;
         let head = taken.head.clone().map(ManifestRef);
         let restore = asking.to(taken.position, backup.taken_at);
         let adopting = matches!(asked, Asked::ToAdopt { .. }).then_some(backup.lineage);
@@ -779,6 +837,10 @@ impl Node {
         }
         claim.still()?;
         let position = prepared.commit().await.map_err(told)?;
+        newest.lock().expect("newest lock").set_aside = set_aside;
+        if let Some((first, last)) = set_aside {
+            tracing::warn!(%tenant, first = first.0, last = last.0, "a restore set aside what was committed");
+        }
         let restored = Restored {
             restore,
             incarnation: opened.work.writer.partition().incarnation(),
@@ -2984,11 +3046,12 @@ mod tests {
     }
 }
 
-/// What a restore from shipped history tells beyond the restore.
+/// What a restore from another store tells beyond the restore.
 #[derive(Debug, Clone, Copy, Default)]
 struct Told {
     newest_shipped: Option<LogPosition>,
     lost: Option<(LogPosition, LogPosition)>,
+    set_aside: SetAside,
 }
 
 /// A restore from shipped history made.
@@ -3006,4 +3069,8 @@ pub struct ShippedRestored {
     /// shipped. None where the files were not lost, and when the request
     /// was answered from its record.
     pub lost: Option<(LogPosition, LogPosition)>,
+    /// Where it was made without opening the tenant, the positions it set
+    /// aside, first to last. Not said when the request was answered from
+    /// its record.
+    pub set_aside: Option<(LogPosition, LogPosition)>,
 }

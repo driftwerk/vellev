@@ -927,6 +927,17 @@ pub enum NodeError {
     BackingUp(TenantId),
     #[error("tenant {0} is being restored already, as another request asked")]
     Restoring(TenantId),
+    #[error(
+        "restoring tenant {tenant} without opening it sets aside positions {} to {}: \
+         ask again naming them",
+        .first.0,
+        .last.0
+    )]
+    SetAsideUnnamed {
+        tenant: TenantId,
+        first: LogPosition,
+        last: LogPosition,
+    },
     #[error("request {request} asked for another restore of tenant {tenant} before")]
     Reused {
         tenant: TenantId,
@@ -1487,6 +1498,21 @@ pub(crate) struct Asking {
     digest: [u8; 32],
 }
 
+/// Positions a restore sets aside, first to last, if any.
+pub(crate) type SetAside = Option<(LogPosition, LogPosition)>;
+
+/// Whether a restore from another store opens its tenant, which replays the
+/// log.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Replay {
+    Tried,
+    /// Not, as an operator asks where replaying is what fails, accepting
+    /// `accepting` set aside.
+    Skipped {
+        accepting: SetAside,
+    },
+}
+
 /// Which state a restore goes back to.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Target {
@@ -1538,6 +1564,25 @@ impl Asking {
         Self {
             request,
             digest: digest.finalize().into(),
+        }
+    }
+
+    /// This request as `replay` has it asked: one that skips the replay asks
+    /// for that too, and for what it accepts set aside.
+    pub(crate) fn replaying(self, replay: Replay) -> Self {
+        let Replay::Skipped { accepting } = replay else {
+            return self;
+        };
+        let mut digest = Sha256::new();
+        digest.update(self.digest);
+        digest.update(b"without-opening");
+        if let Some((first, last)) = accepting {
+            digest.update(first.0.to_be_bytes());
+            digest.update(last.0.to_be_bytes());
+        }
+        Self {
+            digest: digest.finalize().into(),
+            ..self
         }
     }
 
@@ -2223,6 +2268,28 @@ impl Tenant {
     /// a task (see [`Self::restoring`]), once the task has ended, since
     /// losing it stops that task wherever it is, with whatever it had
     /// still to say and to tidy up.
+    /// What a restore to `from` sets aside of this tenant, opened as
+    /// `replay` says: with the replay skipped, everything committed after
+    /// `from`, refused unless what is accepted covers it.
+    pub(crate) fn set_aside(&self, from: LogPosition, replay: Replay) -> Result<SetAside> {
+        let Replay::Skipped { accepting } = replay else {
+            return Ok(None);
+        };
+        let last = self.work.writer.partition().read(State::position);
+        if from >= last {
+            return Ok(None);
+        }
+        let first = LogPosition(from.0 + 1);
+        match accepting {
+            Some((named, to)) if named <= first && to >= last => Ok(Some((first, last))),
+            _ => Err(NodeError::SetAsideUnnamed {
+                tenant: self.work.id.clone(),
+                first,
+                last,
+            }),
+        }
+    }
+
     async fn restored(
         &self,
         head: Option<ManifestRef>,
@@ -4630,7 +4697,7 @@ impl Node {
     where
         F: Future<Output = Result<Restored>> + Send + 'static,
     {
-        self.restoring_as(tenant, asking, false, work)
+        self.restoring_as(tenant, asking, None, work)
             .await
             .map(|(restored, _)| restored)
     }
@@ -4639,24 +4706,27 @@ impl Node {
     /// or what was shipped), which a tenant whose files in the primary
     /// store are lost may be put back by: where opening the tenant fails
     /// for a file missing or corrupt, it is opened as lost, which allows
-    /// nothing but that restore (DW-668). Also says whether it was.
+    /// nothing but that restore (DW-668). With the replay skipped it is
+    /// opened so from the start. Also says whether its files were found
+    /// lost.
     async fn restoring_from_elsewhere<F>(
         &self,
         tenant: &TenantId,
         asking: Asking,
+        replay: Replay,
         work: impl Fn(Node, Arc<Tenant>) -> F,
     ) -> Result<(Restored, bool)>
     where
         F: Future<Output = Result<Restored>> + Send + 'static,
     {
-        self.restoring_as(tenant, asking, true, work).await
+        self.restoring_as(tenant, asking, Some(replay), work).await
     }
 
     async fn restoring_as<F>(
         &self,
         tenant: &TenantId,
         asking: Asking,
-        from_elsewhere: bool,
+        elsewhere: Option<Replay>,
         work: impl Fn(Node, Arc<Tenant>) -> F,
     ) -> Result<(Restored, bool)>
     where
@@ -4665,10 +4735,16 @@ impl Node {
         for _ in 0..=RESTORE_WAITS {
             // A restore is how a tenant that panics may be put right, so it
             // does not wait.
-            let (opened, lost) = match self.tenant_for(tenant, Opener::Restore).await {
-                Ok(opened) => (opened, false),
-                Err(error)
-                    if from_elsewhere
+            let skipped = matches!(elsewhere, Some(Replay::Skipped { .. }));
+            let tried = match skipped {
+                true => None,
+                false => Some(self.tenant_for(tenant, Opener::Restore).await),
+            };
+            let (opened, lost) = match tried {
+                None => (Box::pin(self.lost_tenant(tenant)).await?, true),
+                Some(Ok(opened)) => (opened, false),
+                Some(Err(error))
+                    if elsewhere.is_some()
                         && error.storage().is_some_and(|error| {
                             matches!(
                                 error.root(),
@@ -4679,7 +4755,7 @@ impl Node {
                     tracing::warn!(%tenant, %error, "the tenant's files are lost: opening it to be put back from another store");
                     (Box::pin(self.lost_tenant(tenant)).await?, true)
                 }
-                Err(error) => return Err(error),
+                Some(Err(error)) => return Err(error),
             };
             let made = work(self.clone(), opened.clone());
             let node = self.clone();
@@ -4694,16 +4770,16 @@ impl Node {
             }
             if let Some(restored) = done? {
                 self.0.panicked.forget(tenant);
-                return Ok((restored, lost));
+                return Ok((restored, lost && !skipped));
             }
         }
         Err(NodeError::Restoring(tenant.clone()))
     }
 
     /// `tenant` opened as lost, one restore at a time, and kept nowhere:
-    /// see [`Inner::opening`].
+    /// see [`Inner::opening`]. Any this node holds of it is let go first.
     async fn lost_tenant(&self, tenant: &TenantId) -> Result<Arc<Tenant>> {
-        {
+        let held = {
             let mut open = self.0.opened();
             if open.stopped {
                 return Err(NodeError::Stopped);
@@ -4711,6 +4787,10 @@ impl Node {
             if !open.lost.insert(tenant.clone()) {
                 return Err(NodeError::Restoring(tenant.clone()));
             }
+            open.tenants.remove(tenant)
+        };
+        if let Some(held) = held.as_ref().and_then(|opening| opening.get()) {
+            held.work.hold.lose(Lost::LetGo);
         }
         // Opening a lost tenant replays nothing, and marks nothing.
         let opened = self.0.opening(tenant, true, &mut None).await;

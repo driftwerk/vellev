@@ -302,6 +302,7 @@ impl From<NodeError> for ApiError {
             NodeError::NotServedHere { .. } => Self::new(Code::NotServedHere, error.to_string()),
             NodeError::BackingUp(_)
             | NodeError::Restoring(_)
+            | NodeError::SetAsideUnnamed { .. }
             | NodeError::NotLost(_)
             | NodeError::NotRestartable(_)
             | NodeError::Keyed(_) => Self::new(Code::Conflict, error.to_string()),

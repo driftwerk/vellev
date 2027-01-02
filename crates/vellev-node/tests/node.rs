@@ -6260,7 +6260,11 @@ async fn a_tenant_whose_replay_panics_is_restored_from_elsewhere_once_what_is_se
                 .unwrap();
         }
         timely("the first node's shutdown", first.shutdown()).await;
-        let aside = (LogPosition(at.0 + 1), committed_at(&cluster).await);
+        let from = match by {
+            RestoreBy::Backup => kept.partitions[0].position,
+            RestoreBy::Point | RestoreBy::Shipped => at,
+        };
+        let aside = (LogPosition(from.0 + 1), committed_at(&cluster).await);
         cluster.store.logs_panic.store(true, Ordering::SeqCst);
         let node = cluster.node_from(Settings {
             backups: Some(backup),
