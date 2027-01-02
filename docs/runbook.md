@@ -974,8 +974,10 @@ For a tenant whose log cannot be replayed, on a node with a backup store:
 
     vellev backup restore --without-opening --shipped-position <n>
 
-or with `--backup <id>`, `--shipped-at` or `--shipped-latest`. Over the API
-it is `{"without_opening": {"from": {"backup": "..."}}}` or
+or with `--backup <id>`, `--shipped-at` or `--shipped-latest`. Pick a point
+**before** the commit at fault: what is restored is loaded, and one that
+holds that commit fails as opening did. `--shipped-latest` usually holds it.
+Over the API it is `{"without_opening": {"from": {"backup": "..."}}}` or
 `{"without_opening": {"from": {"shipped": "latest"}}}` on
 `POST /v1/tenants/{tenant}/restore`, an admin's call like any restore.
 
@@ -988,19 +990,22 @@ refused again with the new positions. A point from which nothing was
 committed since needs no `accepting`.
 
 The answer says `set_aside`, and the node logs `a restore set aside what was
-committed`. Nothing is deleted by this: the set-aside commits stay within the
-restore window as any others, and shipping goes on over them, so once the
-fault is fixed a restore to one of those positions brings the writes back
-(and sets aside what was written in between).
+committed`. The restore deletes nothing, and shipping goes on over the
+set-aside commits, so once the fault is fixed a restore from the shipped log
+to one of those positions brings the writes back (and sets aside what was
+written in between).
 
 The restore reads the log, to keep collection ids unused again and requests
 already answered from being made twice. A commit it cannot read is passed
 over, and the answer counts them in `unread`. Their requests are then not
 remembered: a client that retries a write answered in one makes it again.
+If such a commit is missing or corrupt and was not yet shipped, shipping
+stops when it meets it (`vellev_shipping_partitions_stalled`): ask the same
+restore again with the same request id.
 
-It is not a way past a checkpoint or segment that cannot be loaded from the
-backup store, nor past a fault in the code that loads them: the restore then
-fails before its commit and changes nothing.
+It is not a way past a checkpoint, segment or log of the chosen point that
+cannot be loaded from the backup store, nor past a fault in the code that
+loads them: the restore then fails before its commit and changes nothing.
 
 The limits: each node keeps its own count, so another may try the tenant once
 the lease runs out, and a restart forgets it. An open that ends in a panic is

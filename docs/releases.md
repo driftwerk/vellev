@@ -1266,6 +1266,7 @@ node before setting `Base64`, and restart a client after a rollback.
 
 Breaking:
 
+- `RestoreTo` gains `WithoutOpening`: a `match` on it needs the arm.
 - `Code` and `Outcome` are `#[non_exhaustive]`: a `match` needs a wildcard
   arm. `Code` gains `ModelUnavailable`, which 0.1 read as `Unknown`; cast
   to a number, the codes there were are what they were, and

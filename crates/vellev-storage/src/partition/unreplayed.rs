@@ -77,8 +77,12 @@ impl Partition {
             };
             match self.readable(&key, expected).await? {
                 Some(Head::Manifest(manifest)) => break Some((key, manifest)),
-                Some(Head::Log(log)) => {
+                Some(Head::Log(mut log)) => {
                     cursor = log.prev.clone();
+                    // Only what is noted of it: a long tail of writes is not
+                    // to be held in memory at once.
+                    log.ops
+                        .retain(|op| matches!(op, Op::CreateCollection { .. }));
                     logs.push(log);
                 }
                 // What it follows is then the coordinator's to name.

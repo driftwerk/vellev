@@ -451,9 +451,9 @@ impl Node {
             self.rebase_after(tenant, &recorded, true).await;
             return Ok((recorded, None));
         }
-        // Before a copy that serves is let go of, for a request refused.
         if let Some(held) = self.held_open(tenant) {
-            held.set_aside(taken(&backup)?.position, replay)?;
+            self.may_let_go(&held, taken(&backup)?.position, replay)
+                .await?;
         }
         // Boxed: built in place it takes most of a 2 MiB stack in a debug build.
         Box::pin(self.restored(backups, backup, Asked::ItsOwn, asking, replay)).await
@@ -520,13 +520,12 @@ impl Node {
                 without_opening: None,
             });
         }
-        // Before a copy that serves is let go of, for a request refused.
         if matches!(replay, Replay::Skipped { .. }) {
             if let Some(held) = self.held_open(tenant) {
                 let incarnation = held.work.writer.partition().incarnation();
                 let timeline = timeline(&owner, incarnation);
                 let assembled = assemble(&store, &timeline, point).await.map_err(claimed)?;
-                held.set_aside(assembled.position, replay)?;
+                self.may_let_go(&held, assembled.position, replay).await?;
             }
         }
         let newest = Arc::new(std::sync::Mutex::new(Told::default()));
@@ -570,6 +569,18 @@ impl Node {
             lost,
             without_opening,
         })
+    }
+
+    /// Asked of a copy that serves before it is let go of for a restore from
+    /// `from` made without opening it: what would refuse the restore, so
+    /// that a request refused leaves the copy serving.
+    async fn may_let_go(&self, held: &Tenant, from: LogPosition, replay: Replay) -> Result<()> {
+        held.set_aside(from, replay)?;
+        self.no_older_node_runs().await?;
+        let claim = self.0.claim(held.id(), None).await?;
+        let claim = claim.ok_or_else(|| NodeError::BackingUp(held.id().clone()))?;
+        claim.let_go(false).await;
+        Ok(())
     }
 
     /// Start the run of shipping `tenant` over at the checkpoint `restored`
@@ -646,9 +657,7 @@ impl Node {
         let position = prepared.commit().await.map_err(told)?;
         // Only of a try that made the restore: one that ended unrecorded and
         // was asked again is not what the answer then given came from.
-        if let Some((first, last)) = set_aside {
-            tracing::warn!(%tenant, first = first.0, last = last.0, "a restore set aside what was committed");
-        }
+        warn_set_aside(tenant, set_aside);
         *newest.lock().expect("newest lock") = Told {
             newest_shipped: Some(assembled.newest_shipped),
             lost,
@@ -839,9 +848,7 @@ impl Node {
         let position = prepared.commit().await.map_err(told)?;
         newest.lock().expect("newest lock").without_opening =
             without_opening(opened, replay, set_aside);
-        if let Some((first, last)) = set_aside {
-            tracing::warn!(%tenant, first = first.0, last = last.0, "a restore set aside what was committed");
-        }
+        warn_set_aside(tenant, set_aside);
         let restored = Restored {
             restore,
             incarnation: opened.work.writer.partition().incarnation(),
@@ -3072,6 +3079,13 @@ fn without_opening(opened: &Tenant, replay: Replay, set_aside: SetAside) -> Opti
         set_aside,
         unread: opened.work.writer.unread(),
     })
+}
+
+/// Say what a restore of `tenant` set aside, if it did.
+fn warn_set_aside(tenant: &TenantId, set_aside: SetAside) {
+    if let Some((first, last)) = set_aside {
+        tracing::warn!(%tenant, first = first.0, last = last.0, "a restore set aside what was committed");
+    }
 }
 
 /// What `backup` holds of its tenant.

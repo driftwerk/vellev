@@ -6315,6 +6315,7 @@ fn more(request: RequestId) -> Batch {
         unreachable!("a schema makes a collection");
     };
     collection.name = CollectionName::new("more").unwrap();
+    collection.backup = false;
     Batch {
         request: Some(request),
         mutations: vec![Mutation::CreateCollection(collection)],
@@ -6388,6 +6389,8 @@ async fn a_restore_without_opening_keeps_ids_answers_and_the_chain_and_can_be_as
         let manifest = committed_checkpoint(cluster).await;
         // "notes" and "more" were made: neither id is given again.
         assert_eq!(manifest.next_collection_id, 2, "{by:?}");
+        // "more" was made left out of backups, and stays noted as such.
+        assert_eq!(manifest.left_out.len(), 1, "{by:?}");
         assert!(
             manifest
                 .answered

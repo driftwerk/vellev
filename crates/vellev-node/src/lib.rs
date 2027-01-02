@@ -1516,7 +1516,7 @@ pub(crate) enum Replay {
 
 /// How a tenant is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Opens {
+enum HowOpened {
     /// Loaded, its log replayed.
     Loaded,
     /// Its files lost: nothing loaded, to be put back from another store.
@@ -4029,6 +4029,21 @@ impl Drop for LostGuard {
     }
 }
 
+/// Unmarks a tenant in [`Open::lost`] whose opening did not go through: one
+/// that failed, or whose caller stopped waiting.
+struct OpeningLost<'a> {
+    node: &'a Node,
+    tenant: Option<&'a TenantId>,
+}
+
+impl Drop for OpeningLost<'_> {
+    fn drop(&mut self) {
+        if let Some(tenant) = self.tenant {
+            self.node.0.opened().lost.remove(tenant);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Node(Arc<Inner>);
 
@@ -4755,7 +4770,7 @@ impl Node {
             };
             let (opened, lost) = match tried {
                 None => (
-                    Box::pin(self.lost_tenant(tenant, Opens::Unreplayed)).await?,
+                    Box::pin(self.lost_tenant(tenant, HowOpened::Unreplayed)).await?,
                     true,
                 ),
                 Some(Ok(opened)) => (opened, false),
@@ -4769,7 +4784,7 @@ impl Node {
                         }) =>
                 {
                     tracing::warn!(%tenant, %error, "the tenant's files are lost: opening it to be put back from another store");
-                    let lost = Box::pin(self.lost_tenant(tenant, Opens::Lost)).await?;
+                    let lost = Box::pin(self.lost_tenant(tenant, HowOpened::Lost)).await?;
                     (lost, true)
                 }
                 Some(Err(error)) => return Err(error),
@@ -4802,7 +4817,8 @@ impl Node {
     /// `tenant` opened with nothing loaded, as `opens` says, one restore at
     /// a time, and kept nowhere: see [`Inner::opening`]. Any this node holds
     /// of it is let go first, unless a restore of it runs.
-    async fn lost_tenant(&self, tenant: &TenantId, opens: Opens) -> Result<Arc<Tenant>> {
+    async fn lost_tenant(&self, tenant: &TenantId, opens: HowOpened) -> Result<Arc<Tenant>> {
+        self.0.served(tenant)?;
         let held = {
             let mut open = self.0.opened();
             if open.stopped {
@@ -4818,19 +4834,19 @@ impl Node {
             }
             open.tenants.remove(tenant)
         };
+        let mut marked = OpeningLost {
+            node: self,
+            tenant: Some(tenant),
+        };
         if let Some(held) = held.as_ref().and_then(|opening| opening.get()) {
             held.work.hold.lose(Lost::LetGo);
         }
         // Opening with nothing loaded replays nothing, and marks nothing.
-        let opened = self.0.opening(tenant, opens, &mut None).await;
+        let opened = self.0.opening(tenant, opens, &mut None).await?;
         // Never among the tenants: its account is let go of here.
-        if let Ok(tenant) = &opened {
-            tenant.handover.lock().expect("handover lock").take();
-        }
-        if opened.is_err() {
-            self.0.opened().lost.remove(tenant);
-        }
-        opened
+        opened.handover.lock().expect("handover lock").take();
+        marked.tenant = None;
+        Ok(opened)
     }
 
     /// Let go of `opened`, a tenant opened as lost, when the guard is
@@ -5079,7 +5095,7 @@ impl Node {
                 });
             }
         }
-        self.0.opening(tenant, Opens::Loaded, replaying).await
+        self.0.opening(tenant, HowOpened::Loaded, replaying).await
     }
 
     /// `held`, which the opening of `shared` has just made, if the node still
@@ -6027,10 +6043,10 @@ impl Inner {
     async fn opening(
         &self,
         tenant: &TenantId,
-        opens: Opens,
+        opens: HowOpened,
         replaying: &mut Option<reading::Replaying>,
     ) -> Result<Arc<Tenant>> {
-        let lost = opens != Opens::Loaded;
+        let lost = opens != HowOpened::Loaded;
         let Settings {
             node,
             lease,
@@ -6140,7 +6156,7 @@ impl Inner {
                 (false, None) => Writer::open(blobs, coordinator, lease, &committed)
                     .await
                     .map(set),
-                (true, _) if opens == Opens::Unreplayed => {
+                (true, _) if opens == HowOpened::Unreplayed => {
                     Writer::open_unreplayed(blobs, coordinator, lease, &committed)
                         .await
                         .map(set)
@@ -6963,7 +6979,11 @@ mod given_up_as_opened {
         );
         let id = TenantId::new("acme").unwrap();
         node.create_tenant(&id).await.unwrap();
-        let writer = node.0.opening(&id, Opens::Loaded, &mut None).await.unwrap();
+        let writer = node
+            .0
+            .opening(&id, HowOpened::Loaded, &mut None)
+            .await
+            .unwrap();
         (node, id, Opening::default(), writer)
     }
 

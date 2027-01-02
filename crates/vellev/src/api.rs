@@ -640,7 +640,13 @@ pub async fn restore(
             ..
         }) => node.left_out_of(&tenant, *id).await?,
         RestoreTo::Adopt(adopt) => node.left_out_of(&tenant, adopt.backup).await?,
-        _ => Vec::new(),
+        RestoreTo::At(_)
+        | RestoreTo::Position(_)
+        | RestoreTo::Shipped(_)
+        | RestoreTo::WithoutOpening(WithoutOpening {
+            from: Elsewhere::Shipped(_),
+            ..
+        }) => Vec::new(),
     };
     let restored = match to {
         RestoreTo::At(at) => node.restore(&tenant, Point::At(at), request).await?,

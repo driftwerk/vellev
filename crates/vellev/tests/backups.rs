@@ -297,13 +297,14 @@ async fn a_restore_without_opening_is_refused_until_what_it_sets_aside_is_named(
     let asked = ["restore", "--without-opening", "--backup", id];
 
     let first = backup["position"].as_u64().unwrap() + 1;
-    let told = command(&served, &asked).await.unwrap_err();
-    assert!(told.contains(&first.to_string()), "{told}");
-
     let points = served
         .ok(Method::GET, "/v1/tenants/acme/restore-points", None)
         .await;
     let last = points["latest"]["position"].as_u64().unwrap();
+    let told = command(&served, &asked).await.unwrap_err();
+    let named = format!("sets aside positions {first} to {last}");
+    assert!(told.contains(&named), "{told}");
+
     let (first_named, last_named) = (first.to_string(), last.to_string());
     let accepting = ["--accepting", &first_named, &last_named];
     let restored = command(&served, &[&asked[..], &accepting[..]].concat())
