@@ -1523,6 +1523,21 @@ impl Collector for Counted {
                 )?;
             }
         }
+        let waiting = node.waiting_for_vectors();
+        let gauge = gauge_of(waiting.writes);
+        gauge.encode(encoder.encode_descriptor(
+            "writes_waiting_for_vectors",
+            "Writes waiting now for their vectors to be made, before they are committed",
+            None,
+            gauge.metric_type(),
+        )?)?;
+        let gauge = ConstGauge::new(waiting.oldest.as_secs_f64());
+        gauge.encode(encoder.encode_descriptor(
+            "oldest_write_waiting_for_vectors_seconds",
+            "How long the write longest waiting for its vectors has waited; zero with none waiting. No write is given up for how long it waits",
+            None,
+            gauge.metric_type(),
+        )?)?;
         let gauge = gauge_of(node.merge_builds().flush_build_bytes());
         gauge.encode(encoder.encode_descriptor(
             "flush_build_bytes",
