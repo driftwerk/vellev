@@ -186,6 +186,7 @@ jobs:
             a_merge_at_the_size_of_a_cap_reckons_what_it_holds
             a_merge_waiting_to_commit_holds_no_more_than_it_is_charged
             a_flush_reckons_what_it_holds_at_its_peak_within_thirty_percent
+            a_file_is_held_once_as_it_is_encoded
           )
           cargo test --release --locked -p vellev-storage --test flush_memory -- \
             --ignored --nocapture --exact "${rules[@]}" | tee reckoning.log

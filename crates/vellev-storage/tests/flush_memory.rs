@@ -1699,3 +1699,183 @@ async fn a_repair_holds_at_its_peak_what_it_reckons() {
         "a repair reckoned {reckoned} bytes, held {peak} at its peak"
     );
 }
+
+/// The longest run of bytes anywhere in a body: what serializing it holds
+/// beside the frame, as a column or a vector is made into bytes to be
+/// written.
+struct Longest(usize);
+
+impl<'de> serde::Deserialize<'de> for Longest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Longest(0))
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Longest {
+    type Value = Longest;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("anything")
+    }
+
+    fn visit_bytes<E>(self, bytes: &[u8]) -> Result<Longest, E> {
+        Ok(Longest(bytes.len()))
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Longest, E> {
+        Ok(self)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Longest, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Longest, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Longest, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Longest, E> {
+        Ok(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Longest, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Longest, A::Error> {
+        let mut longest = 0;
+        while let Some(of) = seq.next_element::<Longest>()? {
+            longest = longest.max(of.0);
+        }
+        Ok(Longest(longest))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Longest, A::Error> {
+        let mut longest = 0;
+        while let Some((key, value)) = map.next_entry::<Longest, Longest>()? {
+            longest = longest.max(key.0).max(value.0);
+        }
+        Ok(Longest(longest))
+    }
+}
+
+/// What framing `value` holds, held to the frame once and what serializing
+/// it holds beside, with a twentieth and 64 KiB to spare: the frame's
+/// length.
+fn encoded_once<T: serde::Serialize>(what: &str, kind: Kind, value: &T) -> usize {
+    COUNTING.reset_peak();
+    let before = COUNTING.now();
+    let frame = format::encode_as(kind, format::FORMAT_VERSION, value).unwrap();
+    let held = COUNTING.peak() - before;
+    // Past the header: magic, kind, version, length and checksum.
+    let longest = rmp_serde::from_slice::<Longest>(&frame[19..]).unwrap().0;
+    let allowed = frame.len() + frame.len() / 20 + (64 << 10) + longest;
+    eprintln!(
+        "{what}: a frame of {} bytes held {held} as it was encoded, {:.2} times it",
+        frame.len(),
+        held as f64 / frame.len() as f64
+    );
+    assert!(
+        held <= allowed,
+        "{what}: a frame of {} bytes held {held} as it was encoded, over {allowed}",
+        frame.len()
+    );
+    frame.len()
+}
+
+/// A segment, a log, a checkpoint and an index file are each held once as
+/// they are framed: at sizes either side of a power of two, where a body
+/// grown by doubling holds most and least.
+///
+/// As the rules above: run optimised, in CI's Test job.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "measured optimised, in CI's Test job"]
+async fn a_file_is_held_once_as_it_is_encoded() {
+    use vellev_core::{Distance, Object};
+    use vellev_index::clustered::ClusteredIndex;
+    use vellev_storage::format::Op;
+    let _alone = ALONE.lock().await;
+    let text = |n: u32| {
+        let mut properties = Map::new();
+        properties.insert("body".into(), format!("{n:01000}").into());
+        properties
+    };
+    let row = |n: u32, vector: Option<Vec<f32>>, properties| Object {
+        id: ObjectId(uuid::Uuid::from_u128(u128::from(n))),
+        properties,
+        vector,
+    };
+    let either_side = |what: &str, sizes: [usize; 2]| {
+        let [under, over] = sizes;
+        assert!(
+            under < 1 << 20 && over > 1 << 20,
+            "{what}: {sizes:?} do not straddle 1 MiB"
+        );
+    };
+    let segments = [900, 1_100].map(|rows| {
+        let file = SegmentFile {
+            position: LogPosition(1),
+            rows: (0..rows)
+                .map(|n| Row {
+                    collection: CollectionId(0),
+                    object: row(n, None, text(n)),
+                })
+                .collect(),
+            tombstones: vec![],
+        };
+        encoded_once("a segment", Kind::Segment, &file)
+    });
+    either_side("segments", segments);
+    let logs = [300, 360].map(|rows| {
+        let log = LogSegment {
+            position: LogPosition(1),
+            prev: None,
+            ops: (0..rows)
+                .map(|n| Op::Upsert {
+                    collection: CollectionId(0),
+                    object: row(n, Some(vec![n as f32; WIDE]), Map::new()),
+                })
+                .collect(),
+            answered: vec![],
+        };
+        encoded_once("a log", Kind::Log, &log)
+    });
+    either_side("logs", logs);
+    let checkpoints = [1_000, 1_100].map(|logs| {
+        let manifest = Manifest {
+            position: LogPosition(1),
+            prev: None,
+            next_collection_id: 1,
+            collections: vec![],
+            left_out: vec![],
+            segments: vec![],
+            replay: (0..logs).map(|n| format!("{n:01000}")).collect(),
+            replay_after: LogPosition(0),
+            answered: vec![],
+        };
+        encoded_once("a checkpoint", Kind::Manifest, &manifest)
+    });
+    either_side("checkpoints", checkpoints);
+    for rows in [5_000, 12_000] {
+        let vectors: Vec<Vec<f32>> = (0..rows)
+            .map(|n| {
+                (0..WIDE)
+                    .map(|at| ((n * 31 + at * 17) % 97) as f32 / 97.0 - 0.5)
+                    .collect()
+            })
+            .collect();
+        let of: Vec<(u32, &[f32])> = (0u32..).zip(vectors.iter().map(Vec::as_slice)).collect();
+        let file = SegmentIndex {
+            segment: "k".into(),
+            vectors: vec![(
+                CollectionId(0),
+                Arc::new(ClusteredIndex::build(Distance::Cosine, &of).unwrap()),
+            )],
+        };
+        encoded_once("an index", Kind::Index, &file);
+    }
+}
