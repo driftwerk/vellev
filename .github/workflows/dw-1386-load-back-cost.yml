@@ -1,0 +1,29 @@
+# A throwaway measurement, not for merge: what loading a built segment back
+# costs a merge and a flush.
+name: Load-back cost
+
+on:
+  push:
+    branches: [scratch/dw-1386-load-back-cost]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  measure:
+    name: Load-back cost
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: The runner
+        run: nproc && free -b && uname -r
+      - name: Measure, optimised
+        run: |
+          cargo test --release --locked -p vellev-node --test charge -- \
+            --exact cost_of_loading_a_built_segment_back --nocapture

@@ -741,6 +741,7 @@ impl Loaded {
             vectors,
             indexes,
             parts,
+            charged: 0,
         })
     }
 }
@@ -770,6 +771,7 @@ pub(crate) struct Fit {
     vectors: Arc<Column>,
     indexes: Arc<Indexes>,
     parts: Parts,
+    pub charged: isize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4666,6 +4668,7 @@ impl State {
             vectors,
             indexes,
             parts,
+            charged,
         } = merged;
         let run = merge.run.clone();
         // The merged segment takes the first id of the run, which keeps the
@@ -4722,7 +4725,7 @@ impl State {
             dead,
             parts,
             not_taken: None,
-            charged: Some(0),
+            charged: Some(charged),
         };
         let segments: Vec<Segment> = self.segments.splice(run, [merged]).collect();
         Discarded {
@@ -4931,6 +4934,7 @@ impl State {
             vectors,
             indexes,
             parts,
+            charged,
         }) = segment
         {
             let id = self.next_id();
@@ -4968,7 +4972,7 @@ impl State {
                 dead,
                 parts,
                 not_taken: None,
-                charged: Some(0),
+                charged: Some(charged),
             });
         }
         // The rows replayed leave with the flush, or are indexed afresh.

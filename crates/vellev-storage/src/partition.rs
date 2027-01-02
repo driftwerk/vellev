@@ -163,6 +163,8 @@ struct Built {
     parts: state::Parts,
     /// How many rows' tokens indexing it held at once, at the most.
     tokenized_at_once: usize,
+    /// How long it took to build: measured, not for merge.
+    build_took: Duration,
     /// Carried as a test asks: see [`MergeBuilds::probe`].
     _probe: Option<Probe>,
 }
@@ -254,6 +256,7 @@ fn segment_built(
         column,
         parts,
         tokenized_at_once,
+        build_took: Duration::ZERO,
         _probe: probe,
     }))
 }
@@ -6034,7 +6037,13 @@ impl Writer {
                     if build.is_some() {
                         timings.record(phase, &key, building.elapsed());
                     }
-                    built.map(|built| built.map(|built| (built, with)))
+                    let took = building.elapsed();
+                    built.map(|built| {
+                        built.map(|mut built| {
+                            built.build_took = took;
+                            (built, with)
+                        })
+                    })
                 }
                 Ok(None) => Ok(None),
                 Err(unbuilt) => Err(unbuilt),
@@ -6229,6 +6238,7 @@ impl Writer {
             column,
             parts,
             tokenized_at_once: _,
+            build_took: _,
             _probe,
         } = built;
         // What is held across the wait, sent off the async threads should
@@ -6266,8 +6276,80 @@ impl Writer {
         catalog: &Catalog,
         stopping: Option<&Stopping>,
     ) -> Result<Fit> {
+        // Measured, not for merge: the encoded bytes are kept, to load from.
+        let rows = prepared.built.file.rows.len();
+        let build = prepared.built.build_took;
+        let encoded = crate::measure::LOAD_BACK
+            .load(Ordering::SeqCst)
+            .then(|| (prepared.built.segment.clone(), prepared.index.clone()));
         let (meta, loaded) = self.loaded(prepared, stopping).await?;
-        loaded.fit(meta, catalog)
+        let (fit, load_back) = match encoded {
+            None => (loaded.fit(meta, catalog)?, None),
+            Some((segment, index)) => {
+                let began = std::time::Instant::now();
+                let fit = self
+                    .loaded_back(meta, loaded, segment, index, catalog)
+                    .await?;
+                let charged = fit.charged;
+                (fit, Some((began.elapsed(), charged)))
+            }
+        };
+        crate::measure::record(crate::measure::Cost {
+            rows,
+            build,
+            load_back,
+        });
+        Ok(fit)
+    }
+
+    /// Drop what was `built`, then decode the segment from a copy of its
+    /// encoded bytes as a load does, under an account of its own.
+    async fn loaded_back(
+        &self,
+        meta: SegmentMeta,
+        built: Loaded,
+        segment: Bytes,
+        index: Option<Bytes>,
+        catalog: &Catalog,
+    ) -> Result<Fit> {
+        at_once(move || drop(built)).await?;
+        let account = account::Account::new();
+        let vectors = match &meta.vectors {
+            Some(key) => Some(
+                account
+                    .of(self.partition.column_reloaded(key, None))
+                    .await?,
+            ),
+            None => None,
+        };
+        let (key, named) = (meta.key.clone(), meta.index.clone());
+        let (booked, asked) = (account.clone(), catalog.clone());
+        let loaded = at_once(move || {
+            booked.during(|| -> Result<Loaded> {
+                let slots = Decodes::shared().slots();
+                let threads = account::Threads::of_the_current_account(slots)
+                    .map_err(StorageError::Background)?;
+                threads.run(|| {
+                    let bytes = Bytes::copy_from_slice(&segment);
+                    let mut file: SegmentFile = decode(&key, Kind::Segment, &bytes)?;
+                    let stored = match (&named, &index) {
+                        (Some(name), Some(index)) => {
+                            let bytes = Bytes::copy_from_slice(index);
+                            let index: SegmentIndex = decode(name, Kind::Index, &bytes)?;
+                            Stored::from(index)
+                        }
+                        _ => Stored::default(),
+                    };
+                    let vectors = vectors.unwrap_or_else(|| Column::taken_from(&mut file.rows));
+                    Loaded::fresh(file, vectors, stored).indexed_now(&key, &asked)
+                })
+            })
+        })
+        .await??;
+        let mut fit = account.during(|| loaded.fit(meta, catalog))?;
+        let reckoned = at_once(fit.weighing()).await?;
+        fit.charged = account.held() - reckoned as isize;
+        Ok(fit)
     }
 
     /// Make and commit the curve of its rows for every clustered index of a

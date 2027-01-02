@@ -55,11 +55,16 @@ impl Drop for Understated {
     }
 }
 
+/// The most the process has held since this was last set.
+static PEAK: AtomicIsize = AtomicIsize::new(0);
+
 // SAFETY: every call goes to the system's allocator as it came.
 unsafe impl GlobalAlloc for Noting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         note(layout.size() as isize / DIVIDE.load(Ordering::Relaxed));
-        HELD.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        let size = layout.size() as isize;
+        let held = HELD.fetch_add(size, Ordering::Relaxed) + size;
+        PEAK.fetch_max(held, Ordering::Relaxed);
         unsafe { System.alloc(layout) }
     }
 
@@ -1556,4 +1561,203 @@ fn measure_what_a_built_segment_holds_and_is_counted_at() {
     ] {
         alone(measured(taken));
     }
+}
+
+/// A measurement, not a rule: what dropping a built segment and loading it
+/// back costs a merge and a flush, in time and in the most held.
+#[test]
+fn cost_of_loading_a_built_segment_back() {
+    for (shape, lot) in [
+        (Shape::Notes, LOT),
+        (Shape::Passages, LOT),
+        (Shape::Passages, 50_000),
+    ] {
+        for built in [Built::ByMerge, Built::ByFlush] {
+            for run in 1..=3 {
+                for load_back in [false, true] {
+                    alone(cost(shape, lot, built, load_back, run));
+                }
+            }
+        }
+    }
+}
+
+/// The rows measured: those the counts were first taken of, or rows shaped as
+/// the step-3 bench's, a passage of a hundred words and a vector of 768.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Shape {
+    Notes,
+    Passages,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Built {
+    /// Four segments of a lot each, merged into one.
+    ByMerge,
+    /// A lot flushed beside the segment those four were merged into.
+    ByFlush,
+}
+
+/// A generator of figures that are the same every run (splitmix64).
+fn mixed(seed: u64) -> u64 {
+    let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn passages(from: u128, count: u128) -> Vec<Mutation> {
+    (from..from + count)
+        .map(|n| {
+            let seed = n as u64 * 1_000;
+            let words: Vec<String> = (0..100)
+                .map(|word| format!("w{}", mixed(seed + word) % 30_000))
+                .collect();
+            let vector = (0..768)
+                .map(|at| (mixed(!(n as u64 * 1_000 + at)) % 2_000) as f32 / 1_000.0 - 1.0)
+                .collect();
+            Mutation::Upsert {
+                collection: CollectionName::new("notes").unwrap(),
+                id: ObjectId(uuid::Uuid::from_u128(n + 1)),
+                properties:
+                    json!({ "text": words.join(" "), "n": n as u64, "bucket": n as u64 % 100 })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                vector: Some(vector),
+                only_if_version: None,
+            }
+        })
+        .collect()
+}
+
+fn shaped(shape: Shape) -> Mutation {
+    if shape == Shape::Notes {
+        return schema("notes");
+    }
+    Mutation::CreateCollection(Box::new(Collection {
+        name: CollectionName::new("notes").unwrap(),
+        properties: vec![
+            Property::new("text", DataType::Text).searchable(),
+            Property::new("n", DataType::Int),
+            Property::new("bucket", DataType::Int),
+        ],
+        embedding: Embedding {
+            provider: EmbeddingProvider::None,
+            model: "stand-in".into(),
+            dimensions: 768,
+            query_prefix: None,
+            document_prefix: None,
+            properties: vec![],
+        },
+        distance: Distance::Cosine,
+        bm25: Bm25::default(),
+        access_rule: None,
+        backup: true,
+    }))
+}
+
+/// Write the lot numbered `at` and flush it, by the writer itself, so that the
+/// node begins nothing of its own.
+async fn lot_flushed(writer: &Tenant, shape: Shape, lot: u128, at: u128) {
+    written_shaped(writer, shape, lot, at).await;
+    writer.writer().flush().await.unwrap();
+}
+
+async fn written_shaped(writer: &Tenant, shape: Shape, lot: u128, at: u128) {
+    for start in (at * lot..(at + 1) * lot).step_by(1_000) {
+        let batch = match shape {
+            Shape::Notes => rows(start, 1_000),
+            Shape::Passages => passages(start, 1_000),
+        };
+        writer.write(batch).await.unwrap();
+    }
+}
+
+/// A node that flushes only when a test asks it to.
+fn unflushing(coordinator: &Arc<dyn Coordinator>, blobs: &Arc<Watched>) -> Node {
+    Node::new(
+        coordinator.clone(),
+        blobs.clone(),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        Settings {
+            lease: Duration::from_secs(30),
+            flush_rows: usize::MAX,
+            tenant_idle: Duration::from_secs(3600),
+            churn_window: Duration::from_secs(5),
+            ..Settings::new(NodeId::generate("node"))
+        },
+    )
+}
+
+async fn cost(shape: Shape, lot: u128, built: Built, load_back: bool, run: usize) {
+    use vellev_storage::measure;
+    measure::LOAD_BACK.store(false, Ordering::SeqCst);
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = unflushing(&coordinator, &blobs);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    first.create_tenant(&tenant).await.unwrap();
+    let writer = first.tenant(&tenant).await.unwrap();
+    writer.write(vec![shaped(shape)]).await.unwrap();
+    for at in 0..3 {
+        lot_flushed(&writer, shape, lot, at).await;
+    }
+    drop(writer);
+    first.shutdown().await;
+    drop(first);
+
+    let holding = unflushing(&coordinator, &blobs);
+    let writer = holding.tenant(&tenant).await.unwrap();
+    measure::LOAD_BACK.store(load_back, Ordering::SeqCst);
+    lot_flushed(&writer, shape, lot, 3).await;
+    quiet(&holding, "after the fourth flush").await;
+    assert_eq!(segment_rows(&writer).len(), 4);
+    if built == Built::ByFlush {
+        writer.writer().merge().await.unwrap();
+        quiet(&holding, "after the merge not measured").await;
+        written_shaped(&writer, shape, lot, 4).await;
+    }
+
+    measure::taken();
+    let before = settled(None).await;
+    PEAK.store(HELD.load(Ordering::SeqCst), Ordering::SeqCst);
+    let began = Instant::now();
+    match built {
+        Built::ByMerge => assert!(writer.writer().merge().await.unwrap().is_some()),
+        Built::ByFlush => {
+            writer.writer().flush().await.unwrap();
+        }
+    }
+    let wall = began.elapsed();
+    quiet(&holding, "after what is measured").await;
+    let peak = PEAK.load(Ordering::SeqCst);
+    let costs = measure::taken();
+    let segments = segment_rows(&writer);
+
+    holding.sweep_now().await;
+    let counted = holding.resident();
+    let with = settled(None).await;
+    drop(writer);
+    holding.shutdown().await;
+    drop(holding);
+    let held = with - settled(None).await;
+    measure::LOAD_BACK.store(false, Ordering::SeqCst);
+
+    let [cost] = costs[..] else {
+        panic!("one segment was to be built, not {costs:?}");
+    };
+    let (decode, charged) = cost
+        .load_back
+        .map_or((0, 0), |(took, charged)| (took.as_micros(), charged));
+    let rise = peak - before;
+    let peak = peak - BEGAN.load(Ordering::Relaxed);
+    figure(format!(
+        "LOADBACK {shape:?} lot {lot} {built:?} load_back {load_back} run {run}: rows {}; \
+         build_us {}; decode_us {decode}; wall_ms {}; peak_rise {rise}; peak {peak}; held {held}; \
+         counted {counted}; charged {charged}; segments {segments:?}",
+        cost.rows,
+        cost.build.as_micros(),
+        wall.as_millis(),
+    ));
 }

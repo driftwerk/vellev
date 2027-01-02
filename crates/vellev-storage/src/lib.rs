@@ -27,6 +27,8 @@ mod hybrid;
 mod keyword;
 mod lean;
 pub mod link;
+#[doc(hidden)]
+pub mod measure;
 mod merge_builds;
 mod mutation;
 mod partition;
