@@ -1982,6 +1982,10 @@ pub struct State {
     /// count, by which it knows which way a flush went.
     #[cfg(test)]
     flushes_swapped: usize,
+    /// How many `live` entries a merge has visited to place its run's rows:
+    /// a test's count of the work done under the write lock.
+    #[cfg(test)]
+    merge_visits: usize,
     corpora: HashMap<CollectionId, Corpus>,
     /// The logs applied since the last checkpoint, oldest first: what is
     /// in the memtable and in no segment.
@@ -4247,6 +4251,10 @@ impl State {
             })
             .collect();
         for location in self.live.values_mut() {
+            #[cfg(test)]
+            {
+                self.merge_visits += 1;
+            }
             if let Location::Segment(segment, row) = location {
                 if run.contains(segment) {
                     let key = &self.segments[*segment].file.rows[*row];
@@ -7208,6 +7216,25 @@ mod tests {
             true
         }
 
+        /// Merge the segments of `run`, whichever they are, `ops` committed
+        /// once the merged segment is made.
+        fn merge_of(&mut self, run: std::ops::Range<usize>, ops: Vec<Op>) {
+            let plan = Merge {
+                keys: self.state.segments[run.clone()]
+                    .iter()
+                    .map(|segment| segment.meta.key.clone())
+                    .collect(),
+                run,
+            };
+            let file = self.gathered(&plan, GATHERED_AT_ONCE);
+            let catalog = self.state.catalog().clone();
+            let fit = self.fit(file, &catalog);
+            if !ops.is_empty() {
+                self.commit(ops);
+            }
+            self.state.compacted(&plan, fit);
+        }
+
         /// The plan and the merged segment a merge would commit, made now.
         fn planned(&mut self) -> (Merge, Fit) {
             let merging = Merging {
@@ -7907,6 +7934,36 @@ mod tests {
         }
     }
 
+    /// DW-694 §2.9: a merge holds the state's write lock for the rows of
+    /// its run, however many the tenant has beside them, older or newer.
+    #[test]
+    fn a_merge_visits_only_the_rows_of_its_run() {
+        let rows = |ids: std::ops::Range<u128>| -> Vec<Op> {
+            ids.map(|id| upsert(0, id, id as i64)).collect()
+        };
+        let mut built = Built::new(&["notes"]);
+        for ids in [0..20_000, 20_000..20_010, 20_010..20_020] {
+            built.commit(rows(ids));
+            built.flush();
+        }
+        // A later segment, which takes one row of the run from it and
+        // deletes another.
+        let mut later = rows(30_000..30_005);
+        later.extend(rows(20_000..20_001));
+        later.push(delete(0, 20_010));
+        built.commit(later);
+        built.flush();
+        assert_eq!(built.state.segments.len(), 4);
+        built.state.merge_visits = 0;
+        built.merge_of(1..3, Vec::new());
+        assert_eq!(built.state.segments.len(), 3);
+        // The run's 20 rows, two of them dead.
+        let visits = built.state.merge_visits;
+        assert_eq!(visits, 18, "entries visited");
+        assert_eq!(built.state.live.len(), 20_024);
+        assert!(live_leads_to_its_rows(&built.state));
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
         /// The live map leads to the right rows after any run of writes,
@@ -7915,7 +7972,7 @@ mod tests {
         #[test]
         fn the_live_map_leads_to_its_rows_after_anything(
             steps in proptest::collection::vec(
-                (0u8..6, 0u128..40, proptest::collection::vec((0u8..2, 0u128..40), 0..6)),
+                (0u8..7, 0u128..40, proptest::collection::vec((0u8..2, 0u128..40), 0..6)),
                 1..80,
             ),
         ) {
@@ -7931,8 +7988,18 @@ mod tests {
                     2 => built.commit(vec![without_vector(0, id)]),
                     3 => built.flush_as(beside.collect(), false),
                     4 => built.flush_as(beside.collect(), true),
-                    _ => {
+                    5 => {
                         built.merge();
+                    }
+                    // Any two segments or more that lie together, with rows
+                    // written after the merged one is made.
+                    _ => {
+                        let held = built.state.segments.len();
+                        if held >= 2 {
+                            let start = id as usize % (held - 1);
+                            let end = start + 2 + id as usize / 7 % (held - start - 1);
+                            built.merge_of(start..end, beside.collect());
+                        }
                     }
                 }
                 proptest::prop_assert!(live_leads_to_its_rows(&built.state));
