@@ -2352,6 +2352,68 @@ async fn restarting_shipping_waits_as_any_request_does() {
     assert_eq!(node.leases().acquired, before, "a lease was taken");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_tenant_whose_commits_keep_panicking_waits() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    created_with_notes(&node, &acme).await;
+
+    for n in 0..2 {
+        cluster.store.fault(Some(("log", Fault::Panics)));
+        let failed = written(&node, &acme, vec![note(n, "owl", None)]).await;
+        assert!(failed.is_err(), "{failed:?}");
+    }
+
+    refused_for(&node, &acme).await;
+    assert_eq!(node.tenants_given_up(), 0, "counted as a task's");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_commit_the_store_fails_never_makes_a_tenant_wait() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    created_with_notes(&node, &acme).await;
+
+    for n in 0..3 {
+        cluster.store.fault(Some(("log", Fault::RefusedOnce)));
+        let failed = written(&node, &acme, vec![note(n, "owl", None)]).await;
+        assert!(failed.is_err(), "{failed:?}");
+    }
+
+    assert_eq!(node.tenants_waiting_to_reopen(), 0);
+    written(&node, &acme, vec![note(3, "owl", None)])
+        .await
+        .expect("made to wait");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tenant_that_waits_is_told_so_though_its_holder_cannot_be_read() {
+    let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let node = node_leasing(&cluster, coordinator.clone(), LEASE);
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    open_panics(&node, &acme).await;
+    open_panics(&node, &acme).await;
+    coordinator.holder_unread.store(true, Ordering::SeqCst);
+
+    refused_for(&node, &acme).await;
+}
+
+#[test]
+fn the_wait_is_told_in_whole_seconds_rounded_up() {
+    for (wait, told) in [(4_999, "in 5s"), (5_000, "in 5s"), (1, "in 1s")] {
+        let refused = NodeError::WaitingToReopen {
+            tenant: tenant("acme"),
+            wait: Duration::from_millis(wait),
+        };
+        let refused = refused.to_string();
+        assert!(refused.ends_with(told), "{refused}");
+    }
+}
+
 /// A flush that lands during a lapse asks for a round, and a round is no more
 /// to be run on a hold that may be lost than a flush begun: it comes once
 /// the hold is back.
@@ -3692,6 +3754,8 @@ struct Unrenewing {
     landed: tokio::sync::Notify,
     /// Forgetting what is kept of a removed tenant fails.
     failing_forgets: AtomicBool,
+    /// Asking who holds a tenant fails.
+    holder_unread: AtomicBool,
     /// How many times forgetting it was asked for.
     forgets: AtomicUsize,
     /// How many times forgetting a tenant's old commits was asked for: once
@@ -3895,6 +3959,7 @@ impl Unrenewing {
             hang_after_commit: AtomicBool::new(false),
             landed: tokio::sync::Notify::new(),
             failing_forgets: AtomicBool::new(false),
+            holder_unread: AtomicBool::new(false),
             forgets: AtomicUsize::new(0),
             lose_answers: AtomicUsize::new(0),
             refused_restores: AtomicBool::new(false),
@@ -4040,6 +4105,9 @@ impl Coordinator for Unrenewing {
         }
     }
     async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>, CoordinatorError> {
+        if self.holder_unread.load(Ordering::SeqCst) {
+            return Err(CoordinatorError::Backend("connection reset".into()));
+        }
         self.inner.holder(key).await
     }
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {

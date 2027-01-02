@@ -857,7 +857,8 @@ pub enum NodeError {
     /// and it is not opened here for a while.
     #[error(
         "tenant {tenant}: this node failed on it more than once lately, and does not open it \
-         again yet; try again in {wait:?}"
+         again yet; try again in {}s",
+        .wait.as_nanos().div_ceil(1_000_000_000).max(1)
     )]
     WaitingToReopen { tenant: TenantId, wait: Duration },
     #[error("tenant {0}: its opening got no further and was given up; try again")]
@@ -1262,9 +1263,12 @@ struct Hold {
     /// The tenant's writer, once it is open.
     writer: OnceLock<Weak<Writer>>,
     tasks: Mutex<Vec<AbortHandle>>,
-    /// How the tenant stood as the first of its tasks to panic was counted:
-    /// one opening counts once.
+    /// How the tenant stood as the first panic of its tasks or commits was
+    /// counted: one opening counts once.
     panicked: OnceLock<Standing>,
+    /// Whose hold it is, and the node's counts of panics.
+    tenant: Option<TenantId>,
+    counts: Arc<Panicked>,
 }
 
 impl Hold {
@@ -1293,6 +1297,9 @@ impl Hold {
     /// returning true.
     fn lose(&self, why: Lost) -> bool {
         let mut tasks = self.tasks.lock().expect("tasks lock");
+        // Before the hold is lost, so that whoever finds it lost finds the
+        // panic counted.
+        self.count_commit_panic();
         if self.lost.swap(true, Ordering::SeqCst) {
             return false;
         }
@@ -1312,6 +1319,25 @@ impl Hold {
         }
         tasks.iter().for_each(AbortHandle::abort);
         true
+    }
+
+    /// Count the panic of a commit that closed the writer, if one did.
+    fn count_commit_panic(&self) {
+        let writer = self.writer.get().and_then(Weak::upgrade);
+        let closed = writer.is_some_and(|writer| writer.closed_by_panic());
+        let Some(tenant) = self.tenant.as_ref().filter(|_| closed) else {
+            return;
+        };
+        self.panicked.get_or_init(|| {
+            let standing = self.counts.add(tenant);
+            tracing::error!(
+                %tenant,
+                panics = standing.panics,
+                wait = ?standing.wait,
+                "a tenant's commit panicked; the tenant is given up"
+            );
+            standing
+        });
     }
 
     /// Note the tenant's `writer` and queue of `commits` as it opens:
@@ -4826,7 +4852,11 @@ impl Node {
             Ok(found) => found,
             // One another node has taken is that node's to answer for.
             Err(wait) => {
-                let holder = self.holder(tenant).await?;
+                // Where it cannot be asked for, the wait is what is known.
+                let holder = self.holder(tenant).await.unwrap_or_else(|error| {
+                    tracing::warn!(%tenant, %error, "a waiting tenant's holder was not read");
+                    None
+                });
                 let tenant = tenant.clone();
                 return Err(match holder {
                     Some(holder) => NodeError::Elsewhere { tenant, holder },
@@ -5932,6 +5962,8 @@ impl Inner {
         let hold = Arc::new(Hold {
             stops: self.merges_stopped.clone(),
             leases: self.leases.clone(),
+            tenant: Some(tenant.clone()),
+            counts: self.panicked.clone(),
             ..Hold::default()
         });
         let deadline = Arc::new(Mutex::new(lease.deadline()));
