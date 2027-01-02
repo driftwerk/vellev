@@ -3351,10 +3351,98 @@ async fn a_checkpoint_is_not_linked_on_a_link_of_a_history_the_database_has_left
         "no link is made at 6, on the link at 5 of another history: {batch:?}"
     );
     assert!(
-        shipping.stalled.is_some(),
-        "the run stalls at the checkpoint at 6: {batch:?}"
+        shipping
+            .stalled
+            .as_deref()
+            .is_some_and(|why| why.starts_with("lost: the link at position 5")),
+        "the run stalls at the checkpoint at 6, for the link at 5: {batch:?} {:?}",
+        shipping.stalled
     );
     assert_eq!(shipping.shipped, Some(LogPosition(5)));
+
+    // And a restart can tell where the histories parted: at 4, not at 5.
+    let now = cluster.committed().await.incarnation;
+    let committed = cluster.committed().await.log_position;
+    let why = shipping.stalled.unwrap();
+    let parted = shipper
+        .parting(now, committed, shipping.shipped, &why)
+        .await
+        .unwrap()
+        .expect("where the histories parted is told");
+    assert_eq!(parted.shared, LogPosition(4), "parted below the lost link");
+    assert_eq!(parted.newest, LogPosition(5));
+}
+
+/// The database has no commit at what the run says is shipped: its history
+/// was restored past the position, or its row was forgotten by a node of a
+/// release that kept rows from the commit after what was shipped. A
+/// checkpoint is not linked on it, the run stalls in other words than for
+/// another head, and a restart can still tell where the histories parted.
+#[tokio::test]
+async fn a_checkpoint_is_not_linked_on_a_commit_the_database_has_no_row_of() {
+    let (cluster, writer) = written().await;
+    begun(&cluster).await;
+    writer.flush().await.unwrap();
+    let backup = a_backup();
+    let (shipper, rows) = shipper_over_rows(&cluster, &backup);
+    ship(&shipper, &cluster, 1).await;
+    ship(&shipper, &cluster, 2).await;
+    rows.rows.lock().unwrap().insert(LogPosition(5), None);
+    let batch = ship(&shipper, &cluster, 100).await;
+    let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    let now = cluster.committed().await.incarnation;
+    let timeline = shipper.timeline(now);
+    let linked = links(&backup, &timeline).await;
+    assert!(
+        !linked.contains_key(&LogPosition(6)),
+        "no link is made at 6, on a link the database has no commit of: {batch:?}"
+    );
+    let why = shipping.stalled.clone().unwrap_or_default();
+    assert!(
+        why.starts_with("lost: no commit at position 5"),
+        "the run stalls for the missing commit, not for another head: {why:?}"
+    );
+    let committed = cluster.committed().await.log_position;
+    let parted = shipper
+        .parting(now, committed, shipping.shipped, &why)
+        .await
+        .unwrap()
+        .expect("where the histories parted is told");
+    assert_eq!(parted.shared, LogPosition(4));
+}
+
+/// A run that sat idle past a restore window as short as can be, its
+/// checkpoint next, is sound, and ships it: the row of what it shipped is
+/// kept, whatever the window.
+#[tokio::test]
+async fn a_sound_run_idle_past_a_very_short_window_ships_the_checkpoint_next() {
+    let (cluster, backup, shipper, timeline) = a_run_at_5_and_a_checkpoint_at_6(false).await;
+    cluster.clock.advance(Duration::from_secs(60 * 60));
+    let forgot = cluster
+        .coordinator
+        .forget_history(&cluster.key, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(forgot >= 1, "forgot {forgot}");
+    let now = cluster.committed().await.incarnation;
+    let kept = cluster
+        .coordinator
+        .commits_after(&cluster.key, now, LogPosition(0), 100)
+        .await
+        .unwrap();
+    let kept: Vec<u64> = kept.iter().map(|row| row.position.0).collect();
+    assert_eq!(kept, [5, 6], "the row at 5, shipped, is kept");
+    assert_eq!(
+        ship(&shipper, &cluster, 100).await,
+        Batch::Shipped {
+            through: Some(LogPosition(6)),
+            stalled: None
+        },
+        "the checkpoint is shipped"
+    );
+    let linked = links(&backup, &timeline).await;
+    let before = linked[&LogPosition(6)].header.before.clone().unwrap();
+    assert_eq!(before.position, LogPosition(5));
 }
 
 /// What must stay true beside it: a checkpoint after a sound run is linked on

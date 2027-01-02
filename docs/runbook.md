@@ -839,6 +839,19 @@ uncovered: the database was restored once more. Nothing is shipped from there.
 Step 1 is for it too: what was shipped past that break may still be there to
 take back.
 
+It reads `lost: the link at position N` or `lost: no commit at position N`
+where a checkpoint was next after a position the run says is shipped, and that
+position is not this database's commit: the database was restored to an
+earlier time and written on from there while a shipper noted what it shipped
+of the lost history (the first: the database has another commit there), or its
+history skipped the position, or its row was forgotten by a node of a release
+before DW-1350, which kept rows only from the commit after what a run
+shipped (the second). Nothing is linked on it. Step 2 is for it: it tells where
+the histories parted from the commit rows, and is refused, as `trimmed`, where
+those rows are forgotten already. A run whose row was forgotten by such a node,
+with nothing wrong with it, stalls so at its next checkpoint, and nothing
+clears it but this step.
+
 It can also read `the commit at position N names no head of it made on the
 commit before`: a shipper caught by the database restore noted as shipped a
 position of the lost history, and new writes then passed it. The step
@@ -975,8 +988,8 @@ link, break or log is answered so.
 
 **These are permanent:** asking again is answered the same.
 
-- the run is stalled for another reason than `T8:`, `fork:` or `break:`, the
-  `names no head of it` one among them;
+- the run is stalled for another reason than `T8:`, `fork:`, `break:` or
+  `lost:`, the `names no head of it` one among them;
 - the link and the commit at a fork name one head (damage), or the run
   stalled at or below a position it says is shipped;
 - no link is shipped, or the link at what is shipped is missing or damaged;

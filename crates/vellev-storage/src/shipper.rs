@@ -144,10 +144,29 @@ pub enum Stall {
         after: LogPosition,
         before: LogPosition,
     },
+    /// The link of the commit the run says it has shipped last, at
+    /// `position`, is not of a commit this database has (DW-1350): a
+    /// checkpoint is not linked on it. The database was restored to an
+    /// earlier time and written on from there while a shipper noted what it
+    /// shipped of the history lost; or, where [`Lost::NoCommit`], its row
+    /// was forgotten by a node of a release before the row was kept.
+    LostHistory { position: LogPosition, lost: Lost },
+}
+
+/// How a shipped commit is not of the database's history: see
+/// [`Stall::LostHistory`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    /// The database has a commit at the position, of another head than the
+    /// link's: another history.
+    OtherHead,
+    /// The database has no commit at the position: its history was restored
+    /// past it, or its row was forgotten by a node of an earlier release.
+    NoCommit,
 }
 
 /// Every [`Stall::reason`], in the order [`stalls_taken`] counts them.
-pub const STALL_REASONS: [&str; 12] = [
+pub const STALL_REASONS: [&str; 13] = [
     "fork",
     "base_row_missing",
     "not_created",
@@ -160,6 +179,7 @@ pub const STALL_REASONS: [&str; 12] = [
     "store_ahead",
     "not_listed",
     "in_break",
+    "lost_history",
 ];
 
 static STALLS: [std::sync::atomic::AtomicU64; STALL_REASONS.len()] =
@@ -187,6 +207,7 @@ impl Stall {
             Stall::StoreAhead { .. } => 9,
             Stall::NotListed { .. } => 10,
             Stall::InBreak { .. } => 11,
+            Stall::LostHistory { .. } => 12,
         }]
     }
 
@@ -237,6 +258,11 @@ const STORE_AHEAD: &str = "T8: ";
 /// How [`Stall::InBreak`] begins, as the coordinator holds it.
 const IN_BREAK: &str = "break: ";
 
+/// How [`Stall::LostHistory`] begins, as the coordinator holds it: of
+/// [`Lost::OtherHead`], and of [`Lost::NoCommit`].
+const LOST_HEAD: &str = "lost: the link at position ";
+const LOST_NONE: &str = "lost: no commit at position ";
+
 /// Where a run's history parted from the database's: see
 /// [`Shipper::parting`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,6 +305,30 @@ impl fmt::Display for Stall {
                 "{IN_BREAK}the commit at position {} is between positions {} and {}, where the \
                  database's history and what was shipped are not one: start shipping again",
                 position.0, after.0, before.0
+            ),
+            Stall::LostHistory {
+                position,
+                lost: Lost::OtherHead,
+            } => write!(
+                f,
+                "{LOST_HEAD}{}, which the run says is shipped, is of another commit than this \
+                 database's there: the database was restored to an earlier time and written on \
+                 from there. A checkpoint is not linked on it. Start shipping again; that is \
+                 refused, as the rows are trimmed, once the commit rows where the histories \
+                 parted are forgotten",
+                position.0
+            ),
+            Stall::LostHistory {
+                position,
+                lost: Lost::NoCommit,
+            } => write!(
+                f,
+                "{LOST_NONE}{}, which the run says is shipped: this database has none, its \
+                 history restored past it, or its row was forgotten by a node of a release that \
+                 kept rows only from the commit after what was shipped. A checkpoint is not \
+                 linked on it. Start shipping again; that is refused, as the rows are trimmed, \
+                 where the commit rows of where the histories parted are forgotten",
+                position.0
             ),
             Stall::Corrupt { key, why } => write!(f, "{key} is corrupt: {why}"),
             Stall::NotTheRowsHead { position } => write!(
@@ -661,6 +711,9 @@ impl Shipper {
         why: &str,
     ) -> Result<std::result::Result<Parting, String>> {
         let timeline = self.timeline(incarnation);
+        // The position of a commit shipped that is not the database's: not
+        // the last both share, whatever a walk down finds there.
+        let mut lost_at = None;
         let row_at = |position: LogPosition| async move {
             let before = LogPosition(position.0.saturating_sub(1));
             let rows = self
@@ -693,6 +746,43 @@ impl Shipper {
                     position.0, shipped.0
                 )));
             }
+        } else if let Some((rest, other)) = why
+            .strip_prefix(LOST_HEAD)
+            .map(|rest| (rest, true))
+            .or_else(|| why.strip_prefix(LOST_NONE).map(|rest| (rest, false)))
+        {
+            // A shipped position that is not of the database's history: the
+            // run says it is shipped, which is what is wrong, so `shipped` is
+            // not held against it as it is for a fork. The two heads are
+            // shown, as for a fork, or the absence of a commit; and the walk
+            // down does not end on it.
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            let Ok(position) = digits.parse().map(LogPosition) else {
+                return Ok(Err(format!("the stall names no position: {why}")));
+            };
+            let link = link_at(&self.backup, &timeline, position).await?;
+            let row = row_at(position)
+                .await?
+                .filter(|row| row.position == position);
+            match (other, row) {
+                (true, Some(row)) if row.head.0 != link.header.key => {}
+                (true, _) => {
+                    return Ok(Err(format!(
+                        "the link at position {} and the commit there do not name two heads: \
+                         this is damage, not a database restored",
+                        position.0
+                    )))
+                }
+                (false, None) => {}
+                (false, Some(_)) => {
+                    return Ok(Err(format!(
+                        "the database has a commit at position {}, which the stall says it has \
+                         none at: ask again",
+                        position.0
+                    )))
+                }
+            }
+            lost_at = Some(position);
         } else if !why.starts_with(STORE_AHEAD) && !why.starts_with(IN_BREAK) {
             return Ok(Err(format!(
                 "the run stalled for another reason than a database restored: {why}"
@@ -705,7 +795,9 @@ impl Shipper {
         let oldest = row_at(LogPosition(1)).await?.map(|row| row.position);
         // What was shipped, where its row is no longer kept.
         let unrowed = shipped.filter(|at| oldest.is_none_or(|oldest| *at < oldest));
-        let by_shipped = unrowed.filter(|at| *at <= committed && links.binary_search(at).is_ok());
+        let by_shipped = unrowed
+            .filter(|at| *at <= committed && links.binary_search(at).is_ok())
+            .filter(|at| Some(*at) != lost_at);
         let trimmed = || match oldest {
             Some(oldest) => format!(
                 "the commit rows needed to tell where the histories parted are trimmed: \
@@ -722,7 +814,12 @@ impl Shipper {
             ),
             None => trimmed(),
         };
-        for position in links.iter().copied().rev().filter(|at| *at <= committed) {
+        for position in links
+            .iter()
+            .copied()
+            .rev()
+            .filter(|at| *at <= committed && Some(*at) != lost_at)
+        {
             if oldest.is_none_or(|oldest| position < oldest) {
                 let Some(shared) = by_shipped else {
                     return Ok(Err(unsaid()));
@@ -1077,6 +1174,17 @@ impl Shipper {
             .coordinator
             .commits_to_ship(&self.key, incarnation, base.position, seen, limit)
             .await?;
+        // A checkpoint carries no word of the commit before it, so it is
+        // linked on the link of what was shipped only if that is this
+        // database's commit (DW-1350). Only the first row of a batch can be
+        // made on a link read from the store: the others are made on a row
+        // this database has just given, which is its own.
+        if let (Some(made), Some(first)) = (last.as_ref().filter(|_| seen.is_some()), rows.first())
+        {
+            if let Some(stall) = self.shipped_is_of_history(incarnation, made, first).await? {
+                return self.stall(incarnation, &base, seen, None, stall).await;
+            }
+        }
         // The commit last shipped: its row says the head to note.
         let mut through: Option<&RestorePoint> = None;
         for row in &rows {
@@ -1116,6 +1224,49 @@ impl Shipper {
             through: through.map(|row| row.position),
             stalled: None,
         })
+    }
+
+    /// Whether `first`, the next commit to ship, may be made on `last`, the
+    /// commit the run has shipped, as its link in the store says: none
+    /// unless `first` is a checkpoint, which does not name the commit before
+    /// it, and then only if this database's row at `last`'s position is of
+    /// `last`'s head. Else the stall, and why: the row is of another head,
+    /// or there is none. The row is kept from what was shipped up
+    /// (`forget_history`); a node of an earlier release forgot it.
+    async fn shipped_is_of_history(
+        &self,
+        incarnation: Incarnation,
+        last: &Made,
+        first: &RestorePoint,
+    ) -> Result<Option<Stall>> {
+        let named = Layout(&self.key)
+            .named_by(&first.head.0)
+            .map(|named| named.kind);
+        if named != Some("manifest") {
+            return Ok(None);
+        }
+        let before = LogPosition(last.position.0.saturating_sub(1));
+        let rows = self
+            .coordinator
+            .commits_after(&self.key, incarnation, before, 1)
+            .await?;
+        let lost = |lost| {
+            Some(Stall::LostHistory {
+                position: last.position,
+                lost,
+            })
+        };
+        Ok(
+            match rows
+                .into_iter()
+                .next()
+                .filter(|row| row.position == last.position)
+            {
+                None => lost(Lost::NoCommit),
+                Some(row) if row.head.0 != last.key => lost(Lost::OtherHead),
+                Some(_) => None,
+            },
+        )
     }
 
     /// The breaks of `timeline`, read only where a first file is listed
