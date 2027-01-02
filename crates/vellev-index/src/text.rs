@@ -172,7 +172,8 @@ impl FieldShape {
 }
 
 /// How many sizes of merged field [`FieldShape::postings`] is told for, each
-/// twice the one before.
+/// twice the one before: a field of more segments than the largest joins is
+/// told as that, and so somewhat under.
 pub const SCALES: usize = 4;
 
 /// The room a vector grown an entry at a time has for `len` entries of at

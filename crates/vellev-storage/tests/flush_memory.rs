@@ -1050,9 +1050,9 @@ async fn merge_staged(shape: Shape, gathered: Gathered) -> (Measured, Vec<Stage>
 
 /// M8-R2. A merge gathered on disk holds less on the heap than the same merge
 /// gathered in memory by at least 0.9 of its vectors' bytes, by the counting
-/// allocator, at every stage from its gather's end to its load's, and less
-/// over the whole of it. As its vectors' file goes up the store holds parts
-/// of it, which are given back at that stage alone.
+/// allocator, at every stage from its gather's end to its load's, and over
+/// the whole of it. As its vectors' file goes up the store holds parts of it,
+/// which are given back at that stage and over the whole, and at no other.
 ///
 /// As the reckoning's rule: run optimised, in CI's Test job.
 #[tokio::test(flavor = "current_thread")]
@@ -1101,9 +1101,9 @@ async fn a_merge_gathered_on_disk_holds_none_of_its_vectors_on_the_heap() {
                 disk.held,
             );
         }
-        measured.push((shape, in_memory.0, on_disk.0, saved));
+        measured.push((shape, in_memory.0, on_disk.0, going_up, saved));
     }
-    for (shape, in_memory, on_disk, saved) in measured {
+    for (shape, in_memory, on_disk, going_up, saved) in measured {
         let vectors = shape.rows * shape.dimensions * 4;
         assert_eq!(in_memory.spilled, 0, "{shape:?}");
         assert_eq!(on_disk.spilled, vectors, "{shape:?} gathered in memory");
@@ -1112,6 +1112,11 @@ async fn a_merge_gathered_on_disk_holds_none_of_its_vectors_on_the_heap() {
             "{shape:?}: {} on disk, {} in memory",
             on_disk.peak,
             in_memory.peak
+        );
+        let saved_whole = in_memory.peak as f64 + going_up as f64 - on_disk.peak as f64;
+        assert!(
+            saved_whole >= SPILL_SAVES_AT_LEAST * vectors as f64,
+            "{shape:?} saved {saved_whole} of {vectors} bytes of vectors over the whole merge"
         );
         for (_, disk, saved) in saved {
             assert!(
