@@ -3878,7 +3878,10 @@ async fn each_call_of_back_up_names_its_own_backup() {
         .unwrap();
     let names = names.lock().unwrap();
     assert_eq!(names.len(), 2);
-    assert!(names.iter().all(Option::is_some));
+    assert!(
+        names.iter().all(Option::is_some),
+        "each call names its backup"
+    );
     assert_ne!(names[0], names[1]);
 }
 
