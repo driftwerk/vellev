@@ -4259,8 +4259,8 @@ impl State {
         } = merged;
         let run = merge.run.clone();
         // The merged segment takes the first id of the run, which keeps the
-        // ids rising: no other segment's rows are led to any other way, so
-        // only the run's are visited (DW-694 §2.9).
+        // ids rising. No other segment's id changes, so only the run's rows
+        // are led anywhere new (DW-694 §2.9).
         let replaced = &self.segments[run.clone()];
         let ids = replaced[0].id..=replaced[replaced.len() - 1].id;
         let id = *ids.start();
@@ -7998,6 +7998,36 @@ mod tests {
         assert_eq!(visits, 18, "entries visited");
         assert_eq!(built.state.live.len(), 20_024);
         assert!(live_leads_to_its_rows(&built.state));
+
+        // Reads find their segments now that ids and places differ: the
+        // later one has the id 3 and stands third.
+        let notes = CollectionName::new("notes").unwrap();
+        let filter = dense(0);
+        let listed = |state: &State| -> Vec<ObjectId> {
+            let page = state.list(&notes, Some(&filter), Some(oid(19_999)), 5);
+            page.unwrap().iter().map(Live::id).collect()
+        };
+        let next: Vec<ObjectId> = (20_000..20_005).map(oid).collect();
+        assert_eq!(listed(&built.state), next);
+        assert!(reads_its_rows(&built.state));
+        assert!(!built.state.vector_may_read_disk(&notes, oid(30_000)));
+
+        // And a run whose first id is not its first place.
+        built.commit(rows(40_000..40_003));
+        built.flush();
+        built.merge_of(2..4, Vec::new());
+        assert_eq!(built.state.segments.len(), 3);
+        assert!(live_leads_to_its_rows(&built.state));
+        assert_eq!(listed(&built.state), next);
+        assert!(reads_its_rows(&built.state));
+    }
+
+    /// Whether [`State::row`] gives every live key its own row.
+    fn reads_its_rows(state: &State) -> bool {
+        state.live.keys().all(|(collection, id)| {
+            let row = state.row(*collection, *id);
+            row.is_some_and(|row| row.id() == *id)
+        })
     }
 
     proptest::proptest! {
@@ -8039,6 +8069,7 @@ mod tests {
                     }
                 }
                 proptest::prop_assert!(live_leads_to_its_rows(&built.state));
+                proptest::prop_assert!(reads_its_rows(&built.state));
             }
         }
     }
