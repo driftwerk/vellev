@@ -3301,8 +3301,27 @@ async fn a_run_at_5_and_a_checkpoint_at_6(
             .await
             .remove(&LogPosition(5))
             .unwrap();
-        // Another commit at 5, a moment before the one the database has.
+        // Another commit at 5, made by another writer: a log of the same
+        // position and generation under another name, a moment before the
+        // one the database has.
+        let row = cluster
+            .coordinator
+            .commits_after(&cluster.key, now, LogPosition(4), 1)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(row.position, LogPosition(5));
+        let other = Author {
+            generation: link.header.generation,
+            writer: uuid::Uuid::from_u128(0x10570),
+        };
+        let key = Layout(&cluster.key).log(LogPosition(5), &other);
+        assert_ne!(
+            key, row.head.0,
+            "the link is of a commit the database lacks"
+        );
         let header = Header {
+            key,
             committed_at: link.header.committed_at - chrono::Duration::microseconds(1),
             ..link.header
         };
