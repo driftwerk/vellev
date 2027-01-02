@@ -68,14 +68,34 @@ Migration `0014_database_mark.sql` adds a column. A node now needs the store
 to answer a listing before it starts. See `docs/runbook.md` and
 `docs/compatibility.md`.
 
+A node that kept a copy of a tenant for reads from before such a restore no
+longer answers a read that asks for the latest state, or for a position past
+what the copy has, from that copy once the database says the tenant is behind
+it (DW-1190). Before,
+the copy was taken for out of date and answered from, so a client could read
+rows the restore took back, with `renew-era` run or not. The copy is now let go
+and opened again from what the database says, and the read gets the restored
+rows. It is let go for this at most once a minute for each tenant. A read that
+finds the copy ahead again within that minute is answered with a 503 (`this
+node has not caught up with tenant ... as far as asked`), and is to be sent
+again; reads that ask for no more than the node has are answered as before, and
+are corrected within `follow_every`, a second by default, as the node follows
+the tenant, or, if a copy of that tenant was already let go in the last
+minute, once that minute is over. Each copy let go is logged as a warning, and
+`vellev_read_copy_reopened_total` counts them. This is a safety net. The steps
+in `docs/runbook.md` after a restore are still all of them.
+
 A write that changes nothing and names no request, one refused as it is
 committed for what the tenant holds among them, is now checked with the
 coordinator before it is answered (DW-1261). So it fails with 503 while
 Postgres cannot be reached, where a node still holding the tenant answered
 it before, and a tenant that has been removed is answered 404. Each group
 of such writes that commits nothing costs one read of the partition's row,
-asked again if it fails; the cost is not measured. A refusal the node makes
-before the commit, as for a backlog or a limit, is not checked.
+asked again if it fails; the cost is not measured. Some refusals for good
+that a node makes before the commit, as of a write too large for the tenant
+or a model the node does not run, are now checked the same way, at the cost
+of one read each: they too answer 503 while Postgres cannot be reached. A
+refusal that says to try again later, as for a backlog, is not checked.
 
 Bring clients up to this release before the nodes: see
 `model_unavailable` below.
@@ -562,7 +582,9 @@ whole (write beside it and rename), so that none is read half-written.
   lately is not sent again, so a search by a new text that is turned
   away is counted once for that; further turn-aways of the same text are
   free, while its vector is kept (a text of up to 1,024 bytes whose
-  embedding succeeded, among the 1,024 asked last); and the search answered at last is counted like any other. Ask
+  embedding succeeded; the cache holds 1,024 texts and, when it is full,
+  drops the one first asked longest ago, asking it again not making it
+  newer); and the search answered at last is counted like any other. Ask
   again after the wait.
 - **A search waits at most ten seconds for its text to be embedded**
   (`VELLEV_EMBED_QUERY_SECS`, 120 at the most), by a model the node runs

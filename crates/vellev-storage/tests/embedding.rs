@@ -852,3 +852,25 @@ async fn a_later_request_of_a_commit_sees_what_an_earlier_one_wrote() {
         );
     });
 }
+
+/// A batch wanting a vector that cannot be made, sent to an overtaken
+/// writer, is answered as any other.
+#[tokio::test]
+async fn an_overtaken_writer_answers_a_want_of_a_vector_as_overtaken() {
+    let cluster = Cluster::new().await;
+    let stalled = cluster.writer().await;
+    stalled.commit(vec![embedding_notes()]).await.unwrap();
+    let _successor = cluster.writer().await;
+
+    let answered = stalled
+        .commit(vec![note(1, json!({ "title": "fox" }), None)])
+        .await;
+    assert!(
+        matches!(
+            answered,
+            Err(StorageError::Coordinator(CoordinatorError::Fenced { .. }))
+        ),
+        "{answered:?}"
+    );
+    assert!(stalled.is_closed());
+}

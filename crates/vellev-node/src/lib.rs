@@ -1693,12 +1693,15 @@ impl Tenant {
     /// release that knows other models may do so later and answer
     /// otherwise. Whatever only using the model would show, such as an
     /// endpoint that refuses the node, is not looked for.
-    fn can_embed(&self, mutations: &[Mutation]) -> Result<()> {
+    ///
+    /// A refusal is given only once [`Self::confirmed`].
+    async fn can_embed(&self, mutations: &[Mutation]) -> Result<()> {
         let makes = |mutation: &Mutation| matches!(mutation, Mutation::CreateCollection(_));
         if !mutations.iter().any(makes) {
             return Ok(());
         }
-        self.work
+        let admitted = self
+            .work
             .writer
             .creates(mutations)
             .iter()
@@ -1709,13 +1712,26 @@ impl Tenant {
                         EmbedError::NoSuchModel(reason) => NodeError::NoSuchModel(reason),
                         other => NodeError::Embed(other),
                     })
-            })
+            });
+        if admitted.is_err() {
+            self.confirmed().await?;
+        }
+        admitted
+    }
+
+    /// Ask the coordinator whether the writer is still the tenant's: a
+    /// refusal for good, worked out from the writer's state before this is
+    /// asked, stands only if it is. One that was overtaken is closed, and
+    /// the tenant is opened afresh.
+    async fn confirmed(&self) -> Result<()> {
+        let current = self.work.writer.confirm_current().await;
+        current.map_err(|error| self.work.failed(error))
     }
 
     /// What `refusal` of room for `batch` comes to. Dead rows that take the
     /// tenant past its share are what the live rows alone do not show: they
     /// are had merged away sooner, and the write is to be tried again.
-    fn refused(&self, batch: &Batch, refusal: Refusal) -> NodeError {
+    async fn refused(&self, batch: &Batch, refusal: Refusal) -> NodeError {
         let alone = match refusal {
             Refusal::Unflushed => {
                 self.unflushed.ask_flush(&self.work);
@@ -1737,9 +1753,10 @@ impl Tenant {
                 if !matches!(refused, NodeError::OverCapacity { .. }) {
                     return refused;
                 }
-                return self.for_good(batch, refused, || {
+                let count = || {
                     self.unflushed.over_capacity.fetch_add(1, Ordering::Relaxed);
-                });
+                };
+                return self.for_good(batch, refused, count).await;
             }
             Refusal::Dead { alone } => alone,
             Refusal::LookUp => unreachable!("asked again with what was looked up"),
@@ -1760,9 +1777,10 @@ impl Tenant {
                 advice: "give the node more memory: rows already deleted or replaced take \
                          the room, and no merge it may build can give them back",
             };
-            return self.for_good(batch, refused, || {
+            let count = || {
                 self.unflushed.never_fits(&self.work, held, capacity);
-            });
+            };
+            return self.for_good(batch, refused, count).await;
         }
         self.work.writer.reclaim_dead();
         self.unflushed.ask_flush(&self.work);
@@ -1793,15 +1811,23 @@ impl Tenant {
     /// meanwhile keeps the refusal, to be answered as it was. One that
     /// cannot be made as things are is told why instead, where it would
     /// otherwise be sent away for want of room. Only what is left is counted.
-    fn for_good(&self, batch: &Batch, refused: NodeError, count: impl FnOnce()) -> NodeError {
+    /// Neither is told until [`Self::confirmed`]: failing that, its failure
+    /// is told.
+    async fn for_good(&self, batch: &Batch, refused: NodeError, count: impl FnOnce()) -> NodeError {
         if self.answered_already(batch) {
             return refused;
         }
         let why = self.work.writer.cannot_be_made(&batch.mutations);
+        // Asked after both are worked out, never before: still current now,
+        // the writer had no successor as they were.
+        let current = self.confirmed().await;
         // Looked at again: a first try of it may have been made between the
         // two looks, and be why it cannot be made now.
         if self.answered_already(batch) {
             return refused;
+        }
+        if let Err(unsure) = current {
+            return unsure;
         }
         match why {
             Some(why) => self.work.told(why),
@@ -1821,7 +1847,7 @@ impl Tenant {
 
     /// Ask for room with `ask`, saying whether `batch` only corrects rows
     /// there are once that is what it turns on.
-    fn asked<T>(
+    async fn asked<T>(
         &self,
         batch: &Batch,
         reckoned: usize,
@@ -1834,7 +1860,10 @@ impl Tenant {
             share.corrects = Some(replaced.is_some_and(|old| reckoned <= old));
             asked = ask(Some(*share));
         }
-        asked.map_err(|refusal| self.refused(batch, refusal))
+        match asked {
+            Ok(admitted) => Ok(admitted),
+            Err(refusal) => Err(self.refused(batch, refusal).await),
+        }
     }
 
     /// Commit a batch as one atomic step, sharing the commit with whoever
@@ -1880,7 +1909,7 @@ impl Tenant {
             self.not_backlogged()?;
             self.limits
                 .admit(&self.work.id, Asked::Write, batch.mutations.len())?;
-            self.can_embed(&batch.mutations)?;
+            self.can_embed(&batch.mutations).await?;
         }
         // A write turned away for want of memory costs its tenant nothing.
         let given_back = |refused| {
@@ -1918,7 +1947,7 @@ impl Tenant {
                     reckoned,
                     limit,
                 };
-                let refused = self.for_good(&batch, refused, || ());
+                let refused = self.for_good(&batch, refused, || ()).await;
                 if !self.answered_already(&batch) {
                     return Err(given_back(refused));
                 }
@@ -1948,10 +1977,12 @@ impl Tenant {
         };
         if weighed {
             if wanted.is_empty() {
-                let admitted = self.asked(&batch, reckoned, &mut share, |share| {
-                    self.unflushed
-                        .admit_within(&self.work, reckoned, share, &mut None)
-                });
+                let admitted = self
+                    .asked(&batch, reckoned, &mut share, |share| {
+                        self.unflushed
+                            .admit_within(&self.work, reckoned, share, &mut None)
+                    })
+                    .await;
                 match admitted {
                     Ok(admitted) => coming = Some(admitted),
                     Err(refused) => taken(refused)?,
@@ -1963,9 +1994,11 @@ impl Tenant {
                         on.push(embedding.clone());
                     }
                 }
-                let admitted = self.asked(&batch, reckoned, &mut share, |share| {
-                    self.unflushed.wait(&self.work, reckoned, on.clone(), share)
-                });
+                let admitted = self
+                    .asked(&batch, reckoned, &mut share, |share| {
+                        self.unflushed.wait(&self.work, reckoned, on.clone(), share)
+                    })
+                    .await;
                 match admitted {
                     Ok(admitted) => waiting = Some(admitted),
                     // Answered meanwhile, it needs no vectors made.
@@ -1983,6 +2016,10 @@ impl Tenant {
                 .map(|(embedding, _)| embedding.dimensions as usize * 4 * 2)
                 .sum();
             if let Err(refused) = permit.add(made, unflushed::adds_rows(&batch)) {
+                // This one is for good, so it is told only once confirmed.
+                if matches!(refused, Refused::TooLarge { .. }) {
+                    self.confirmed().await.map_err(given_back)?;
+                }
                 return Err(given_back(refused.error(&self.work.id)));
             }
         }
@@ -1993,10 +2030,12 @@ impl Tenant {
             if let Some(share) = share.as_mut() {
                 share.corrects = None;
             }
-            let admitted = self.asked(&batch, reckoned, &mut share, |share| {
-                self.unflushed
-                    .admit_within(&self.work, reckoned, share, &mut waiting)
-            });
+            let admitted = self
+                .asked(&batch, reckoned, &mut share, |share| {
+                    self.unflushed
+                        .admit_within(&self.work, reckoned, share, &mut waiting)
+                })
+                .await;
             match admitted {
                 Ok(admitted) => coming = Some(admitted),
                 Err(refused) => taken(refused)?,
@@ -2116,6 +2155,13 @@ impl Tenant {
         self.work.merged().await?;
         let cleaned = self.work.cleaned_unless(grace, &|| false).await?;
         Ok(cleaned.unwrap_or(0))
+    }
+
+    /// How long ago the tenant was last cleaned up all through, or opened.
+    /// For tests.
+    #[doc(hidden)]
+    pub fn cleaned_ago(&self) -> Duration {
+        self.work.cleaned_at().elapsed()
     }
 
     /// The lease this node writes the tenant under.
@@ -2550,7 +2596,10 @@ impl TenantWork {
             let more = cleaned.map_err(|error| self.failed(error))?;
             deleted += more;
             if more < Writer::CLEANED_AT_ONCE {
-                *self.cleaned_at() = Instant::now();
+                // One that stopped with work left is not done with.
+                if !self.writer.clean_unfinished() {
+                    *self.cleaned_at() = Instant::now();
+                }
                 return Ok(deleted);
             }
         }
@@ -2611,6 +2660,38 @@ impl TenantWork {
                 Err(error) => {
                     tracing::warn!(tenant = %self.id, %error, "cleaning up beside a merge failed");
                 }
+            }
+        }
+    }
+
+    /// Clean again, between rounds, after a clean that ran out of time part
+    /// way down a long chain: it goes on from what that one read. It gives
+    /// way to anything else that waits for the building lock, and is left
+    /// while a flush is due, so it holds up neither the tenant's flushes nor
+    /// its merges; and it holds nothing that another tenant waits for.
+    async fn cleaned_again(
+        &self,
+        coordinator: &dyn Coordinator,
+        default_window: Duration,
+        grace: Duration,
+    ) -> Result<()> {
+        if self.writer.merges_spared() || self.flush_due() {
+            return Ok(());
+        }
+        let window = restore_window(coordinator, &self.id, default_window).await?;
+        let grace = window.saturating_add(grace);
+        loop {
+            self.not_lost()?;
+            let cleaned = self
+                .writer
+                .clean_yielding(grace, &|| self.hold.is_lost())
+                .await;
+            let deleted = cleaned.map_err(|error| self.failed(error))?;
+            if deleted < Writer::CLEANED_AT_ONCE {
+                if !self.writer.clean_unfinished() {
+                    *self.cleaned_at() = Instant::now();
+                }
+                return Ok(());
             }
         }
     }
@@ -3059,6 +3140,9 @@ pub const RELEASES_AT_ONCE: usize = 4;
 /// and how often a lapsed hold is looked at meanwhile: of none at all, they
 /// would run back to back. One longer than this is followed at once.
 const TIDIED_AT_LEAST_APART: Duration = Duration::from_secs(1);
+/// How long after a clean that ran out of time part way down a long chain it
+/// is tried again, rather than at the next round.
+const CLEAN_AGAIN_AFTER: Duration = Duration::from_secs(60);
 
 /// The least time between sweeps that uses of tenants ask for (see
 /// `Inner::sweep_soon`). Over the budget every use asks for one, and with
@@ -3315,6 +3399,9 @@ struct Open {
     /// opens say so and what closes as the last of them stops: see
     /// [`reading::NoNewCopy`].
     held_back: HashMap<TenantId, (usize, tokio::sync::watch::Sender<()>)>,
+    /// The tenants whose copy was let go in the last minute as it was ahead
+    /// of the committed state: see [`reading::Reopened`].
+    reopened: HashMap<TenantId, reading::Reopened>,
     stopped: bool,
     /// The tenants a restore from another store has opened where their
     /// files in the primary store are lost, one at a time: such a tenant
@@ -3345,6 +3432,8 @@ struct Inner {
     /// How many writers and copies for reads this node has opened.
     writers_opened: AtomicU64,
     copies_opened: AtomicU64,
+    /// Copies let go as they were ahead of the committed state (DW-1190).
+    copies_reopened: AtomicU64,
     /// Reads that waited for a writer's opening, by whether it opened.
     reads_waited: [AtomicU64; 2],
     /// The tenants no copy is opened of, as their writer replays.
@@ -3839,6 +3928,7 @@ impl Node {
             keys: Keys::default(),
             writers_opened: AtomicU64::new(0),
             copies_opened: AtomicU64::new(0),
+            copies_reopened: AtomicU64::new(0),
             reads_waited: Default::default(),
             replays: Arc::default(),
             opens_given_up: AtomicU64::new(0),
@@ -4372,6 +4462,14 @@ impl Node {
     /// the tenant was still in use after [`Settings::copy_let_go_within`].
     pub fn opens_given_up_for_a_copy(&self) -> u64 {
         self.0.opens_given_up.load(Ordering::Relaxed)
+    }
+
+    /// How many copies for reads this node has let go since it started as
+    /// they were ahead of the committed state, as after the coordinator's
+    /// database was restored to an earlier time (DW-1190). At most one for
+    /// each tenant in a minute.
+    pub fn copies_reopened(&self) -> u64 {
+        self.0.copies_reopened.load(Ordering::Relaxed)
     }
 
     /// How many tenants this node has opened since it started: as their
@@ -4932,11 +5030,12 @@ impl Node {
             return Ok(());
         }
         // No copy is to be had while a writer's open is under way here, or
-        // reads are held off after one gave up. The write goes on to it: if
-        // it then cannot embed, `give_up_if_unable` gives the tenant up,
-        // unless it did so in the last 60 s.
+        // reads are held off after one gave up, or a copy found ahead of a
+        // restored database was let go in the last minute (DW-1190). The
+        // write goes on to it: if it then cannot embed, `give_up_if_unable`
+        // gives the tenant up, unless it did so in the last 60 s.
         let reader = match self.current_copy(tenant).await {
-            Err(NodeError::Opening { .. }) => return Ok(()),
+            Err(NodeError::Opening { .. } | NodeError::Behind(_)) => return Ok(()),
             reader => reader?,
         };
         // A request answered already is answered as it was.
@@ -6094,11 +6193,20 @@ impl Inner {
             // A flush told of in a lapse, its round yet to run. A hold back
             // by the next look would otherwise wait for `every`.
             let mut told = false;
+            // When a round was last run: cleans tried again between rounds
+            // do not put the next one off.
+            let mut rounded = Instant::now();
             loop {
+                let mut again = false;
                 let wait = match work.upgrade() {
                     Some(work) if !work.held() => lapsed_every,
                     _ if told => Duration::ZERO,
-                    _ => every,
+                    Some(work) if work.writer.clean_unfinished() => {
+                        let due = every.saturating_sub(rounded.elapsed());
+                        again = CLEAN_AGAIN_AFTER < due;
+                        due.min(CLEAN_AGAIN_AFTER)
+                    }
+                    _ => every.saturating_sub(rounded.elapsed()),
                 };
                 // Told, or only time to look: either way a round is run.
                 told |= tokio::time::timeout(wait, flushed.notified()).await.is_ok();
@@ -6109,6 +6217,13 @@ impl Inner {
                     return;
                 }
                 if !work.held() {
+                    continue;
+                }
+                if again && !told {
+                    let cleaned = work.cleaned_again(coordinator.as_ref(), restore_window, grace);
+                    if let Err(error) = cleaned.await {
+                        tracing::warn!(tenant = %work.id, %error, "cleaning up again failed");
+                    }
                     continue;
                 }
                 told = false;
@@ -6126,6 +6241,7 @@ impl Inner {
                     }
                     Err(error) => tracing::warn!(tenant = %work.id, %error, "compaction failed"),
                 }
+                rounded = Instant::now();
             }
         });
         hold.stops(maintaining.abort_handle());

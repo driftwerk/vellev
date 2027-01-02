@@ -1161,6 +1161,14 @@ replacement says this. Alert on `vellev_database_behind` above 0 and on
    backups until shipping has been started again and, after a new write, its
    status passes the same check. Do not edit the shipping rows by hand.
 
+A node that kept a copy of a tenant for reads from before the restore lets
+that copy go when the database says the tenant is behind it, at most once a
+minute for each tenant, and warns ("a copy for reads was ahead of the
+committed state"); `vellev_read_copy_reopened_total` counts these. That is a
+safety net for the reads, not a replacement for the steps above: it does not
+touch what a restore took back from the writes, the era, or shipping. A read
+refused with a 503 in that minute is to be sent again.
+
 **Do not roll back to get rid of the alarm.** The release before serves a
 restored database without a word. If an orchestrator would roll back a
 deploy that never turns ready, hold the rollback and follow "What to do"
