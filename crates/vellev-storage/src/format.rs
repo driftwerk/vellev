@@ -412,16 +412,42 @@ pub fn encode<T: Serialize>(kind: Kind, value: &T) -> Result<Bytes> {
 }
 
 /// `value` framed as a file of `kind`, stamped as format `version`.
+///
+/// It is serialized twice, to be counted and then written after room for
+/// the header, so that the frame is all that is held of it: a body built
+/// first, in a buffer grown by doubling and then copied, holds two to three
+/// times as much.
 pub fn encode_as<T: Serialize>(kind: Kind, version: u16, value: &T) -> Result<Bytes> {
-    rmp_serde::to_vec_named(value)
-        .map(|body| Bytes::from(frame(kind, version, &body)))
-        .map_err(|e| StorageError::Encode(e.to_string()))
+    let unencoded = |error: &dyn std::fmt::Display| StorageError::Encode(error.to_string());
+    let mut counted = Counted(0);
+    rmp_serde::encode::write_named(&mut counted, value).map_err(|e| unencoded(&e))?;
+    let length = HEADER + counted.0;
+    let mut frame = Vec::new();
+    frame.try_reserve_exact(length).map_err(|e| unencoded(&e))?;
+    frame.resize(HEADER, 0);
+    rmp_serde::encode::write_named(&mut frame, value).map_err(|e| unencoded(&e))?;
+    if frame.len() != length {
+        return Err(unencoded(&format_args!(
+            "a {kind:?} file of {length} bytes as counted was written as {}",
+            frame.len()
+        )));
+    }
+    seal(kind, version, &mut frame);
+    Ok(Bytes::from(frame))
 }
 
-fn frame(kind: Kind, version: u16, body: &[u8]) -> Vec<u8> {
-    framed(kind, version, body.len(), |frame| {
-        frame.extend_from_slice(body)
-    })
+/// How many bytes are written to it, which it keeps none of.
+struct Counted(usize);
+
+impl std::io::Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A frame whose body `fill` writes in place, for one too large to build
@@ -761,6 +787,12 @@ impl Framed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(kind: Kind, version: u16, body: &[u8]) -> Vec<u8> {
+        framed(kind, version, body.len(), |frame| {
+            frame.extend_from_slice(body)
+        })
+    }
 
     /// A header made from the sum of a body, summed a piece at a time, is
     /// the one sealing the body whole makes.

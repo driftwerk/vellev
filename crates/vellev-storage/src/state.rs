@@ -1156,9 +1156,8 @@ pub(crate) struct Reckoning {
     /// The most a store holds of a frame going up, which `part` never
     /// passes, whatever frame was gathered: none, gathered in memory.
     pub part_at_most: f64,
-    /// A clustered index's file: as it is encoded once the index is built,
-    /// held as a frame is, at [`ENCODED_AT_PEAK`] of it, and then whole as
-    /// the vectors go up.
+    /// A clustered index's file: whole from when it is encoded, once the
+    /// index is built, until the vectors have gone up.
     pub index_file: f64,
     /// What the run's tombstones take, if they are carried on.
     pub tombstones: f64,
@@ -1182,26 +1181,17 @@ pub(crate) struct Reckoning {
 const CODING_EACH_ROW: f64 = 64.0;
 /// What a row's code keeps besides its bits: its number and its factors.
 const CODE_EACH_ROW: f64 = 12.0;
-/// What a segment's encoding holds at its crest, for each byte of its frame.
-/// Not fitted: its body is grown by doubling, to between one and two times
-/// its length, and `frame` copies it, the two then held together, so that it
-/// comes to two to three times the frame. Which, nothing here can tell: the
-/// doubling starts from the first rows' lengths. So the middle, off by half a
-/// frame at the most either way, which keeps any shape inside the rule's
-/// bounds, where three would pass 30% on rows mostly of frame as the doubling
-/// fell (2.03 to 2.48 measured, all of them counted over).
-pub const ENCODED_AT_PEAK: f64 = 2.5;
+/// What a segment's encoding holds at its crest, for each byte of its frame:
+/// the frame, once, as it is counted first and written where it stays (see
+/// [`crate::format::encode_as`]).
+pub const ENCODED_AT_PEAK: f64 = 1.0;
 
 impl Reckoning {
     /// About how many bytes the merge holds at its peak.
     pub(crate) fn peak(&self) -> usize {
         let built = self.indexed + self.training.max(self.encoded * ENCODED_AT_PEAK);
-        // Its index file encoded as its frame is, beside it.
-        let encoding = self.indexed + self.encoded + self.index_file * ENCODED_AT_PEAK;
         let going_up = self.indexed + self.encoded + self.index_file + self.part;
-        let staged = (self.piece.max(self.indexing).max(built))
-            .max(encoding)
-            .max(going_up);
+        let staged = self.piece.max(self.indexing).max(built).max(going_up);
         (self.rows + self.vectors + self.tombstones + staged) as usize
     }
 
@@ -7320,26 +7310,19 @@ mod tests {
         assert_eq!(going_up.peak(), 150);
     }
 
-    /// A clustered merge encodes its index file once its build is done,
-    /// holding its indexes, the segment's frame and the file as it grows:
-    /// reckoned as a frame is, at [`ENCODED_AT_PEAK`] of it, which a file
-    /// larger than a part holds more of than going up does.
+    /// A clustered merge holds its index file once, beside its indexes and
+    /// the segment's frame, from when it is encoded to when the vectors
+    /// have gone up: no more as it is encoded than as they go up.
     #[test]
-    fn a_clustered_merge_reckons_its_index_file_as_it_is_encoded() {
-        let encoding = Reckoning {
+    fn a_clustered_merge_reckons_its_index_file_once() {
+        let clustered = Reckoning {
             indexed: 10.0,
             encoded: 20.0,
             index_file: 100.0,
             part: 50.0,
             ..Reckoning::default()
         };
-        assert_eq!(
-            encoding.peak(),
-            (10.0 + 20.0 + 100.0 * ENCODED_AT_PEAK) as usize
-        );
-        // No merge small enough for a unit rule has its peak set here (past
-        // about 0.4M rows in one clustered collection): what an encoding
-        // holds is measured by M8-R17, at this very factor.
+        assert_eq!(clustered.peak(), 10 + 20 + 100 + 50);
     }
 
     /// A run with no vectors gathers none on disk, and so is reckoned to

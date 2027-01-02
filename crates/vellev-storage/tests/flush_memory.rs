@@ -868,8 +868,7 @@ async fn a_merge_gathered_on_disk_reckons_what_it_holds_within_thirty_percent() 
 
 /// M8-R17: a clustered index's file, encoded as a merge encodes it once its
 /// build is done, holds at its peak what the merge reckons it to, within
-/// thirty percent: the body as it grows and the frame it is copied into,
-/// at files that fall at different points of the body's doubling.
+/// thirty percent: its frame, at files of several sizes and widths.
 ///
 /// As the rules above: run optimised, in CI's Test job.
 #[tokio::test(flavor = "current_thread")]
