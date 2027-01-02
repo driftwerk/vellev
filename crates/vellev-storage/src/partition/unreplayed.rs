@@ -12,13 +12,19 @@ use crate::coordinator::{Clock, Committed, Coordinator, Lease, LogPosition};
 use crate::format::{decode_head, Head, LogSegment, Manifest, Op};
 use crate::{Result, StorageError};
 
-/// More collections than are made in a millisecond. Where a commit could not
-/// be read, ids are given out from this many times the time in milliseconds:
-/// past every one made before, those an earlier such restore passed over to
-/// among them, whatever can still be read. It relies on the clock of the node
-/// that restores not being behind that of the one that gave out the last ids
-/// by more than the time between them.
+/// More collections than are made in a millisecond.
 const IDS_A_MILLISECOND: u64 = 1 << 20;
+
+/// Where ids are given out from when a commit could not be read: this many
+/// times the time in milliseconds, past every one made before, those an
+/// earlier such restore passed over to among them, whatever can still be
+/// read. It relies on the clock of the node that restores not being behind
+/// that of the one that gave out the last ids by more than the time between
+/// them.
+pub(super) fn ids_past(clock: &dyn Clock) -> u64 {
+    let now = u64::try_from(clock.now().timestamp_millis()).unwrap_or_default();
+    now.saturating_mul(IDS_A_MILLISECOND)
+}
 
 /// What a restore keeps of the state it replaces.
 struct Carried {
@@ -42,8 +48,7 @@ impl Writer {
         committed: &Committed,
         clock: Arc<dyn Clock>,
     ) -> Result<Self> {
-        let opened = Self::open_lost(blobs, coordinator, lease, committed).await?;
-        let mut writer = opened.timed_by(clock);
+        let mut writer = Self::open_lost(blobs, coordinator, lease, committed, clock).await?;
         let (carried, unread, unreached) = writer
             .partition
             .carried(writer.coordinator.as_ref(), committed)
@@ -53,10 +58,9 @@ impl Writer {
             catalog,
             answers,
         } = carried;
-        let now = u64::try_from(writer.clock.now().timestamp_millis()).unwrap_or_default();
         let ids_from = match unread {
             0 => 0,
-            _ => now.saturating_mul(IDS_A_MILLISECOND),
+            _ => ids_past(writer.clock.as_ref()),
         };
         writer
             .partition

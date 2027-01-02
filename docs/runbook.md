@@ -777,10 +777,10 @@ Three clocks matter, and nothing checks that they agree:
 - **The object store** dates every file as it is written.
 - **Each node's clock** decides, at clean-up, how old a file is: a file is
   old once the store's date for it is more than the window and the grace
-  behind the node's clock. A restore without opening that cannot read every
-  commit also gives out collection ids from it: they are not used again only
-  if that node's clock is not behind the clock that gave out the last such
-  ids by more than the time between.
+  behind the node's clock. A restore of a tenant whose files are lost, or one
+  without opening that cannot read every commit, also gives out collection ids
+  from it: they are not used again only if that node's clock is not behind the
+  clock that gave out the last such ids by more than the time between.
 
 What can go wrong, each in one direction only:
 

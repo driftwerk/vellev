@@ -6489,9 +6489,12 @@ impl Inner {
                         .await
                         .map(set)
                 }
-                (true, _) => Writer::open_lost(blobs, coordinator, lease, &committed)
-                    .await
-                    .map(set),
+                (true, _) => {
+                    let clock = self.settings.clock.clone();
+                    Writer::open_lost(blobs, coordinator, lease, &committed, clock)
+                        .await
+                        .map(set)
+                }
             }
         };
         let begun = Instant::now();
