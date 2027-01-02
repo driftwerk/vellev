@@ -1,0 +1,76 @@
+name: Rebuild lost index proof
+
+# Proof only, on a branch that is never merged and has no pull request: each
+# new test run as it is, and again with the behaviour it covers taken out,
+# which must fail it.
+on:
+  push:
+    branches: [rebuild-lost-index-proof]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  proof:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: as-written
+            mutation: ""
+            run: >-
+              cargo test --locked -p vellev-node --test index_repair_outcomes &&
+              cargo test --locked -p vellev-storage --test restore_shipped -- a_repair_aborted_at_any_put
+          - name: stop-planned-never
+            mutation: stop_planned_never
+            run: cargo test --locked -p vellev-node --test index_repair_outcomes -- a_repair_stopped_at_the_line
+          - name: stopped-repair-closes-merges
+            mutation: stopped_repair_closes
+            run: cargo test --locked -p vellev-node --test index_repair_outcomes -- a_repair_stopped_at_the_line_is_made_later
+          - name: drop-stops-nothing
+            mutation: drop_stops_nothing
+            run: cargo test --locked -p vellev-node --test index_repair_outcomes -- a_tenant_dropped
+          - name: copy-takes-nothing
+            mutation: copy_takes_nothing
+            run: cargo test --locked -p vellev-node --test index_repair_outcomes -- a_read_copy_takes_up
+          - name: names-an-absent-file
+            mutation: names_absent_file
+            run: cargo test --locked -p vellev-storage --test restore_shipped -- a_repair_aborted_at_any_put
+          - name: no-repair-call
+            mutation: no_repair_call
+            run: cargo test --locked -p vellev-node --test node -- a_round_gives_a_segment_the_index_file_it_lost
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rebuild-lost-index-${{ matrix.name }}
+      - name: The behaviour taken out
+        if: matrix.mutation != ''
+        run: python3 .github/proof/mut_${{ matrix.mutation }}.py
+      - name: The tests
+        run: |
+          set +e
+          ${{ matrix.run }} 2>&1 | tee run.log
+          echo "status=${PIPESTATUS[0]}" | tee -a run.log
+          exit 0
+      - name: What it came to
+        run: |
+          grep -n "^status=\|^test .* \.\.\. \|panicked at\|test result" run.log | head -80 || true
+          if [ -z "${{ matrix.mutation }}" ]; then
+            grep -q "^status=0" run.log || { echo "the tests as written did not all pass"; exit 1; }
+          else
+            grep -q "^status=101" run.log || { echo "the tests did not fail with the behaviour taken out"; exit 1; }
+          fi
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-${{ matrix.name }}
+          path: run.log
