@@ -739,6 +739,12 @@ pub struct Restored {
     /// again if retried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread: Option<usize>,
+    /// For a restore made without opening the tenant: no checkpoint was
+    /// reached, so far more than `unread` counts may not be kept: every
+    /// collection id left out of backups, request answered and checkpoint
+    /// from before the commits it read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkpoint_unreached: bool,
     /// Of a restore from a backup, the collections the backup left out,
     /// which the tenant no longer has.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1706,16 +1712,24 @@ impl Restored {
             lost: None,
             set_aside: None,
             unread: None,
+            checkpoint_unreached: false,
             left_out: Vec::new(),
         }
     }
 
     /// Say what came of restoring without opening the tenant: the positions
-    /// set aside, and how many commits could not be read.
-    pub fn without_opening(self, set_aside: Option<(u64, u64)>, unread: usize) -> Self {
+    /// set aside, how many commits could not be read, and whether no
+    /// checkpoint was reached.
+    pub fn without_opening(
+        self,
+        set_aside: Option<(u64, u64)>,
+        unread: usize,
+        checkpoint_unreached: bool,
+    ) -> Self {
         Self {
             set_aside: set_aside.map(|(first, last)| LostPositions { first, last }),
             unread: (unread > 0).then_some(unread),
+            checkpoint_unreached,
             ..self
         }
     }

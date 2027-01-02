@@ -993,12 +993,22 @@ The answer says `set_aside`, and the node logs `a restore set aside what was
 committed`. The restore deletes nothing, and shipping goes on over the
 set-aside commits, so once the fault is fixed a restore from the shipped log
 to one of those positions brings the writes back (and sets aside what was
-written in between).
+written in between). The node's cleaning removes them from the tenant's own
+store as it does other history, once it is older than the restore window.
 
 The restore reads the log, to keep collection ids unused again and requests
 already answered from being made twice. A commit it cannot read is passed
 over, and the answer counts them in `unread`. Their requests are then not
 remembered: a client that retries a write answered in one makes it again.
+
+`checkpoint_unreached` in the answer says far more is not kept than `unread`
+counts: no checkpoint was reached, so nothing from before the commits that
+were read is. Collection ids are still not used again, but requests answered
+there are forgotten, and collections left out of backups there are no longer
+noted. The restore's checkpoint then follows none, so cleaning removes none
+of the older history until that checkpoint is itself older than the restore
+window.
+
 If such a commit is missing or corrupt and was not yet shipped, shipping
 stops when it meets it (`vellev_shipping_partitions_stalled`): ask the same
 restore again with the same request id.

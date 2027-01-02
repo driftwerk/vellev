@@ -22,6 +22,7 @@ struct Carried {
     checkpoint: Option<String>,
     catalog: Catalog,
     answers: Answers,
+    ids_passed_over: u64,
 }
 
 impl Writer {
@@ -29,7 +30,8 @@ impl Writer {
     /// restore's checkpoint keeps what it would have kept of the replayed
     /// state: the collection ids made and left out, the requests answered
     /// and the checkpoint before. A commit that cannot be read is passed
-    /// over, what it recorded not kept: see [`Self::unread`].
+    /// over, what it recorded not kept: see [`Self::unread`] and
+    /// [`Self::checkpoint_unreached`].
     pub async fn open_unreplayed(
         blobs: Arc<dyn Blobs>,
         coordinator: Arc<dyn Coordinator>,
@@ -37,7 +39,7 @@ impl Writer {
         committed: &Committed,
     ) -> Result<Self> {
         let mut writer = Self::open_lost(blobs, coordinator, lease, committed).await?;
-        let (carried, unread) = writer
+        let (carried, unread, unreached) = writer
             .partition
             .carried(writer.coordinator.as_ref(), committed)
             .await?;
@@ -45,11 +47,13 @@ impl Writer {
             checkpoint,
             catalog,
             answers,
+            ids_passed_over,
         } = carried;
         writer
             .partition
-            .applying(|state| state.carry(checkpoint, catalog, answers));
+            .applying(|state| state.carry(checkpoint, catalog, answers, ids_passed_over));
         writer.unread = unread;
+        writer.checkpoint_unreached = unreached;
         Ok(writer)
     }
 
@@ -57,16 +61,24 @@ impl Writer {
     pub fn unread(&self) -> usize {
         self.unread
     }
+
+    /// Whether [`Self::open_unreplayed`] passed over a commit and reached
+    /// no checkpoint: what one recorded is not kept, however few commits
+    /// [`Self::unread`] counts, and the restore's checkpoint follows none.
+    pub fn checkpoint_unreached(&self) -> bool {
+        self.checkpoint_unreached
+    }
 }
 
 impl Partition {
-    /// [`Carried`] of what is `committed`, and how many commits could not be
-    /// read: the logs back to the last checkpoint, and those it replays.
+    /// [`Carried`] of what is `committed`, read from the logs back to the
+    /// last checkpoint and those it replays, how many commits could not be
+    /// read, and whether the checkpoint was not reached.
     async fn carried(
         &self,
         coordinator: &dyn Coordinator,
         committed: &Committed,
-    ) -> Result<(Carried, usize)> {
+    ) -> Result<(Carried, usize, bool)> {
         let mut expected = committed.log_position;
         let mut cursor = committed.manifest.as_ref().map(|head| head.0.clone());
         let mut logs = Vec::new();
@@ -137,9 +149,7 @@ impl Partition {
                 answers.remember(log.position, answered.clone());
             }
         }
-        if unread > 0 {
-            ids.next = ids.next.saturating_add(IDS_PASSED_OVER);
-        }
+        let unreached = key.is_none() && unread > 0;
         let catalog = Catalog::restore(ids.next, Vec::new())
             .map_err(StorageError::Background)?
             .leaving_out(&ids.left_out);
@@ -147,12 +157,16 @@ impl Partition {
             checkpoint: key,
             catalog,
             answers,
+            ids_passed_over: if unread > 0 { IDS_PASSED_OVER } else { 0 },
         };
-        Ok((carried, unread))
+        if unreached {
+            tracing::warn!(partition = %self.key, "no checkpoint was reached: the restore keeps no collection id left out, request answered or chain from before the commits it read");
+        }
+        Ok((carried, unread, unreached))
     }
 
     /// The commit under `key`, made at `position`; `None`, and said, where
-    /// it is missing or cannot be decoded, or reading it panics. Any other
+    /// it is missing or cannot be decoded, or decoding it panics. Any other
     /// failure, as of a store that does not answer or a file a newer release
     /// wrote, is the restore's.
     async fn readable(&self, key: &str, position: LogPosition) -> Result<Option<Head>> {

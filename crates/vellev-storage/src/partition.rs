@@ -3279,6 +3279,8 @@ pub struct Writer {
     lost: AtomicBool,
     /// See [`Self::unread`].
     unread: usize,
+    /// See [`Self::checkpoint_unreached`].
+    checkpoint_unreached: bool,
     /// Set while a sweep spares the tenant for the merge under way, so that
     /// no other merge or rows pass begins: read and set under `merge_stop`'s
     /// lock, and cleared by a use of the tenant.
@@ -3969,6 +3971,7 @@ impl Writer {
             merges_closed: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             unread: 0,
+            checkpoint_unreached: false,
             merges_spared: AtomicBool::new(false),
             merges_refused: AtomicU64::new(0),
             rows_passes: Arc::default(),
