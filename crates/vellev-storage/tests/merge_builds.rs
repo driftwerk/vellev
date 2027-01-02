@@ -2736,3 +2736,57 @@ async fn the_rows_of_a_merge_whose_commit_fails_are_counted_as_lost() {
     assert_eq!(writer.timings().merge_rows_written(), 0);
     assert_eq!(writer.timings().merge_rows_lost(), u64::from(2 * NOTES));
 }
+
+/// PR 12, mark A1: a running build's plan is counted under way; once the
+/// merge is stopped it is counted draining, and never in both; once ended,
+/// in neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_s_plan_is_under_way_until_stopped_and_then_draining() {
+    let builds = MergeBuilds::new(1);
+    builds.hold(Some(Holding::UntilLetGo));
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let merging = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.merge().await }
+    });
+    until(60, "the merge was never built", || builds.held() == 1).await;
+    let planned = builds.planned_under_way();
+    assert!(planned > 0);
+    assert_eq!(builds.draining(), 0);
+    assert!(writer.stop_merges());
+    assert_eq!(builds.planned_under_way(), 0);
+    assert!(builds.draining() > 0);
+    builds.hold(None);
+    let merged = within(60, "the merge never ended", merging).await;
+    assert_eq!(merged.unwrap().unwrap(), None);
+    until(30, "the turn was never given back", || {
+        builds.under_way() == 0
+    })
+    .await;
+    assert_eq!((builds.planned_under_way(), builds.draining()), (0, 0));
+    assert_eq!(planned, builds.last_planned());
+}
+
+/// PR 12, mark A1: a build asked to stop once past where a stop ends it,
+/// still holding its turn, is under way and drains nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_stopped_while_it_commits_is_still_counted_under_way() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let (gate, merging) = at_its_gate(&writer).await;
+    let planned = builds.planned_under_way();
+    assert!(planned > 0);
+    writer.stop_merges();
+    assert_eq!(builds.planned_under_way(), planned);
+    assert_eq!(builds.draining(), 0);
+    gate.release.notify_one();
+    let merged = within(60, "the merge never ended", merging).await;
+    assert!(merged.unwrap().unwrap().is_some());
+    until(30, "the turn was never given back", || {
+        builds.under_way() == 0
+    })
+    .await;
+    assert_eq!(builds.planned_under_way(), 0);
+}
