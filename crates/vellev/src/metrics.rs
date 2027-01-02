@@ -14,15 +14,19 @@
 //! nothing.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use axum::body::{Body, HttpBody};
 use axum::extract::{MatchedPath, Request, State as Shared};
 use axum::http::header::CONTENT_TYPE;
+use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use http_body_util::BodyExt;
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::{DescriptorEncoder, EncodeLabelSet, EncodeMetric};
 use prometheus_client::encoding::{MetricEncoder, NoLabelSet};
@@ -136,6 +140,12 @@ struct RequestLabels {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
+struct BodyLabels {
+    route: String,
+    outcome: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
 struct StageLabels {
     route: String,
     stage: &'static str,
@@ -180,6 +190,12 @@ fn counts() -> Histogram {
 /// Shares, from a thousandth to the whole.
 fn shares() -> Histogram {
     Histogram::new([0.001, 0.01, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 0.9, 1.0])
+}
+
+/// Bytes of a request's body, from 1 KiB to the default limit of 32 MiB.
+fn body_sizes() -> Histogram {
+    let kib = [1, 16, 256, 1024, 4096, 8192, 16384, 24576, 32768];
+    Histogram::new(kib.map(|kib| f64::from(kib) * 1024.0))
 }
 
 /// Where a node reads what memory it really holds: the allocator it runs
@@ -238,6 +254,7 @@ pub struct Metrics {
     sources: Sources,
     baseline: Arc<OnceLock<Baseline>>,
     requests: Histograms<RequestLabels>,
+    bodies: Histograms<BodyLabels>,
     stages: Histograms<StageLabels>,
     work: Histograms<WorkLabels>,
     selectivity: Histograms<RouteLabels>,
@@ -248,6 +265,7 @@ impl Metrics {
     /// one, its reads taking `turns`.
     pub(crate) fn new(node: Arc<OnceLock<Arc<Node>>>, turns: Arc<Turns>, sources: Sources) -> Self {
         let requests = Histograms::new_with_constructor(seconds as fn() -> Histogram);
+        let bodies = Histograms::new_with_constructor(body_sizes as fn() -> Histogram);
         let stages = Histograms::new_with_constructor(seconds as fn() -> Histogram);
         let work = Histograms::new_with_constructor(counts as fn() -> Histogram);
         let selectivity = Histograms::new_with_constructor(shares as fn() -> Histogram);
@@ -266,6 +284,11 @@ impl Metrics {
             "request_seconds",
             "How long a request to a keyed route took, from its arrival to its response being made",
             requests.clone(),
+        );
+        registry.register(
+            "request_body_bytes",
+            "The size of the body of a request to a keyed route, by outcome (ok, too_large for a 413, error for any other refusal or failure): its declared length, whether read or not, or, where it declares none, what was read of it when the answer was made, which is short of its size if the request was answered before all of it was read. Requests with no body are left out",
+            bodies.clone(),
         );
         registry.register(
             "reads_in_flight_at_start",
@@ -299,6 +322,7 @@ impl Metrics {
             sources,
             baseline,
             requests,
+            bodies,
             stages,
             work,
             selectivity,
@@ -1750,8 +1774,57 @@ fn status_class(response: &Response) -> &'static str {
     }
 }
 
-/// Time a request to a keyed route, whole and in its stages. Layered
-/// outside every other route layer, so that authorising it is timed too.
+/// What a request's body comes to: its declared length, or else what has
+/// been read of it.
+enum BodySize {
+    Declared(u64),
+    Read(Arc<AtomicU64>),
+}
+
+impl BodySize {
+    /// `request`, and how its body's size is told, if it brings one. A body
+    /// of no declared length is counted as it is read, and none of it is read
+    /// for this.
+    fn of(request: Request) -> (Request, Option<Self>) {
+        match request.body().size_hint().exact() {
+            Some(0) => (request, None),
+            Some(length) => (request, Some(Self::Declared(length))),
+            None => {
+                let read = Arc::new(AtomicU64::new(0));
+                let counted = read.clone();
+                let request = request.map(|body| {
+                    Body::new(body.map_frame(move |frame| {
+                        if let Some(data) = frame.data_ref() {
+                            counted.fetch_add(data.len() as u64, Ordering::Relaxed);
+                        }
+                        frame
+                    }))
+                });
+                (request, Some(Self::Read(read)))
+            }
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Declared(length) => *length,
+            Self::Read(read) => read.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// How a request came out, as its body's size is labelled.
+fn outcome(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::PAYLOAD_TOO_LARGE => "too_large",
+        status if status.is_client_error() || status.is_server_error() => "error",
+        _ => "ok",
+    }
+}
+
+/// Time a request to a keyed route, whole and in its stages, and record the
+/// size of its body. Layered outside every other route layer, so that
+/// authorising it is timed too, and one refused by any of them is counted.
 pub(crate) async fn timing(Shared(app): Shared<App>, request: Request, next: Next) -> Response {
     let route = request
         .extensions()
@@ -1763,6 +1836,7 @@ pub(crate) async fn timing(Shared(app): Shared<App>, request: Request, next: Nex
         route,
         read_ended: Mutex::default(),
     });
+    let (request, body) = BodySize::of(request);
     let began = Instant::now();
     let response = TIMING.scope(timing.clone(), next.run(request)).await;
     let now = Instant::now();
@@ -1771,6 +1845,16 @@ pub(crate) async fn timing(Shared(app): Shared<App>, request: Request, next: Nex
         timing
             .metrics
             .stage(&timing.route, Stage::Serialise, serialised);
+    }
+    if let Some(body) = body {
+        timing
+            .metrics
+            .bodies
+            .get_or_create(&BodyLabels {
+                route: timing.route.clone(),
+                outcome: outcome(response.status()),
+            })
+            .observe(body.bytes() as f64);
     }
     timing
         .metrics
