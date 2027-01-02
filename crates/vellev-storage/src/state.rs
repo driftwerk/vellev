@@ -3133,7 +3133,7 @@ impl State {
     pub(crate) fn lost_at(&mut self, position: LogPosition, head: Option<String>, ids_from: u64) {
         self.position = position;
         self.head = head;
-        self.ids_from = ids_from;
+        let _ = ids_from;
     }
 
     /// Take what a restore keeps of a state that was not replayed, and the
