@@ -717,7 +717,10 @@ Three clocks matter, and nothing checks that they agree:
 - **The object store** dates every file as it is written.
 - **Each node's clock** decides, at clean-up, how old a file is: a file is
   old once the store's date for it is more than the window and the grace
-  behind the node's clock.
+  behind the node's clock. A restore without opening that cannot read every
+  commit also gives out collection ids from it: they are not used again only
+  if that node's clock is not behind the clock that gave out the last such
+  ids by more than the time between.
 
 What can go wrong, each in one direction only:
 
@@ -1002,9 +1005,10 @@ over, and the answer counts them in `unread`. Their requests are then not
 remembered: a client that retries a write answered in one makes it again.
 
 `checkpoint_unreached` in the answer says more may not be kept than `unread`
-commits hold: no checkpoint was read, so what only an unread one recorded is
-not. Requests answered there are forgotten, and collections left out of
-backups there are no longer noted. Collection ids are still not used again.
+commits hold: neither a checkpoint nor the tenant's first commit was reached,
+so nothing from before what was read is kept. Requests answered there are forgotten, and collections left out of
+backups there are no longer noted. Collection ids are still not used again,
+provided the clocks agree (see "Clocks").
 The restore's checkpoint then follows none, so cleaning removes none of the
 older history until that checkpoint is itself older than the restore window.
 

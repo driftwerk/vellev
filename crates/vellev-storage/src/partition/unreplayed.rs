@@ -8,7 +8,7 @@ use super::{at_once, Partition, Writer};
 use crate::answers::Answers;
 use crate::blobs::Blobs;
 use crate::catalog::Catalog;
-use crate::coordinator::{Committed, Coordinator, Lease, LogPosition};
+use crate::coordinator::{Clock, Committed, Coordinator, Lease, LogPosition};
 use crate::format::{decode_head, Head, LogSegment, Manifest, Op};
 use crate::{Result, StorageError};
 
@@ -40,8 +40,10 @@ impl Writer {
         coordinator: Arc<dyn Coordinator>,
         lease: Lease,
         committed: &Committed,
+        clock: Arc<dyn Clock>,
     ) -> Result<Self> {
-        let mut writer = Self::open_lost(blobs, coordinator, lease, committed).await?;
+        let opened = Self::open_lost(blobs, coordinator, lease, committed).await?;
+        let mut writer = opened.timed_by(clock);
         let (carried, unread, unreached) = writer
             .partition
             .carried(writer.coordinator.as_ref(), committed)
@@ -70,8 +72,8 @@ impl Writer {
     }
 
     /// Whether [`Self::open_unreplayed`] passed over a commit and reached
-    /// no checkpoint: what one recorded is not kept, however few commits
-    /// [`Self::unread`] counts, and the restore's checkpoint follows none.
+    /// neither a checkpoint nor the first commit: what came before is not
+    /// kept, however few commits [`Self::unread`] counts.
     pub fn checkpoint_unreached(&self) -> bool {
         self.checkpoint_unreached
     }
@@ -90,6 +92,7 @@ impl Partition {
         let mut cursor = committed.manifest.as_ref().map(|head| head.0.clone());
         let mut logs = Vec::new();
         let mut unread = 0;
+        let mut read_to_the_start = false;
         let checkpoint = loop {
             let Some(key) = cursor else {
                 break None;
@@ -98,6 +101,7 @@ impl Partition {
                 Some(Head::Manifest(manifest)) => break Some((key, manifest)),
                 Some(Head::Log(mut log)) => {
                     cursor = log.prev.clone();
+                    read_to_the_start = cursor.is_none();
                     // Only what is noted of it: a long tail of writes is not
                     // to be held in memory at once.
                     log.ops
@@ -156,7 +160,7 @@ impl Partition {
                 answers.remember(log.position, answered.clone());
             }
         }
-        let unreached = key.is_none() && unread > 0;
+        let unreached = key.is_none() && unread > 0 && !read_to_the_start;
         let catalog = Catalog::restore(ids.next, Vec::new())
             .map_err(StorageError::Background)?
             .leaving_out(&ids.left_out);
@@ -166,7 +170,7 @@ impl Partition {
             answers,
         };
         if unreached {
-            tracing::warn!(partition = %self.key, "no checkpoint was reached: the restore keeps no collection id left out, request answered or chain from before the commits it read");
+            tracing::warn!(partition = %self.key, "neither a checkpoint nor the first commit was reached: the restore keeps no collection id left out or request answered from before what was read, and its checkpoint follows none");
         }
         Ok((carried, unread, unreached))
     }

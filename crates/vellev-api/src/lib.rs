@@ -739,10 +739,10 @@ pub struct Restored {
     /// again if retried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread: Option<usize>,
-    /// For a restore made without opening the tenant: no checkpoint was
-    /// reached, so far more than `unread` counts may not be kept: every
-    /// collection id left out of backups, request answered and checkpoint
-    /// from before the commits it read.
+    /// For a restore made without opening the tenant: what could not be
+    /// read hid what came before it, so more may not be kept than `unread`
+    /// commits hold, of collections left out of backups and requests
+    /// answered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checkpoint_unreached: bool,
     /// Of a restore from a backup, the collections the backup left out,

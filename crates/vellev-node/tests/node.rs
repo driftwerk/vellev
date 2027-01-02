@@ -6439,6 +6439,8 @@ async fn a_restore_that_reaches_no_checkpoint_gives_out_no_id_made_after_what_it
     let restore = |kept: Backup, accepting| {
         let (node, acme) = (node.clone(), acme.clone());
         async move {
+            // Past the millisecond the last restore gave ids out from.
+            tokio::time::sleep(Duration::from_millis(2)).await;
             let request = RequestId::generate();
             node.restore_backup_without_opening(&acme, kept.id, request, Some(accepting))
                 .await
@@ -6481,8 +6483,6 @@ async fn a_restore_that_reaches_no_checkpoint_gives_out_no_id_made_after_what_it
     let opened = node.tenant(&acme).await.unwrap();
     opened.write(more(RequestId::generate())).await.unwrap();
     let taken = manifest.next_collection_id;
-    // Past the millisecond the last restore gave ids out from.
-    tokio::time::sleep(Duration::from_millis(2)).await;
     let from = since.kept.partitions[0].position;
     let aside = (LogPosition(from.0 + 1), committed_at(cluster).await);
     cluster.store.logs_panicked.store(true, Ordering::SeqCst);
