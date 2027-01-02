@@ -287,8 +287,8 @@ async fn a_refused_request_is_counted_by_its_status_class() {
 
 /// Send `body` to `path` with `key`, with the length it has, if it has one.
 async fn brought(served: &Served, key: &str, path: &str, body: reqwest::Body) -> StatusCode {
-    served
-        .http
+    // A connection each: one refused with its body unread is closed.
+    reqwest::Client::new()
         .post(format!("{}{path}", served.url))
         .bearer_auth(key)
         .header("content-type", "application/json")
@@ -307,6 +307,25 @@ fn unsized_body(bytes: Vec<u8>) -> reqwest::Body {
 /// A list of `bytes` in all, padded with the space JSON allows.
 fn listing(bytes: usize) -> Vec<u8> {
     format!("{:<bytes$}", r#"{"limit":1}"#).into_bytes()
+}
+
+/// The status line of the answer to a request to `path` with a key of no
+/// one's, declaring a body of `length` bytes that never comes.
+async fn declared(served: &Served, path: &str, length: u64) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let address = served.url.trim_start_matches("http://");
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nhost: {address}\r\nauthorization: Bearer no-such-key\r\n\
+         content-type: application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = [0; 12];
+    tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut answer))
+        .await
+        .expect("an answer")
+        .unwrap();
+    String::from_utf8_lossy(&answer).into_owned()
 }
 
 #[tokio::test]
@@ -339,7 +358,11 @@ async fn a_requests_body_is_counted_by_its_size_and_outcome_refused_or_not() {
     let over = MAX_BODY + 1_000;
     let status = brought(&served, &key, &path, listing(over).into()).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(counted("too_large"), (1.0, over as f64, 0.0, 0.0));
+    let capped = (MAX_BODY + 1) as f64;
+    assert_eq!(counted("too_large"), (1.0, capped, 0.0, 0.0));
+    // A caller's word for a length is taken no further than past the limit.
+    assert_eq!(declared(&served, &path, 1 << 60).await, "HTTP/1.1 401");
+    assert_eq!(counted("error"), (2.0, 500.0 + capped, 1.0, 1.0));
     // None declared: counted as read, none of it read where it is refused
     // first.
     let status = brought(&served, &key, &path, unsized_body(listing(3_000))).await;
@@ -347,12 +370,12 @@ async fn a_requests_body_is_counted_by_its_size_and_outcome_refused_or_not() {
     assert_eq!(counted("ok"), (2.0, 5_000.0, 0.0, 2.0));
     let status = brought(&served, "no-such-key", &path, unsized_body(listing(3_000))).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(counted("error"), (2.0, 500.0, 2.0, 2.0));
+    assert_eq!(counted("error"), (3.0, 500.0 + capped, 2.0, 2.0));
     let status = brought(&served, &key, &path, unsized_body(listing(over))).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     let (count, sum, ..) = counted("too_large");
     assert_eq!(count, 2.0);
-    assert!(sum > (over + MAX_BODY) as f64, "{sum}");
+    assert!(sum > capped + MAX_BODY as f64, "{sum}");
     // A request with no body is left out.
     served.ok(Method::GET, NOTES, None).await;
     let text = served.app.metrics().encoded();
