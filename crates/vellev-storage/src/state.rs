@@ -2063,7 +2063,7 @@ pub struct State {
     checkpoint: Option<String>,
     catalog: Catalog,
     /// The least id a restore's checkpoint may give out next: see
-    /// [`Self::carry`].
+    /// [`Self::lost_at`] and [`Self::carry`].
     ids_from: u64,
     segments: Vec<Segment>,
     memtable: Memtable,
@@ -3150,10 +3150,12 @@ impl State {
 
     /// Say the state is at `position`, the head `head`, with nothing
     /// loaded: the state of a writer opened where the files of what is
-    /// committed are lost (see [`crate::Writer::open_lost`]).
-    pub(crate) fn lost_at(&mut self, position: LogPosition, head: Option<String>) {
+    /// committed are lost (see [`crate::Writer::open_lost`]); `ids_from` is
+    /// the least collection id it may give out, past those it cannot know.
+    pub(crate) fn lost_at(&mut self, position: LogPosition, head: Option<String>, ids_from: u64) {
         self.position = position;
         self.head = head;
+        self.ids_from = ids_from;
     }
 
     /// Take what a restore keeps of a state that was not replayed, and the

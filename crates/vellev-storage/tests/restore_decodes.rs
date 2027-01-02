@@ -104,9 +104,15 @@ async fn a_lost_tenant_is_restored_decoding_no_more_segments_at_once_than_there_
     };
     let (lease, at) = lost.lease().await;
     let writer = Arc::new(
-        Writer::open_lost(lost.blobs.clone(), lost.coordinator.clone(), lease, &at)
-            .await
-            .unwrap(),
+        Writer::open_lost(
+            lost.blobs.clone(),
+            lost.coordinator.clone(),
+            lease,
+            &at,
+            lost.clock.clone(),
+        )
+        .await
+        .unwrap(),
     );
 
     let decodes = Decodes::shared();

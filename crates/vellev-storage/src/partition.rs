@@ -4004,20 +4004,22 @@ impl Writer {
     /// them as the coordinator requires, and holds no data: every other
     /// write, flush, merge and clean is refused until a restore has been
     /// committed, after which it is a writer like any other. The restore's
-    /// checkpoint takes its collection ids, and its requests answered,
-    /// from the target alone, so that what was committed in the lost range
-    /// is lost with it.
+    /// checkpoint keeps no request answered, as this state knows none; its
+    /// collection ids are given out from past those made in the lost range,
+    /// by `clock`.
     pub async fn open_lost(
         blobs: Arc<dyn Blobs>,
         coordinator: Arc<dyn Coordinator>,
         lease: Lease,
         committed: &Committed,
+        clock: Arc<dyn Clock>,
     ) -> Result<Self> {
         let partition = Partition::empty(lease.key.clone(), blobs, committed.incarnation);
         let head = committed.manifest.as_ref().map(|head| head.0.clone());
-        partition.applying(|state| state.lost_at(committed.log_position, head));
+        let ids_from = unreplayed::ids_past(clock.as_ref());
+        partition.applying(|state| state.lost_at(committed.log_position, head, ids_from));
         partition.with_epoch(committed.epoch);
-        let writer = Self::of(Arc::new(partition), coordinator, lease);
+        let writer = Self::of(Arc::new(partition), coordinator, lease).timed_by(clock);
         writer.lost.store(true, Ordering::SeqCst);
         Ok(writer)
     }
