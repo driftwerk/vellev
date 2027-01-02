@@ -45,15 +45,22 @@ TAKEN_OUT = [
      "let skipped = false;",
      NODE, REPLAY),
     ("exact-end", LIB, "to == last =>", "to >= last =>", NODE, REPLAY),
-    ("ids-passed-over", STATE,
-     "\n                .saturating_add(self.ids_passed_over),", ",",
+    ("ids-from-the-time", STATE,
+     "\n                .max(self.ids_from),", ",",
      NODE, REPLAY),
+    # A fixed gap past the greater of what is carried and the target's own,
+    # which does not add up over two restores.
+    ("ids-past-a-fixed-gap", STATE,
+     ".max(self.ids_from),",
+     ".max((self.catalog.next_id().max(target.catalog.next_id()))\n"
+     "                    + if self.ids_from > 0 { 1 << 20 } else { 0 }),",
+     NODE, UNREACHED),
     # The gap added before the greater of the two is taken, not after.
-    ("ids-past-the-target", STATE,
+    ("ids-before-the-target", STATE,
      "(self.catalog.next_id())\n"
      "                .max(target.catalog.next_id())\n"
-     "                .saturating_add(self.ids_passed_over),",
-     "(self.catalog.next_id().saturating_add(self.ids_passed_over))\n"
+     "                .max(self.ids_from),",
+     "(self.catalog.next_id() + if self.ids_from > 0 { 1 << 20 } else { 0 })\n"
      "                .max(target.catalog.next_id()),",
      NODE, UNREACHED),
     ("marker-cleared", LIB,
