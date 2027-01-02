@@ -26,6 +26,7 @@ WORKTREE = pathlib.Path(os.environ["RUN_WORKTREE"])
 LIB = "crates/vellev-node/src/lib.rs"
 BACKING = "crates/vellev-node/src/backing.rs"
 CARRIED = "crates/vellev-storage/src/partition/unreplayed.rs"
+STATE = "crates/vellev-storage/src/state.rs"
 
 NODE = ["-p", "vellev-node", "--test", "node"]
 
@@ -33,6 +34,8 @@ REPLAY = "a_tenant_whose_replay_panics_is_restored_from_elsewhere_once_what_is_s
 KEEPS = "a_restore_without_opening_keeps_ids_answers_and_the_chain_and_can_be_asked_again"
 SHIPS = "shipping_goes_on_past_a_restore_without_opening_and_can_bring_back_what_it_set_aside"
 REFUSED = "a_restore_without_opening_refused_leaves_the_tenant_this_node_serves_as_it_was"
+UNREACHED = "a_restore_that_reaches_no_checkpoint_gives_out_no_id_made_after_what_it_restores"
+HELD = "a_restore_without_opening_is_refused_where_another_node_holds_the_tenant"
 
 # What is taken out, the file, the text as it is, the text instead, the test.
 TAKEN_OUT = [
@@ -42,9 +45,21 @@ TAKEN_OUT = [
      "let skipped = false;",
      NODE, REPLAY),
     ("exact-end", LIB, "to == last =>", "to >= last =>", NODE, REPLAY),
-    ("ids-passed-over", CARRIED,
-     "            ids.next = ids.next.saturating_add(IDS_PASSED_OVER);\n", "",
+    ("ids-passed-over", STATE,
+     "\n                .saturating_add(self.ids_passed_over),", ",",
      NODE, REPLAY),
+    # The gap added before the greater of the two is taken, not after.
+    ("ids-past-the-target", STATE,
+     "(self.catalog.next_id())\n"
+     "                .max(target.catalog.next_id())\n"
+     "                .saturating_add(self.ids_passed_over),",
+     "(self.catalog.next_id().saturating_add(self.ids_passed_over))\n"
+     "                .max(target.catalog.next_id()),",
+     NODE, UNREACHED),
+    ("marker-cleared", LIB,
+     "            self.node.0.opened().lost.remove(tenant);\n",
+     "            let _ = tenant;\n",
+     NODE, HELD),
     ("asked-before", CARRIED,
      "cursor = self.named_before(coordinator, expected).await?;",
      "cursor = None;",
