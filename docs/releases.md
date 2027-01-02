@@ -70,6 +70,10 @@ as an error is counted where it ends an open or a commit, and not where it
 fails a flush's build. `vellev_tenants_waiting_to_reopen` is new. See
 `docs/runbook.md`.
 
+`vellev_cgroup_memory_stat_bytes` has a third `kind`, `file_dirty`: the
+file-backed memory still to be written to disk. It is part of `file`, so a
+sum over every kind counts it twice.
+
 `vellev_tenants_unsettled` now counts every tenant with a merge due, so it
 can stay above 0 for an hour or more after a node restarts, and for as long
 as there is no room for a merge.

@@ -1263,7 +1263,7 @@ fn linux_files(current: u64, max: &str, high: &str) -> (tempfile::TempDir, Memor
     write("memory.events", "low 0\nhigh 3\nmax 4\noom 1\noom_kill 2\n");
     write(
         "memory.stat",
-        "anon 1048576\nfile 2097152\nkernel 4096\nshmem 0\nfile_mapped 8192\n",
+        "anon 1048576\nfile 2097152\nfile_dirty 12288\nkernel 4096\nshmem 0\nfile_mapped 8192\n",
     );
     let files = MemoryFiles::at(status, Some(cgroup));
     (dir, files)
@@ -1324,6 +1324,11 @@ async fn the_process_and_its_cgroups_memory_are_reported_as_linux_says() {
     assert_eq!(
         value(stat, &[("kind", "file")]),
         Some(2_097_152.0),
+        "{text}"
+    );
+    assert_eq!(
+        value(stat, &[("kind", "file_dirty")]),
+        Some(12_288.0),
         "{text}"
     );
     served.stop().await;
