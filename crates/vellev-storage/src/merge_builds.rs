@@ -484,6 +484,20 @@ impl MergeBuilds {
         stopped + self.abandoned()
     }
 
+    /// About how many bytes the builds holding a turn were reckoned to
+    /// hold as they were planned, those [`Self::draining`] counts aside:
+    /// with it, each build holding a turn is counted exactly once. One
+    /// asked to stop past where a stop ends it is here, not there.
+    #[doc(hidden)]
+    pub fn planned_under_way(&self) -> usize {
+        lock(&self.under_way)
+            .iter()
+            .filter(|build| !build.turn_given_back.load(Ordering::SeqCst))
+            .filter(|build| !build.stop.is_stopped() || build.committing.load(Ordering::SeqCst))
+            .map(|build| build.planned.load(Ordering::SeqCst))
+            .sum()
+    }
+
     /// How many builds are under way: each from its turn to the end of the
     /// last work that holds what it gathered or built, or until it gave
     /// that turn back. For tests.
