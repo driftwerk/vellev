@@ -50,6 +50,8 @@ mod opens;
 mod panicked;
 mod purging;
 mod reading;
+#[cfg(test)]
+mod record_rules;
 mod unflushed;
 mod waiting;
 pub use waiting::{BeingRead, Ledger, Permit, Refused};

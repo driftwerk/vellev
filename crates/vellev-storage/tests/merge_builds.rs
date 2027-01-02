@@ -9,7 +9,10 @@ mod common;
 use common::*;
 use vellev_storage::backups::Held;
 use vellev_storage::coordinator::{Clock, Restore};
-use vellev_storage::timings::{Holder, MergeEnd, MergePhase, Timed};
+use vellev_storage::timings::{
+    EntryState, FlushPhase, Holder, MergeEnd, MergePhase, OpenKind, OpenOutcome, Record, Timed,
+    Timings,
+};
 use vellev_storage::{
     FlushFirst, Holding, MergeBuilds, MergeGate, MergeOutcome, MergeStage, MergesEnded, Merging,
     TURN_IDLE_AT_MOST,
@@ -2789,4 +2792,85 @@ async fn a_build_stopped_while_it_commits_is_still_counted_under_way() {
     })
     .await;
     assert_eq!(builds.planned_under_way(), 0);
+}
+
+/// PR 12: a flush is recorded phase by phase, each once, their sum no more
+/// than the whole of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_is_recorded_phase_by_phase() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+    more_notes(&writer, 0, 1_000).await;
+    writer.timings().keep_events(true);
+    let begun = std::time::Instant::now();
+    writer.flush().await.unwrap();
+    let whole = begun.elapsed();
+    let phases = flush_phases(&writer.timings().drain_records());
+    let named: Vec<FlushPhase> = phases.iter().map(|(phase, _)| *phase).collect();
+    assert_eq!(named, FlushPhase::ALL);
+    let sum: Duration = phases.iter().map(|(_, took)| *took).sum();
+    assert!(sum <= whole, "{phases:?} over {whole:?}");
+}
+
+/// PR 12: a flush whose upload fails is recorded with no commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_whose_upload_fails_records_no_commit() {
+    let mut cluster = Cluster::new().await;
+    let observed = cluster.observed();
+    cluster.blobs = observed.clone();
+    let writer = cluster.writer().await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+    more_notes(&writer, 0, 100).await;
+    writer.timings().keep_events(true);
+    observed.fail_puts.store(true, Ordering::SeqCst);
+    assert!(writer.flush().await.is_err());
+    let phases = flush_phases(&writer.timings().drain_records());
+    assert!(
+        !phases.iter().any(|(phase, _)| *phase == FlushPhase::Commit),
+        "{phases:?}"
+    );
+}
+
+fn flush_phases(records: &[Record]) -> Vec<(FlushPhase, Duration)> {
+    records
+        .iter()
+        .filter_map(|record| match record {
+            Record::FlushPhase { phase, took, .. } => Some((*phase, *took)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// PR 12: an open has one start and one end, however it ends: one dropped
+/// with nothing said was cancelled. Nothing is recorded while no bench
+/// keeps records.
+#[test]
+fn an_open_has_one_start_and_one_end_however_it_ends() {
+    let timings = Arc::new(Timings::default());
+    timings.opening("p", OpenKind::Writer, None).opened(1, 2);
+    assert_eq!(timings.drain_records(), []);
+    timings.keep_events(true);
+    timings.opening("p", OpenKind::Writer, None).opened(1, 2);
+    timings
+        .opening("p", OpenKind::Copy, Some(EntryState::Open))
+        .failed();
+    drop(timings.opening("p", OpenKind::Copy, None));
+    let records = timings.drain_records();
+    let ends: Vec<OpenOutcome> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::OpenEnded { outcome, .. } => Some(*outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ends,
+        [
+            OpenOutcome::Opened,
+            OpenOutcome::Failed,
+            OpenOutcome::Cancelled
+        ]
+    );
+    assert_eq!(records.len(), 6, "{records:?}");
 }
