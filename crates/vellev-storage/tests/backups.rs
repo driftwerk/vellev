@@ -3908,7 +3908,10 @@ async fn a_backup_taken_under_a_name_keeps_it_and_answers_to_it() {
 
     let made = taken_named(&backups, &cluster, &named).await;
     assert_eq!(made.request, Some(named.clone()));
-    assert_eq!(backups.list(&owner).await.unwrap(), [made.clone()]);
+    assert_eq!(
+        backups.list(&owner).await.unwrap(),
+        std::slice::from_ref(&made)
+    );
     assert_eq!(backups.requested(&owner, id).await.unwrap(), Some(made));
     let other = vellev_core::RequestId::generate();
     assert_eq!(backups.requested(&owner, other).await.unwrap(), None);
@@ -4000,6 +4003,45 @@ async fn a_backup_answers_to_its_name_for_a_day_from_when_it_was_taken() {
         backups.requested(&owner, stale).await.unwrap(),
         None,
         "the name is free again"
+    );
+}
+
+/// The day is counted to the microsecond, though the key of a record tells
+/// its time to the millisecond: a record taken a little before the day ends,
+/// in the millisecond its key is read in, is read, and the time it says
+/// refuses it.
+#[tokio::test]
+async fn a_name_is_free_again_a_microsecond_past_the_day() {
+    let cluster = Cluster::new().await;
+    let store = memory();
+    written(&cluster).await;
+    let backups = Backups::new(store.clone());
+    let like = take(&backups, &cluster).await;
+    let owner = owner(&cluster).await;
+    let day = chrono::Duration::from_std(REQUESTS_KEPT_FOR).unwrap();
+    // A whole millisecond and 500 microseconds.
+    let whole = Utc.with_ymd_and_hms(2027, 1, 4, 9, 0, 0).unwrap();
+    let now = whole + chrono::Duration::microseconds(500);
+    let (within, past) = (
+        vellev_core::RequestId::generate(),
+        vellev_core::RequestId::generate(),
+    );
+    // The same millisecond as the day's start, 300 microseconds in: 200
+    // microseconds past the day, and 200 microseconds inside it.
+    let at = |micros: i64| now - day + chrono::Duration::microseconds(micros);
+    let kept = recorded_named(&store, &owner, &like, within, at(200)).await;
+    let gone = recorded_named(&store, &owner, &like, past, at(-200)).await;
+    assert_eq!(kept.taken_at, at(200), "the record keeps its microseconds");
+    assert_eq!(gone.taken_at, at(-200));
+
+    let clock = Arc::new(vellev_storage::coordinator::ManualClock::starting_at(now));
+    let backups = Backups::new(store.clone()).timed_by(clock);
+    let found = backups.requested(&owner, within).await.unwrap();
+    assert_eq!(found.map(|backup| backup.taken_at), Some(at(200)));
+    assert_eq!(
+        backups.requested(&owner, past).await.unwrap(),
+        None,
+        "free again within the millisecond its key is read in"
     );
 }
 
