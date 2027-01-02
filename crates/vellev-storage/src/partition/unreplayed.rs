@@ -97,7 +97,7 @@ impl Partition {
             let Some(key) = cursor else {
                 break None;
             };
-            match self.readable(&key, expected).await? {
+            match self.commit_read(&key, expected).await? {
                 Some(Head::Manifest(manifest)) => break Some((key, manifest)),
                 Some(Head::Log(mut log)) => {
                     cursor = log.prev.clone();
@@ -149,7 +149,7 @@ impl Partition {
         let (replay, mut position) = replayed;
         for key in replay {
             position = LogPosition(position.0 + 1);
-            match self.readable(&key, position).await? {
+            match self.commit_read(&key, position).await? {
                 Some(Head::Log(log)) => ids.note(&log),
                 _ => unread += 1,
             }
@@ -180,7 +180,7 @@ impl Partition {
     /// panics. Any other
     /// failure, as of a store that does not answer or a file a newer release
     /// wrote, is the restore's.
-    async fn readable(&self, key: &str, position: LogPosition) -> Result<Option<Head>> {
+    async fn commit_read(&self, key: &str, position: LogPosition) -> Result<Option<Head>> {
         let decoded: Result<Head> = async {
             let bytes = self.fetch(key).await?;
             let named = key.to_string();
