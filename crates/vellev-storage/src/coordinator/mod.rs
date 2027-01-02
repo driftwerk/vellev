@@ -798,7 +798,9 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
     /// been shipped. Only ever raised: a note at or below what stands is
     /// left, and returned. Fenced by the incarnation and the base on the
     /// run's own record, never through the partition's row: refused for
-    /// another incarnation, and for another base or none. No default.
+    /// another incarnation, and for another base or none. Not asked whether
+    /// the database has the commit: for tests; the shipper notes by commit,
+    /// [`Self::note_shipped_commit`]. No default.
     async fn note_shipped(
         &self,
         key: &PartitionKey,
@@ -835,7 +837,9 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
     /// [`CoordinatorError::ShippedSince`], and nothing is written. The
     /// first reason stands; a later one is left, and the record returned.
     /// Fenced besides as [`Self::note_shipped`] is, by the incarnation and
-    /// the base. No default.
+    /// the base. Not asked whether the database has the commit `through`
+    /// names: for tests; the shipper stalls by commit,
+    /// [`Self::stall_shipping_commit`]. No default.
     async fn stall_shipping(
         &self,
         key: &PartitionKey,

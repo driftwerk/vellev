@@ -280,9 +280,6 @@ fn expiry(now: DateTime<Utc>, ttl: Duration) -> Result<DateTime<Utc>> {
         })
 }
 
-/// The run a shipper's write on the run from `base` is made to, as its own
-/// record has it: refused for another incarnation, or for a run of
-/// another base or none.
 /// Whether `history` has the commit at `position`, of the head `head`.
 fn holds(history: &[RestorePoint], position: LogPosition, head: &str) -> bool {
     history
@@ -290,6 +287,9 @@ fn holds(history: &[RestorePoint], position: LogPosition, head: &str) -> bool {
         .is_ok_and(|at| history[at].head.0 == head)
 }
 
+/// The run a shipper's write on the run from `base` is made to, as its own
+/// record has it: refused for another incarnation, or for a run of
+/// another base or none.
 fn shipper_run<'a>(
     key: &PartitionKey,
     incarnation: Incarnation,
