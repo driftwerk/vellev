@@ -6,7 +6,8 @@ use common::*;
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use vellev_storage::backups::{
-    Backup, Backups, Choices, Held, Owner, Places, Retention, Tier, DELETED_AT_ONCE, RECORD_VERSION,
+    Backup, Backups, Choices, Held, Named, Owner, Places, Retention, Tier, DELETED_AT_ONCE,
+    RECORD_VERSION, REQUESTS_KEPT_FOR,
 };
 use vellev_storage::blobs::unanswered;
 use vellev_storage::coordinator::{ClusterId, Lineage, Restore};
@@ -1180,6 +1181,7 @@ fn a_backup_says_where_its_default_partition_was() {
         partial: false,
         keys: Vec::new(),
         restore_window: None,
+        request: None,
     };
     assert_eq!(backup.position(), LogPosition(3));
 }
@@ -3844,4 +3846,160 @@ async fn a_mend_whose_claim_is_lost_reads_no_further_files() {
     let read = opened.1.load(Ordering::SeqCst);
     let lacking = backup.partitions[0].files.len();
     assert!(lacking > 12 && read <= 8, "{read} of {lacking} files read");
+}
+
+/// A backup of `cluster` taken for the request `named`.
+async fn taken_named(backups: &Backups, cluster: &Cluster, named: &Named) -> Backup {
+    let copied = backups
+        .copy_named(
+            &cluster.blobs,
+            cluster.coordinator.as_ref(),
+            &owner(cluster).await,
+            std::slice::from_ref(&cluster.key),
+            &Choices::new(),
+            Some(named.clone()),
+            &Claimed(true),
+        )
+        .await
+        .unwrap()
+        .expect("a partition that committed is backed up");
+    backups.complete(copied, &Claimed(true)).await.unwrap()
+}
+
+/// The digest of a request's settings is part of every record that carries a
+/// name: changing it would refuse the names already kept. These are the
+/// SHA-256 of nothing, of `notes` held, and of `notes` left out then `zebra`
+/// held, each choice its name, a zero byte and a byte that is 1 if held.
+#[test]
+fn what_a_name_stands_for_is_a_frozen_digest_of_the_settings_asked() {
+    let id = vellev_core::RequestId::generate();
+    let choices = |asked: &[(&str, bool)]| -> Choices {
+        asked
+            .iter()
+            .map(|(name, held)| (vellev_core::CollectionName::new(name).unwrap(), *held))
+            .collect()
+    };
+    let digest = |asked: &[(&str, bool)]| Named::of(id, &choices(asked)).asked;
+    assert_eq!(
+        digest(&[]),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        digest(&[("notes", true)]),
+        "dd4c2c64603c09716d485afef0b71aab8721f4de61d436fbf83ffaefd5fefcd6"
+    );
+    assert_eq!(
+        digest(&[("zebra", true), ("notes", false)]),
+        "aec98cc5974de32792fd9f657e2c2c8f8630c4cbd9bc25707f6116c3344225d3",
+        "in the order of the collections' names, whatever the order asked"
+    );
+    assert_ne!(digest(&[("notes", true)]), digest(&[("notes", false)]));
+}
+
+#[tokio::test]
+async fn a_backup_taken_under_a_name_keeps_it_and_answers_to_it() {
+    let cluster = Cluster::new().await;
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    written(&cluster).await;
+    let owner = owner(&cluster).await;
+    let id = vellev_core::RequestId::generate();
+    let named = Named::of(id, &Choices::new());
+
+    let made = taken_named(&backups, &cluster, &named).await;
+    assert_eq!(made.request, Some(named.clone()));
+    assert_eq!(backups.list(&owner).await.unwrap(), [made.clone()]);
+    assert_eq!(backups.requested(&owner, id).await.unwrap(), Some(made));
+    let other = vellev_core::RequestId::generate();
+    assert_eq!(backups.requested(&owner, other).await.unwrap(), None);
+
+    // One taken with no name carries none, and its record says none.
+    let unnamed = take(&backups, &cluster).await;
+    assert_eq!(unnamed.request, None);
+    assert!(record_of(&unnamed).get("request").is_none());
+    assert_eq!(
+        backups
+            .requested(&owner, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .request,
+        Some(named)
+    );
+}
+
+/// A backup taken for the request `id`, as a record of `like`, as of
+/// `taken_at`.
+async fn recorded_named(
+    store: &Arc<dyn Blobs>,
+    owner: &Owner,
+    like: &Backup,
+    id: vellev_core::RequestId,
+    taken_at: chrono::DateTime<Utc>,
+) -> Backup {
+    let named = Backup {
+        request: Some(Named::of(id, &Choices::new())),
+        ..like.clone()
+    };
+    recorded_at(store, owner, &named, taken_at, true).await
+}
+
+#[tokio::test]
+async fn of_two_backups_under_one_name_the_oldest_answers() {
+    let cluster = Cluster::new().await;
+    let store = memory();
+    let backups = Backups::new(store.clone());
+    written(&cluster).await;
+    let owner = owner(&cluster).await;
+    let like = take(&backups, &cluster).await;
+    let id = vellev_core::RequestId::generate();
+    let now = like.taken_at;
+    let newer = recorded_named(
+        &store,
+        &owner,
+        &like,
+        id,
+        now + chrono::Duration::minutes(1),
+    )
+    .await;
+    let older = recorded_named(
+        &store,
+        &owner,
+        &like,
+        id,
+        now - chrono::Duration::minutes(1),
+    )
+    .await;
+    assert_ne!(older.id, newer.id);
+    let answered = backups.requested(&owner, id).await.unwrap();
+    assert_eq!(answered.map(|backup| backup.id), Some(older.id));
+}
+
+#[tokio::test]
+async fn a_backup_answers_to_its_name_for_a_day_from_when_it_was_taken() {
+    let cluster = Cluster::new().await;
+    let store = memory();
+    let written = written(&cluster).await;
+    drop(written);
+    let backups = Backups::new(store.clone());
+    let like = take(&backups, &cluster).await;
+    let owner = owner(&cluster).await;
+    let day = chrono::Duration::from_std(REQUESTS_KEPT_FOR).unwrap();
+    let hour = chrono::Duration::hours(1);
+    let (fresh, stale) = (
+        vellev_core::RequestId::generate(),
+        vellev_core::RequestId::generate(),
+    );
+    let now = like.taken_at;
+    recorded_named(&store, &owner, &like, fresh, now - day + hour).await;
+    recorded_named(&store, &owner, &like, stale, now - day - hour).await;
+
+    let clock = Arc::new(vellev_storage::coordinator::ManualClock::starting_at(now));
+    let backups = Backups::new(store.clone()).timed_by(clock);
+    assert!(backups.requested(&owner, fresh).await.unwrap().is_some());
+    assert_eq!(
+        backups.requested(&owner, stale).await.unwrap(),
+        None,
+        "the name is free again"
+    );
 }

@@ -286,6 +286,10 @@ impl From<&StorageError> for ApiError {
     }
 }
 
+/// How long a backup asked for under a name, while another is made, is told
+/// to wait before it asks again.
+pub const BACKUP_ASKED_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl From<NodeError> for ApiError {
     fn from(error: NodeError) -> Self {
         match error {
@@ -313,8 +317,14 @@ impl From<NodeError> for ApiError {
             | NodeError::WaitingToReopen { wait, .. } => {
                 Self::unavailable(error.to_string()).after(wait)
             }
-            NodeError::Reused { .. } => {
+            NodeError::Reused { .. } | NodeError::ReusedBackup { .. } => {
                 Self::refused(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
+            }
+            // A backup asked for under a name, while another is made: the
+            // first may be its own, so it is to be asked for again, and is
+            // not a conflict, which a client takes as final.
+            NodeError::BackingUpAgain { .. } => {
+                Self::unavailable(error.to_string()).after(BACKUP_ASKED_AGAIN_AFTER)
             }
             NodeError::Elsewhere { .. }
             | NodeError::OlderNode { .. }
@@ -673,6 +683,46 @@ mod tests {
     #[test]
     fn a_request_reused_for_another_restore_is_unprocessable_and_final() {
         let reused = NodeError::Reused {
+            tenant: vellev_core::TenantId::new("acme").unwrap(),
+            request: vellev_core::RequestId::generate(),
+        };
+        let ApiError {
+            status, problem, ..
+        } = reused.into();
+        assert_eq!(
+            (status, problem.code),
+            (StatusCode::UNPROCESSABLE_ENTITY, Code::Invalid)
+        );
+    }
+
+    #[test]
+    fn a_backup_asked_for_under_a_name_while_another_is_made_is_to_be_asked_again() {
+        let request = vellev_core::RequestId::generate();
+        let again = NodeError::BackingUpAgain {
+            tenant: vellev_core::TenantId::new("acme").unwrap(),
+            request,
+        };
+        let said = again.to_string();
+        let ApiError {
+            status,
+            problem,
+            retry_after,
+        } = again.into();
+        assert_eq!(
+            (status, problem.code, retry_after),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Code::Unavailable,
+                Some(std::time::Duration::from_secs(5))
+            ),
+            "{said}"
+        );
+        assert!(problem.message.contains(&request.to_string()), "{said}");
+    }
+
+    #[test]
+    fn a_name_asked_for_another_backup_than_it_made_is_unprocessable() {
+        let reused = NodeError::ReusedBackup {
             tenant: vellev_core::TenantId::new("acme").unwrap(),
             request: vellev_core::RequestId::generate(),
         };

@@ -106,7 +106,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use vellev_core::{CollectionName, RequestId, TenantId};
-use vellev_storage::backups::{Backup, Backups, Choices, Held, Owner, Retention};
+use vellev_storage::backups::{Backup, Backups, Choices, Held, Named, Owner, Retention};
 use vellev_storage::blobs::{unanswered, Blobs, Created, Listed};
 use vellev_storage::coordinator::{
     Adoption, BackupAges, Coordinator, CoordinatorError, Identity, Lease, LogPosition, ManifestRef,
@@ -345,6 +345,43 @@ impl Node {
     /// counted as the tenant's backup by the schedule, which still takes its
     /// own when due.
     pub async fn back_up_choosing(&self, tenant: &TenantId, choices: Choices) -> Result<Backup> {
+        self.back_up_choosing_as(tenant, choices, None).await
+    }
+
+    /// [`Self::back_up_choosing`] for the request `request` names, so that
+    /// it asked for again is answered with the backup it made and not made
+    /// twice. The name is kept in the backup's own record, and answers for
+    /// [`vellev_storage::backups::REQUESTS_KEPT_FOR`] from when the backup was taken.
+    ///
+    /// - Asked for again once the first made a backup: that backup is
+    ///   answered, and nothing is copied, pruned or noted as made for the
+    ///   schedule.
+    /// - Asked for again while the first is still making it, or the tenant's
+    ///   backups are being pruned: refused as [`NodeError::BackingUpAgain`],
+    ///   which the caller is to ask again after, under the same name.
+    /// - Asked for again with other settings than the backup was made with:
+    ///   [`NodeError::ReusedBackup`], and nothing is made.
+    /// - The first having failed, no backup carries its name, and this makes
+    ///   one.
+    ///
+    /// With no name a backup is made each time, and one asked for while
+    /// another is made is [`NodeError::BackingUp`], as ever.
+    pub async fn back_up_as(
+        &self,
+        tenant: &TenantId,
+        choices: Choices,
+        request: RequestId,
+    ) -> Result<Backup> {
+        self.back_up_choosing_as(tenant, choices, Some(request))
+            .await
+    }
+
+    async fn back_up_choosing_as(
+        &self,
+        tenant: &TenantId,
+        choices: Choices,
+        request: Option<RequestId>,
+    ) -> Result<Backup> {
         self.0.served(tenant)?;
         if choices.values().any(|held| !held) {
             self.0.can_leave_out()?;
@@ -354,12 +391,53 @@ impl Node {
             return Err(NodeError::UnknownTenant(tenant.clone()));
         }
         let (inner, tenant) = (self.0.clone(), tenant.clone());
+        let named = request.map(|request| Named::of(request, &choices));
         finished(async move {
+            // Looked for before the claim is asked for: a backup made is
+            // answered too while the tenant's backups are pruned, or a
+            // scheduled pass holds the claim, and the claim is not to be
+            // waited for.
+            if let Some(named) = &named {
+                if let Some(made) = inner.made_as(&backups, &tenant, named).await? {
+                    return Ok(made);
+                }
+            }
             let claim = inner.claim(&tenant, None).await.inspect_err(|_| {
                 inner.backup_stats.failed(BackupStage::Claim);
             })?;
-            let claim = claim.ok_or_else(|| NodeError::BackingUp(tenant.clone()))?;
-            inner.backed_up(&backups, claim, &choices).await
+            let Some(claim) = claim else {
+                // Another is making a backup, perhaps this very request's
+                // first try: a request that names itself is told to ask
+                // again, and not that it conflicts, which it would take
+                // as final and ask for a second backup.
+                return Err(match named {
+                    Some(Named { id, .. }) => NodeError::BackingUpAgain {
+                        tenant: tenant.clone(),
+                        request: id,
+                    },
+                    None => NodeError::BackingUp(tenant.clone()),
+                });
+            };
+            if let Some(named) = &named {
+                // Looked for again under the claim, when no other can be
+                // making one: two asks of the name cannot both miss.
+                // Given up as no backup made, for the schedule, whatever is
+                // found.
+                match inner.made_as(&backups, &tenant, named).await {
+                    Ok(None) => {}
+                    Ok(Some(made)) => {
+                        claim.let_go(false).await;
+                        return Ok(made);
+                    }
+                    Err(error) => {
+                        claim.let_go(false).await;
+                        return Err(error);
+                    }
+                }
+            }
+            inner
+                .backed_up(&backups, claim, &choices, named.as_ref())
+                .await
         })
         .await
     }
@@ -1084,7 +1162,9 @@ impl Inner {
                     }
                 }
                 match self.claim(&key.tenant, due).await {
-                    Ok(Some(claim)) => match self.backed_up(&backups, claim, &Choices::new()).await
+                    Ok(Some(claim)) => match self
+                        .backed_up(&backups, claim, &Choices::new(), None)
+                        .await
                     {
                         Ok(_) | Err(NodeError::Empty(_)) => {}
                         Err(error) => tracing::warn!(tenant = %key.tenant, %error, "backup failed"),
@@ -1139,14 +1219,40 @@ impl Inner {
 
     /// Back up the tenant `claim` is on, under it, prune its backups, and
     /// let the claim go.
+    /// The backup this cluster made for the request `named` stands for, if
+    /// it made one within [`vellev_storage::backups::REQUESTS_KEPT_FOR`]; refused, for the same name
+    /// asked for with other settings. None of a tenant that has not been
+    /// written to, or whose backup then says so.
+    async fn made_as(
+        &self,
+        backups: &Backups,
+        tenant: &TenantId,
+        named: &Named,
+    ) -> Result<Option<Backup>> {
+        let Some((_, owner)) = self.known(tenant).await? else {
+            return Ok(None);
+        };
+        match backups.requested(&owner, named.id).await? {
+            None => Ok(None),
+            Some(made) if made.request.as_ref() == Some(named) => Ok(Some(made)),
+            Some(_) => Err(NodeError::ReusedBackup {
+                tenant: tenant.clone(),
+                request: named.id,
+            }),
+        }
+    }
+
     async fn backed_up(
         &self,
         backups: &Backups,
         mut claim: Claim,
         choices: &Choices,
+        named: Option<&Named>,
     ) -> Result<Backup> {
         let began = tokio::time::Instant::now();
-        let made = self.backed_up_under(backups, &mut claim, choices).await;
+        let made = self
+            .backed_up_under(backups, &mut claim, choices, named)
+            .await;
         let whole = choices.values().all(|held| *held);
         claim.let_go(made.is_ok() && whole).await;
         if made.is_ok() {
@@ -1166,10 +1272,11 @@ impl Inner {
         backups: &Backups,
         claim: &mut Claim,
         choices: &Choices,
+        named: Option<&Named>,
     ) -> Result<Backup> {
         let tenant = claim.of.tenant.clone();
         let (backup, owner) = self
-            .backup_made(backups, claim, choices)
+            .backup_made(backups, claim, choices, named)
             .await
             .inspect_err(|error| {
                 // A tenant removed meanwhile, or with nothing to back up, has
@@ -1223,17 +1330,19 @@ impl Inner {
         backups: &Backups,
         claim: &mut Claim,
         choices: &Choices,
+        named: Option<&Named>,
     ) -> Result<(Backup, Owner)> {
         let tenant = claim.of.tenant.clone();
         let known = self.known(&tenant).await?;
         let (_, owner) = known.ok_or_else(|| NodeError::UnknownTenant(tenant.clone()))?;
         let partitions = [key(&tenant)];
-        let copying = backups.copy_choosing(
+        let copying = backups.copy_named(
             &self.blobs,
             self.coordinator.as_ref(),
             &owner,
             &partitions,
             choices,
+            named.cloned(),
             &*claim,
         );
         let copied = claim
@@ -2548,6 +2657,7 @@ mod tests {
             partial: false,
             keys: Vec::new(),
             restore_window: None,
+            request: None,
         };
         let index = "acme/0/index/00000000000000000001-x.index".to_string();
         let backup = backup(vec![index.clone()]);

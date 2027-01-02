@@ -11,9 +11,13 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::*;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
+use vellev_core::TenantId;
+use vellev_storage::coordinator::Coordinator;
 
 const BACKUPS: &str = "/v1/tenants/acme/backups";
 const REQUEST: &str = "x-vellev-request";
@@ -161,4 +165,131 @@ async fn an_ask_with_no_name_or_another_is_not_answered_from_a_named_backup() {
     assert_ne!(ids[0], ids[2]);
     assert_ne!(ids[1], ids[2]);
     assert_eq!(kept(&served).await.len(), 3);
+}
+
+/// Take the tenant's backup claim, as a backup being made does, and hold it
+/// until [`let_go`].
+async fn hold_the_claim(cluster: &Cluster) -> uuid::Uuid {
+    let claim = uuid::Uuid::new_v4();
+    let taken = cluster
+        .coordinator()
+        .claim_backup(&acme(), claim, None, Duration::from_secs(60 * 60))
+        .await
+        .unwrap();
+    assert!(taken, "the claim was free");
+    claim
+}
+
+async fn let_go(cluster: &Cluster, claim: uuid::Uuid) {
+    let coordinator = cluster.coordinator();
+    coordinator
+        .release_backup(&acme(), claim, false)
+        .await
+        .unwrap();
+}
+
+fn acme() -> TenantId {
+    TenantId::new("acme").unwrap()
+}
+
+/// A backup asked for under a name while another holds the claim is not a
+/// conflict, which a client takes as final and answers by asking under
+/// another name, so making a second backup: it is to be asked again, under
+/// the same name. Asked for with no name it is a conflict, as it was.
+#[tokio::test]
+async fn a_named_ask_met_by_a_backup_under_way_is_told_to_ask_again() {
+    let cluster = Cluster::new();
+    let served = cluster.serve_backing_up_to(memory()).await;
+    with_one_note(&served).await;
+    let claim = hold_the_claim(&cluster).await;
+    let name = named();
+
+    let response = served
+        .http
+        .post(format!("{}{BACKUPS}", served.url))
+        .bearer_auth(KEY)
+        .header(REQUEST, &name)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "5");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "unavailable", "{body}");
+    assert!(
+        body["error"]["message"].as_str().unwrap().contains(&name),
+        "it says the name to ask again under: {body}"
+    );
+
+    let (status, unnamed) = back_up(&served, None, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{unnamed}");
+    assert_eq!(unnamed["error"]["code"], "conflict", "{unnamed}");
+    assert_eq!(kept(&served).await, Vec::<Value>::new());
+
+    // Once the first is done, the same name makes the backup.
+    let_go(&cluster, claim).await;
+    let (status, made) = back_up(&served, Some(&name), json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(kept(&served).await, [made]);
+}
+
+/// A backup made is answered while another holds the claim, as a prune of
+/// the tenant's backups or a scheduled pass does: its answer is waiting, and
+/// the claim is not.
+#[tokio::test]
+async fn a_backup_made_is_answered_again_while_the_claim_is_held() {
+    let cluster = Cluster::new();
+    let served = cluster.serve_backing_up_to(memory()).await;
+    with_one_note(&served).await;
+    let name = named();
+    let (status, first) = back_up(&served, Some(&name), json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+
+    let claim = hold_the_claim(&cluster).await;
+    let (status, again) = back_up(&served, Some(&name), json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{again}");
+    assert_eq!(again, first);
+    // The claim is still held, as it was: the repeat did not take it or let
+    // it go.
+    let coordinator = cluster.coordinator();
+    let held = coordinator
+        .claim_backup(&acme(), uuid::Uuid::new_v4(), None, Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(!held, "the claim was let go");
+    let_go(&cluster, claim).await;
+}
+
+/// A name is of one tenant: the same name asked of another makes that
+/// tenant's backup.
+#[tokio::test]
+async fn the_same_name_asked_of_another_tenant_makes_its_own_backup() {
+    let served = Cluster::new().serve_backing_up_to(memory()).await;
+    with_one_note(&served).await;
+    served.ok(Method::PUT, "/v1/tenants/other", None).await;
+    let collection = "/v1/tenants/other/collections/notes";
+    served
+        .ok(Method::PUT, collection, Some(notes(supplied())))
+        .await;
+    let object = format!("{collection}/objects/{}", id(1));
+    served.ok(Method::PUT, &object, Some(titled(1))).await;
+    let name = named();
+
+    let (status, ours) = back_up(&served, Some(&name), json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{ours}");
+    let other = "/v1/tenants/other/backups";
+    let (status, theirs) = served
+        .call_headed(
+            Some(KEY),
+            Method::POST,
+            other,
+            Some(json!({})),
+            &[(REQUEST, &name)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{theirs}");
+    assert_ne!(ours["id"], theirs["id"]);
+    assert_eq!(kept(&served).await, [ours]);
+    let listed = served.ok(Method::GET, other, None).await;
+    assert_eq!(listed["backups"], json!([theirs]));
 }

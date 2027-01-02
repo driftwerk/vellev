@@ -64,7 +64,7 @@ use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
-use vellev_core::{CollectionName, Partition as PartitionNumber, TenantId};
+use vellev_core::{CollectionName, Partition as PartitionNumber, RequestId, TenantId};
 
 use crate::blobs::{is_plain, Blobs, Layout, Listed, Local, Transfers};
 use crate::coordinator::{
@@ -91,6 +91,10 @@ pub const COPIES_AT_ONCE: usize = 4;
 /// How much of a file's copy on local disk is read at a time.
 const LOCAL_PIECE: usize = 4 * 1024 * 1024;
 /// How long a pending record is kept: longer than any backup takes.
+/// How long a backup answers a request asked for again under the name that
+/// made it, counted from when the backup was taken. As long as a restore's
+/// answer is kept.
+pub const REQUESTS_KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 const PENDING_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 const COMPLETE: &str = ".backup.json";
 const PENDING: &str = ".pending.json";
@@ -203,6 +207,43 @@ pub struct Backup {
     /// How far back the tenant may be restored, if not the default.
     #[serde(default)]
     pub restore_window: Option<Duration>,
+    /// The name of the request that made it, if it was asked for under one,
+    /// so that the request asked for again is answered with this backup.
+    /// Releases before it ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Named>,
+}
+
+/// The name a backup was asked for under, and what was asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Named {
+    pub id: RequestId,
+    /// A digest of what the request asked for, by [`Named::of`].
+    pub asked: String,
+}
+
+impl Named {
+    /// The name `id` and the settings `choices` a request made it with. The
+    /// digest is of the request and not of the backup that came of it, so
+    /// that holding the one collection there is differs from choosing
+    /// nothing. Its format is frozen: a change would refuse every name
+    /// already kept: the hex of the SHA-256 of each choice in order of the
+    /// collection's name, as its name, a zero byte, and one byte that is 1
+    /// if it is held and 0 if it is left out.
+    pub fn of(id: RequestId, choices: &Choices) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for (name, held) in choices {
+            digest.update(name.as_str().as_bytes());
+            digest.update([0, u8::from(*held)]);
+        }
+        let asked = digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Self { id, asked }
+    }
 }
 
 fn first_version() -> u32 {
@@ -460,10 +501,46 @@ impl Backups {
         choices: &Choices,
         held: &dyn Held,
     ) -> Result<Option<Copied>> {
+        let request = None;
+        self.copy_named(
+            primary,
+            coordinator,
+            owner,
+            partitions,
+            choices,
+            request,
+            held,
+        )
+        .await
+    }
+
+    /// [`Self::copy_choosing`], for the request `request` names if one does:
+    /// the backup made is kept with that name, and is answered to it
+    /// asked for again: see [`Self::requested`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn copy_named(
+        &self,
+        primary: &Arc<dyn Blobs>,
+        coordinator: &dyn Coordinator,
+        owner: &Owner,
+        partitions: &[PartitionKey],
+        choices: &Choices,
+        request: Option<Named>,
+        held: &dyn Held,
+    ) -> Result<Option<Copied>> {
         let mut attempt = 1;
         loop {
+            let request = request.clone();
             match self
-                .attempt(primary, coordinator, owner, partitions, choices, held)
+                .attempt(
+                    primary,
+                    coordinator,
+                    owner,
+                    partitions,
+                    choices,
+                    request,
+                    held,
+                )
                 .await
             {
                 Err(StorageError::Missing { key }) if attempt < ATTEMPTS => {
@@ -475,6 +552,7 @@ impl Backups {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn attempt(
         &self,
         primary: &Arc<dyn Blobs>,
@@ -482,6 +560,7 @@ impl Backups {
         owner: &Owner,
         partitions: &[PartitionKey],
         choices: &Choices,
+        request: Option<Named>,
         held: &dyn Held,
     ) -> Result<Option<Copied>> {
         // Planned in a place, which holds the newest checkpoint and one
@@ -491,9 +570,10 @@ impl Backups {
             let now = self.clock.now();
             taken(primary, coordinator, owner, partitions, choices, now).await?
         };
-        let Some(backup) = planned else {
+        let Some(mut backup) = planned else {
             return Ok(None);
         };
+        backup.request = request;
         let pending = record(&backup, PENDING);
         still(held, &owner.tenant)?;
         self.store.put(&pending, encoded(&backup)?).await?;
@@ -791,6 +871,22 @@ impl Backups {
     pub async fn list(&self, owner: &Owner) -> Result<Vec<Backup>> {
         let under = of_lineage(&owner.tenant, owner.lineage);
         self.complete_under(&under, &owner.tenant).await
+    }
+
+    /// The complete backup this cluster took of `owner`'s tenant under the
+    /// request name `id` within [`REQUESTS_KEPT_FOR`], if there is one: the
+    /// oldest if two carry it. A backup another cluster of the lineage took
+    /// is not an answer to a request made of this one. Reads every record,
+    /// as [`Self::list`] does, and is not remembered.
+    pub async fn requested(&self, owner: &Owner, id: RequestId) -> Result<Option<Backup>> {
+        let kept =
+            chrono::Duration::from_std(REQUESTS_KEPT_FOR).unwrap_or(chrono::Duration::days(1));
+        let since = self.clock.now().checked_sub_signed(kept);
+        Ok(self.list(owner).await?.into_iter().find(|backup| {
+            backup.cluster == owner.cluster
+                && backup.request.as_ref().is_some_and(|named| named.id == id)
+                && since.is_none_or(|since| backup.taken_at >= since)
+        }))
     }
 
     /// The complete backup of `owner`'s tenant with this id, if there is
@@ -1754,6 +1850,7 @@ async fn taken(
         partial,
         keys: coordinator.keys(&owner.tenant).await?,
         restore_window: coordinator.restore_window(&owner.tenant).await?,
+        request: None,
     }))
 }
 
