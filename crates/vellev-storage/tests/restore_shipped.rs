@@ -2290,7 +2290,7 @@ async fn a_partition_whose_primary_files_are_lost_is_put_back_from_what_was_ship
 
 /// The collection made by what `cluster` committed last.
 async fn made_last(cluster: &Cluster) -> CollectionId {
-    let (key, _) = cluster.committed().await.manifest.expect("a commit");
+    let key = cluster.committed().await.manifest.expect("a commit").0;
     let frame = cluster.blobs.get(&key).await.unwrap();
     let Ok(Stored::Log(log)) = decode_head(&key, &frame) else {
         panic!("{key} is no log");
