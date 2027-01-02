@@ -32,6 +32,8 @@ mod mutation;
 mod partition;
 mod piecewise;
 pub mod prefix;
+#[doc(hidden)]
+pub mod probe;
 mod published;
 pub mod restore_shipped;
 pub mod retention;

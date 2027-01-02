@@ -99,7 +99,10 @@ impl<'a> OnPool<'a> {
                     name,
                 });
             }
-            section()
+            crate::probe::mark(&format!("{name} begins"));
+            let ran = section();
+            crate::probe::mark(&format!("{name} ends"));
+            ran
         };
         match self.build.and_then(MergeBuild::pool) {
             Some(pool) => {

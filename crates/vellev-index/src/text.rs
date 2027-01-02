@@ -432,6 +432,21 @@ impl TextIndex {
         heap::hash_map_bytes::<String, Field>(self.fields.capacity()) + fields
     }
 
+    /// Scratch: what of [`Self::resident`] is tokens' text and their maps.
+    pub fn dictionary_resident(&self) -> usize {
+        self.fields
+            .values()
+            .map(|field| {
+                let tokens: usize = field
+                    .postings
+                    .keys()
+                    .map(|token| heap::vec_bytes::<u8>(token.capacity()))
+                    .sum();
+                heap::hash_map_bytes::<String, Postings>(field.postings.capacity()) + tokens
+            })
+            .sum()
+    }
+
     /// About how many bytes the index's rows take tokenized, every one of
     /// them, as [`Self::tokenize`] gives them before they are indexed: for
     /// every token a row holds, the token and how often it occurs. Rough,

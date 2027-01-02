@@ -189,6 +189,7 @@ fn segment_built(
     // holds, the rows gathered among them, however the build ends.
     let probe = build.and_then(MergeBuild::probe);
     let mut file = file;
+    crate::probe::mark("rows gathered");
     if let Some(build) = build {
         build.held_here(stopping, HeldAt::Start);
     }
@@ -242,6 +243,16 @@ fn segment_built(
     let column = on.section("encoding_vectors", || vectors.encode_as(format));
     // Here, off the async threads and the state's lock, once.
     let parts = on.section("parts", || state::Parts::of(&file, &indexes));
+    for index in indexes.values() {
+        crate::probe::note(|| {
+            format!(
+                "built filter={} text={} dictionary={}",
+                index.rows.resident(),
+                index.text.resident(),
+                index.text.dictionary_resident()
+            )
+        });
+    }
     if let Some(build) = build {
         build.held_here(stopping, HeldAt::Built);
     }
@@ -5107,6 +5118,7 @@ impl Writer {
             tokio::task::yield_now().await;
         }
         let named_at = snapshot.position;
+        crate::probe::mark("flush copied");
         let uploaded = self.uploaded(&mut snapshot, named_at, staged, stopping, held_at);
         let segment = match uploaded.await? {
             Some(prepared) => {
@@ -5125,6 +5137,7 @@ impl Writer {
             }
             None => None,
         };
+        crate::probe::mark("flush loaded");
         Ok((snapshot, segment))
     }
 
@@ -5894,9 +5907,11 @@ impl Writer {
         };
         let prepared = prepared.into_inner();
         staged.flushing = snapshot.share.clone();
+        crate::probe::mark("flush prepared");
         let uploaded = self
             .upload_stopping(&prepared, staged, stopping, None)
             .await;
+        crate::probe::mark("flush uploaded");
         // Each upload under way holds its own: once they are waited for,
         // the snapshot's is the flush's.
         staged.flushing = None;
@@ -6090,6 +6105,7 @@ impl Writer {
         if meta.index.is_some() {
             meta.probes = state::curves(&built.indexes);
         }
+        crate::probe::mark("index encoding begins");
         let index = meta
             .index
             .is_some()
@@ -6101,6 +6117,7 @@ impl Writer {
                 )
             })
             .transpose()?;
+        crate::probe::mark("index encoded");
         Ok(Prepared { meta, built, index })
     }
 
@@ -7451,6 +7468,7 @@ impl Writer {
             catalog.clone(),
         );
         let build_of = Some(build.clone());
+        crate::probe::mark("merge planned");
         let built = self.built_stopping(gather, catalog.clone(), stopping, build_of, None);
         let built = match built.await {
             // Skipped, not failed: what it would have written would have
@@ -7481,6 +7499,7 @@ impl Writer {
             .await;
         let through = matches!(merged, Ok(Some(_)));
         self.phase_ended(MergePhase::Encode, through, encoding);
+        crate::probe::mark("merge prepared");
         let Some(merged) = merged? else {
             return Ok(self.given_up(planned));
         };
@@ -7501,6 +7520,7 @@ impl Writer {
             .upload_stopping(&merged, &mut staged, stopping, Some(&uploading))
             .await;
         self.phase_ended(MergePhase::Upload, matches!(uploaded, Ok(true)), upload);
+        crate::probe::mark("merge uploaded");
         if !uploaded? {
             return Ok(self.given_up(planned));
         }
@@ -7511,6 +7531,7 @@ impl Writer {
             return Ok(self.given_up(planned));
         };
         let merged = merged.map(|fit| FreedOff::new(fit).of(Some(build.clone())));
+        crate::probe::mark("merge loaded");
         // From here the merge commits, or is dropped by what it finds under
         // the building lock: a stop no longer ends it. Marked so under the
         // lock a stop is asked under, so that every stop is either heeded

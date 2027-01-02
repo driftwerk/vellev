@@ -48,6 +48,9 @@ impl Counting {
     }
 
     fn added(&self, size: usize) {
+        if stages::inside() {
+            return;
+        }
         let now = self.now.fetch_add(size, Ordering::SeqCst) + size;
         self.peak.fetch_max(now, Ordering::SeqCst);
     }
@@ -59,6 +62,7 @@ unsafe impl GlobalAlloc for Counting {
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
             self.added(layout.size());
+            stages::took(ptr, layout.size(), self.now());
         }
         ptr
     }
@@ -67,13 +71,17 @@ unsafe impl GlobalAlloc for Counting {
         let ptr = unsafe { System.alloc_zeroed(layout) };
         if !ptr.is_null() {
             self.added(layout.size());
+            stages::took(ptr, layout.size(), self.now());
         }
         ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { System.dealloc(ptr, layout) };
-        self.now.fetch_sub(layout.size(), Ordering::SeqCst);
+        if !stages::inside() {
+            stages::gave(ptr, layout.size());
+            self.now.fetch_sub(layout.size(), Ordering::SeqCst);
+        }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
@@ -81,7 +89,11 @@ unsafe impl GlobalAlloc for Counting {
         if !moved.is_null() {
             // Both are held while the old is copied into the new.
             self.added(new_size);
-            self.now.fetch_sub(layout.size(), Ordering::SeqCst);
+            if !stages::inside() {
+                stages::took(moved, new_size, self.now());
+                stages::gave(ptr, layout.size());
+                self.now.fetch_sub(layout.size(), Ordering::SeqCst);
+            }
         }
         moved
     }
@@ -447,7 +459,9 @@ async fn merge_measured(shape: Shape, at_once: usize, gathered: Gathered) -> Mea
     count_settled().await;
     COUNTING.reset_peak();
     let before = COUNTING.now();
+    stages::arm(before);
     let merged = within(MERGED_WITHIN, "the merge ended", writer.merge()).await;
+    stages::report();
     merged.unwrap().expect("the segments merge");
     Measured {
         peak: COUNTING.peak() - before,
@@ -1355,7 +1369,9 @@ async fn flush_reckoned(of: Unflushed) -> (usize, usize) {
     count_settled().await;
     COUNTING.reset_peak();
     let before = COUNTING.now();
+    stages::arm(before);
     let flushed = within(MERGED_WITHIN, "the flush ended", writer.flush()).await;
+    stages::report();
     flushed.unwrap();
     (COUNTING.peak() - before, builds.last_flush_reckoned())
 }
@@ -1882,4 +1898,267 @@ async fn a_file_is_held_once_as_it_is_encoded() {
         )],
     };
     encoded_once("an index of one cluster", Kind::Index, &file);
+}
+
+/// Scratch: each stage of the merges and flushes a run measured, with what
+/// the large allocations live at its peak are and where they were taken.
+mod stages {
+    use std::backtrace::Backtrace;
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    use super::COUNTING;
+
+    /// The least an allocation is to be told apart.
+    const LEAST: usize = 128 * 1024;
+    const SLOTS: usize = 2048;
+    /// How much further a stage's peak must go before what is live is
+    /// copied again.
+    const STEP: usize = 256 * 1024;
+
+    #[derive(Clone, Copy)]
+    struct Slot {
+        ptr: usize,
+        size: usize,
+        taken: Option<&'static Backtrace>,
+    }
+
+    const EMPTY: Slot = Slot {
+        ptr: 0,
+        size: 0,
+        taken: None,
+    };
+
+    struct Table {
+        live: [Slot; SLOTS],
+        at_peak: [Slot; SLOTS],
+        copied_at: usize,
+        /// Large allocations there was no slot for.
+        lost: usize,
+    }
+
+    static TABLE: Mutex<Table> = Mutex::new(Table {
+        live: [EMPTY; SLOTS],
+        at_peak: [EMPTY; SLOTS],
+        copied_at: 0,
+        lost: 0,
+    });
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    static WANTED: AtomicBool = AtomicBool::new(false);
+    static SCENARIO: Mutex<String> = Mutex::new(String::new());
+
+    struct Stage {
+        peak: usize,
+        after: usize,
+        large: Vec<(usize, &'static Backtrace)>,
+    }
+
+    #[derive(Default)]
+    struct Run {
+        before: usize,
+        stages: Vec<(String, Stage)>,
+        notes: BTreeMap<String, usize>,
+    }
+
+    static RUN: Mutex<Option<Run>> = Mutex::new(None);
+
+    thread_local! {
+        static INSIDE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether this thread is doing the measurement's own work, which is
+    /// neither counted nor told apart.
+    pub fn inside() -> bool {
+        INSIDE.with(Cell::get)
+    }
+
+    fn apart<R>(work: impl FnOnce() -> R) -> R {
+        let was = INSIDE.with(|inside| inside.replace(true));
+        let done = work();
+        INSIDE.with(|inside| inside.set(was));
+        done
+    }
+
+    pub fn took(ptr: *mut u8, size: usize, now: usize) {
+        if !ARMED.load(Ordering::SeqCst) || inside() {
+            return;
+        }
+        apart(|| {
+            let taken = (size >= LEAST).then(|| &*Box::leak(Box::new(Backtrace::force_capture())));
+            let mut table = TABLE.lock().unwrap();
+            if taken.is_some() {
+                match table.live.iter().position(|slot| slot.ptr == 0) {
+                    Some(free) => {
+                        table.live[free] = Slot {
+                            ptr: ptr as usize,
+                            size,
+                            taken,
+                        }
+                    }
+                    None => table.lost += 1,
+                }
+            }
+            if now >= table.copied_at + STEP {
+                table.copied_at = now;
+                let Table { live, at_peak, .. } = &mut *table;
+                at_peak.copy_from_slice(live);
+            }
+        });
+    }
+
+    pub fn gave(ptr: *mut u8, size: usize) {
+        if size < LEAST || !ARMED.load(Ordering::SeqCst) {
+            return;
+        }
+        apart(|| {
+            let mut table = TABLE.lock().unwrap();
+            if let Some(slot) = table.live.iter_mut().find(|slot| slot.ptr == ptr as usize) {
+                *slot = EMPTY;
+            }
+        });
+    }
+
+    /// End the stage running now under `name`.
+    fn end(run: &mut Run, name: String) {
+        let mut table = TABLE.lock().unwrap();
+        let peak = COUNTING.peak().saturating_sub(run.before);
+        let after = COUNTING.now().saturating_sub(run.before);
+        let large = table
+            .at_peak
+            .iter()
+            .filter_map(|slot| slot.taken.map(|taken| (slot.size, taken)))
+            .collect();
+        let stage = Stage { peak, after, large };
+        match run.stages.iter_mut().find(|(at, _)| *at == name) {
+            Some((_, most)) if most.peak >= stage.peak => {}
+            Some((_, most)) => *most = stage,
+            None => run.stages.push((name, stage)),
+        }
+        COUNTING.reset_peak();
+        table.copied_at = COUNTING.now();
+        let Table { live, at_peak, .. } = &mut *table;
+        at_peak.copy_from_slice(live);
+    }
+
+    fn told(ends_a_stage: bool, line: &dyn Fn() -> String) {
+        if !ARMED.load(Ordering::SeqCst) {
+            return;
+        }
+        apart(|| {
+            let line = line();
+            if let Some(run) = RUN.lock().unwrap().as_mut() {
+                match ends_a_stage {
+                    true => end(run, line),
+                    false => *run.notes.entry(line).or_default() += 1,
+                }
+            }
+        });
+    }
+
+    /// Measure, by stage, what the helpers arm from now on, as `scenario`.
+    pub fn want(scenario: String) {
+        apart(|| {
+            let _ = vellev_storage::probe::SINK.set(told);
+            *SCENARIO.lock().unwrap() = scenario.clone();
+        });
+        drop(scenario);
+        WANTED.store(true, Ordering::SeqCst);
+    }
+
+    pub fn arm(before: usize) {
+        if !WANTED.load(Ordering::SeqCst) {
+            return;
+        }
+        apart(|| {
+            let mut table = TABLE.lock().unwrap();
+            table.live.fill(EMPTY);
+            table.at_peak.fill(EMPTY);
+            table.copied_at = before;
+            table.lost = 0;
+            *RUN.lock().unwrap() = Some(Run {
+                before,
+                ..Run::default()
+            });
+        });
+        ARMED.store(true, Ordering::SeqCst);
+    }
+
+    /// The first frames of `taken` that say whose it is.
+    fn site(taken: &Backtrace) -> String {
+        let text = taken.to_string();
+        text.lines()
+            .map(str::trim)
+            .filter_map(|line| line.split_once(": ").map(|(_, name)| name))
+            .filter(|name| name.contains("vellev") || name.contains("object_store"))
+            .filter(|name| !name.contains("flush_memory"))
+            .take(5)
+            .collect::<Vec<_>>()
+            .join(" < ")
+    }
+
+    pub fn report() {
+        if !WANTED.load(Ordering::SeqCst) {
+            return;
+        }
+        apart(|| {
+            let mut run = RUN.lock().unwrap().take().expect("armed");
+            end(&mut run, "the end".into());
+            ARMED.store(false, Ordering::SeqCst);
+            let scenario = SCENARIO.lock().unwrap().clone();
+            let most = run
+                .stages
+                .iter()
+                .map(|(_, stage)| stage.peak)
+                .max()
+                .unwrap();
+            println!("TOTAL {scenario} {most}");
+            println!("LOST {scenario} {}", TABLE.lock().unwrap().lost);
+            for (note, times) in &run.notes {
+                println!("NOTE {scenario} x{times} {note}");
+            }
+            for (name, stage) in &run.stages {
+                let large: usize = stage.large.iter().map(|(size, _)| size).sum();
+                println!(
+                    "STAGE {scenario} | to {name} | peak {} | after {} | large {large}",
+                    stage.peak, stage.after
+                );
+                // Only those near the run's peak are worth their lines.
+                if stage.peak + 40_000_000 < most {
+                    continue;
+                }
+                let mut by_site: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+                for (size, taken) in &stage.large {
+                    let of = by_site.entry(site(taken)).or_default();
+                    *of = (of.0 + size, of.1 + 1);
+                }
+                for (site, (bytes, count)) in by_site {
+                    println!("ALLOC {scenario} | to {name} | {bytes} in {count} | {site}");
+                }
+            }
+        });
+    }
+}
+
+/// Scratch: merges gathered in memory and on disk, and flushes of the same
+/// rows, stage by stage.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "a measurement, on a scratch branch"]
+async fn measure_stages() {
+    let _alone = ALONE.lock().await;
+    for rows in [20_000, 100_000, 200_000] {
+        for (what, gathered) in [
+            ("merge-in-memory", Gathered::InMemory),
+            ("merge-on-disk", Gathered::OnDisk),
+        ] {
+            stages::want(format!("{what} {rows}"));
+            let shape = Shape::of(rows, WIDE, Text::Passage);
+            merge_measured(shape, vellev_storage::TOKENIZED_AT_ONCE, gathered).await;
+        }
+    }
+    for rows in [100_000, 200_000] {
+        stages::want(format!("flush {rows}"));
+        flush_reckoned((rows, WIDE, Text::Passage, 1, So::Plain)).await;
+    }
 }
