@@ -4238,9 +4238,9 @@ impl World {
                 // those out of reach below it are forgotten.
                 let shipping = self.coordinator.clean.shipping(key).await;
                 let floor = shipping.ok().and_then(|shipping| {
-                    let shipped = shipping.shipped.map(|at| LogPosition(at.0 + 1));
+                    // From what was shipped, its row kept (DW-1350).
                     let base = shipping.base.map(|base| base.position);
-                    shipped.or(base).or(shipping.hold_from)
+                    shipping.shipped.or(base).or(shipping.hold_from)
                 });
                 let kept_from = floor.map_or(usize::MAX, |floor| {
                     self.heads

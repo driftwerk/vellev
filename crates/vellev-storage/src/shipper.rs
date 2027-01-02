@@ -648,10 +648,11 @@ impl Shipper {
     ///
     /// `shipped` is what the run has shipped, as the database has it. Its
     /// links up to there are of the database's own history, and
-    /// `forget_history` keeps rows only from the one after: where the walk
-    /// down finds the rows trimmed, `shipped` is shared, if a link is there,
-    /// no row is kept at or below it, and the database's history is built on
-    /// the commit the link is of ([`Self::built_on`]).
+    /// `forget_history` keeps rows from it up (its own row too, DW-1350,
+    /// but a node of an earlier release kept them only from the one after):
+    /// where the walk down finds the rows trimmed, `shipped` is shared, if
+    /// a link is there, no row is kept at or below it, and the database's
+    /// history is built on the commit the link is of ([`Self::built_on`]).
     pub async fn parting(
         &self,
         incarnation: Incarnation,

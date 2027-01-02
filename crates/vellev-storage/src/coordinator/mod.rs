@@ -998,9 +998,11 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
     /// Returns how many commits.
     ///
     /// None of the current incarnation at or above the floor shipping
-    /// needs is forgotten (DW-668): the position after what its run has
-    /// shipped, else its base, else its hold. With no hold, there is no
-    /// floor. The floor is read under the lock a shipping hold is taken,
+    /// needs is forgotten (DW-668): the position of the last commit its run
+    /// has shipped, else its base, else its hold. The row of that commit is
+    /// kept, whatever the window (DW-1350): a checkpoint is linked on the
+    /// link of it, and the shipper asks this database's row whether that is
+    /// its commit. With no hold, there is no floor. The floor is read under the lock a shipping hold is taken,
     /// and a base recorded, under, so that neither made meanwhile is
     /// missed.
     async fn forget_history(&self, key: &PartitionKey, window: Duration) -> Result<u64>;

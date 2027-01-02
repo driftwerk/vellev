@@ -2232,8 +2232,9 @@ impl Coordinator for PostgresCoordinator {
         Ok(found.next().transpose()?.zip(found.next().transpose()?))
     }
 
-    /// Nothing at or above the floor shipping needs is forgotten: after
-    /// what the run shipped, else from its base, else from its hold. The
+    /// Nothing at or above the floor shipping needs is forgotten: what the
+    /// run shipped (its row is kept, DW-1350), else from its base, else
+    /// from its hold. The
     /// floor is read by the delete, a statement of its own after the
     /// shipping lock is taken, so it sees any hold, and any base, recorded
     /// before it, both being recorded under the same lock; and one being
@@ -2251,7 +2252,7 @@ impl Coordinator for PostgresCoordinator {
         let done = sqlx::query(AssertSqlSafe(format!(
             "{REACHABLE}, floor AS (
                  SELECT p.incarnation,
-                        COALESCE(s.shipped + 1, p.ship_base, p.ship_hold_from) AS position
+                        COALESCE(s.shipped, p.ship_base, p.ship_hold_from) AS position
                  FROM vellev.partitions p
                  LEFT JOIN vellev.shipping s
                    ON s.tenant = p.tenant AND s.partition = p.partition

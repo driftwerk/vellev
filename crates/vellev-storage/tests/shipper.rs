@@ -691,9 +691,14 @@ async fn a_stale_shipper_whose_rows_were_forgotten_since_links_nothing_on_its_st
         .await
         .unwrap();
     assert!(forgot >= 2, "forgot {forgot}");
-    assert_eq!(rows_after(&cluster, &base).await, vec![checkpoint.clone()]);
-    // The stale shipper, going on from the run as it saw it, is given only
-    // the checkpoint after its base: it links nothing on it.
+    // The row at what was shipped, 5, is kept (DW-1350), and the one below it
+    // goes.
+    assert_eq!(
+        rows_after(&cluster, &base).await,
+        vec![logs[1].clone(), checkpoint.clone()]
+    );
+    // The stale shipper, going on from the run as it saw it, is given what
+    // is kept after its base: it links nothing on it.
     let (stale, rows) = shipper_over_rows(&cluster, &backup);
     *rows.shipping_once.lock().unwrap() = Some(seen);
     let now = cluster.committed().await.incarnation;

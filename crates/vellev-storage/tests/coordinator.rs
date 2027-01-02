@@ -3588,7 +3588,9 @@ async fn forget_history_keeps_every_row_from_the_floor_shipping_needs(h: &dyn Ha
     })
     .await;
     assert_eq!(based, (vec![3, 4, 5, 6], 2), "based, nothing shipped");
-    // Based at 3, shipped to 3: from the commit after it.
+    // Based at 3, shipped to 3: from the commit shipped, whose row a
+    // checkpoint made on its link is checked against (DW-1350; it was kept
+    // from the commit after it).
     let shipped = left_after_forgetting(h, |c, key, now| {
         async move {
             c.hold_for_shipping(key, now, LogPosition(3)).await.unwrap();
@@ -3602,7 +3604,7 @@ async fn forget_history_keeps_every_row_from_the_floor_shipping_needs(h: &dyn Ha
         .boxed()
     })
     .await;
-    assert_eq!(shipped, (vec![4, 5, 6], 3), "based and shipped");
+    assert_eq!(shipped, (vec![3, 4, 5, 6], 2), "based and shipped");
     // Shipped past the newest commit before the window: as with no hold,
     // the window keeps what shipping no longer needs.
     let caught_up = left_after_forgetting(h, |c, key, now| {
@@ -3663,12 +3665,14 @@ async fn what_forget_history_keeps_for_shipping_lets_the_floor_rise_with_what_is
     c.note_shipped(&key, now, LogPosition(1), LogPosition(2))
         .await
         .unwrap();
-    assert_eq!(c.forget_history(&key, HOUR).await.unwrap(), 2);
-    assert_eq!(commits_of(h, &key, now, 0, 10).await.unwrap(), [3, 4, 5]);
+    // The row at 2, what was shipped, is kept, and the one below it goes
+    // (DW-1350: the rows went from the commit after what was shipped).
+    assert_eq!(c.forget_history(&key, HOUR).await.unwrap(), 1);
+    assert_eq!(commits_of(h, &key, now, 0, 10).await.unwrap(), [2, 3, 4, 5]);
     c.note_shipped(&key, now, LogPosition(1), LogPosition(5))
         .await
         .unwrap();
-    assert_eq!(c.forget_history(&key, HOUR).await.unwrap(), 1);
+    assert_eq!(c.forget_history(&key, HOUR).await.unwrap(), 2);
     assert_eq!(commits_of(h, &key, now, 0, 10).await.unwrap(), [4, 5]);
 }
 

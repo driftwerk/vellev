@@ -855,9 +855,11 @@ are forgotten below the run's base, and step 2 tells where the histories
 parted from those rows. Rows from the base up are kept, so a shipped commit
 both histories share at or above the base is still found. If the last one
 they share is below the base, step 2 is refused for good once its row is
-gone. A run that has shipped keeps no older row up to the last one it
-shipped, and is then started again only if what it shipped settles it (see
-"If the step is refused").
+gone. A run that has shipped keeps rows from the last commit it shipped up
+(that row too: a release before DW-1350 kept them from the one after), and
+none below, so that a checkpoint is not linked on a link of a history the
+database has left; it is then started again only if what it shipped settles
+it, or the rows below are kept (see "If the step is refused").
 
 1. **First, take back what you want of the history the database lost.**
    `vellev backup restore --shipped-latest`, while the run is still stalled,

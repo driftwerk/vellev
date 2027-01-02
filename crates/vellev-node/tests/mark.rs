@@ -2008,7 +2008,9 @@ async fn the_step_finds_the_parting_once_history_is_forgotten_up_to_what_was_shi
         .commits_after(&acme, run.incarnation, LogPosition(0), 1)
         .await
         .unwrap();
-    assert!(rows[0].position > restored_to, "{rows:?}");
+    // The row at what was shipped is kept (DW-1350), and the ones below it
+    // are gone.
+    assert_eq!(rows[0].position, restored_to, "{rows:?}");
 
     let made = parted.step(RequestId::generate()).await.unwrap();
     assert_eq!(made.shared, restored_to);
