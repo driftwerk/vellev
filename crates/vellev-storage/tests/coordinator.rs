@@ -2732,7 +2732,8 @@ async fn a_base_below_the_hold_or_its_row_or_a_clean_is_refused(h: &dyn Harness)
         Stale::NoRowAtBase
     ));
     // No row at the base: forgotten as the floor of a run that had shipped
-    // past it allowed, before a base was raised to it.
+    // past it allowed, before a base was raised to it. The row of what the
+    // run shipped, 3, is kept (DW-1350), so the base is below it, at 2.
     let key = registered(h).await;
     let now = incarnation_of(h, &key).await;
     committed_heads(h, &key, &[(1, "l1"), (2, "m2"), (3, "l3"), (4, "m4")]).await;
@@ -2749,7 +2750,7 @@ async fn a_base_below_the_hold_or_its_row_or_a_clean_is_refused(h: &dyn Harness)
     committed_heads(h, &key, &[(5, "l5")]).await;
     c.forget_history(&key, HOUR).await.unwrap();
     assert!(stale(
-        &c.record_base(&key, now, &ship_base(3, 4, "m4")).await,
+        &c.record_base(&key, now, &ship_base(2, 4, "m4")).await,
         Stale::NoRowAtBase
     ));
     // A clean recorded above a checkpoint: held to the cap now (PR 6, H),
@@ -2981,10 +2982,10 @@ async fn the_commits_a_run_ships_are_read_only_by_a_shipper_that_saw_the_run_as_
     assert!(shipped_since(&stale, None, 3), "{stale:?}");
     let stale = to_ship(now, 1, Some(2), 10).await;
     assert!(shipped_since(&stale, Some(2), 3), "{stale:?}");
-    // Rows forgotten below the run's floor, after 3: still refused, and
-    // the run's own reads on from 3.
+    // Rows forgotten below the run's floor, 3 (whose own row is kept,
+    // DW-1350): still refused, and the run's own reads on from 3.
     h.pass(&key, 2 * HOUR).await;
-    assert_eq!(c.forget_history(&key, HOUR).await.unwrap(), 3);
+    assert_eq!(c.forget_history(&key, HOUR).await.unwrap(), 2);
     let stale = to_ship(now, 1, Some(2), 10).await;
     assert!(shipped_since(&stale, Some(2), 3), "{stale:?}");
     let rows = to_ship(now, 1, Some(3), 10).await.unwrap();
