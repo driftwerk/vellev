@@ -431,8 +431,11 @@ under a key of its own; it needs the backup store and refuses without one.
 
 - **A point that was not shipped is a 404** (`restore_point`), and changes
   nothing: one before shipping began at a checkpoint, one after the newest
-  shipped, or a moment earlier than the first. Damage to what was shipped
-  is not a 404: it is an error of the node's, in its log.
+  shipped, or a moment earlier than the first. So is a missing link or log
+  with no log among the nearest 32 links below it: the 404 says "cleared or
+  lost". Other damage to what was shipped is not a 404: a missing file
+  where one of those links is a log, a checkpoint's frame or file, or a file
+  that cannot be read is an error of the node's, in its log.
 - **Only the tenant's current incarnation is read.** Shipping begins at a
   checkpoint, so nothing before the first one is a point to restore to.
 - **A tenant whose primary files are lost is put back by the same
