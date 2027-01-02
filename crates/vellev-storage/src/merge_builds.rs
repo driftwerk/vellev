@@ -490,12 +490,23 @@ impl MergeBuilds {
     /// asked to stop past where a stop ends it is here, not there.
     #[doc(hidden)]
     pub fn planned_under_way(&self) -> usize {
-        lock(&self.under_way)
-            .iter()
-            .filter(|build| !build.turn_given_back.load(Ordering::SeqCst))
-            .filter(|build| !build.stop.is_stopped() || build.committing.load(Ordering::SeqCst))
-            .map(|build| build.planned.load(Ordering::SeqCst))
-            .sum()
+        self.planned_and_draining().0
+    }
+
+    /// [`Self::planned_under_way`] and [`Self::draining`] as they are at one
+    /// moment, so that no build stopped between two readings is counted in
+    /// both or in neither.
+    #[doc(hidden)]
+    pub fn planned_and_draining(&self) -> (usize, usize) {
+        let (mut planned, mut draining) = (0, 0);
+        for build in lock(&self.under_way).iter() {
+            if build.stop.is_stopped() && !build.committing.load(Ordering::SeqCst) {
+                draining += build.bytes.load(Ordering::SeqCst);
+            } else if !build.turn_given_back.load(Ordering::SeqCst) {
+                planned += build.planned.load(Ordering::SeqCst);
+            }
+        }
+        (planned, draining + self.abandoned())
     }
 
     /// How many builds are under way: each from its turn to the end of the

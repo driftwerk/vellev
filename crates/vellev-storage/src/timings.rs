@@ -170,14 +170,18 @@ pub enum Record {
         bytes: u64,
         at: Instant,
     },
-    /// A tenant a sweep let go: the merge under way as its hold was about to
-    /// be lost, and whether losing it stopped one.
+    /// A tenant a sweep let go: the merge under way as the sweep took it, or
+    /// else one under way as its hold was about to be lost, and whether
+    /// either stopped one. Nothing is recorded of a let-go dropped before its
+    /// hold was lost.
     LetGo {
         partition: String,
         merge: Option<MergeAt>,
         stopped: bool,
         at: Instant,
     },
+    /// A phase of a flush that ended well: one that failed or was dropped is
+    /// not recorded, nor is a flush made along with a merge.
     FlushPhase {
         partition: String,
         phase: FlushPhase,
@@ -188,14 +192,19 @@ pub enum Record {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenKind {
     Writer,
+    /// A read copy, opened for a read or by warming.
     Copy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenOutcome {
+    /// Opened, though a writer may still be given up before it is handed to
+    /// a caller.
     Opened,
+    /// Ended in an error, one saying the tenant is another node's or unknown
+    /// among them.
     Failed,
-    /// Dropped with neither said.
+    /// Dropped with neither said, as by a panic.
     Cancelled,
 }
 
@@ -211,6 +220,8 @@ pub enum EntryState {
 /// How far a merge under way has come.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MergeAt {
+    /// Not planned: queued for its turn, looking for something to merge, or
+    /// an index repair, which takes a merge's place.
     Unplanned,
     /// Planned, and not past loading back what it built.
     Building,
@@ -223,8 +234,6 @@ pub enum FlushPhase {
     Copy,
     Build,
     Upload,
-    /// Of a flush's own checkpoint: one flushed along with a merge commits
-    /// in the merge's.
     Commit,
 }
 
@@ -703,12 +712,19 @@ impl Timings {
         std::mem::take(&mut *self.records.lock().unwrap_or_else(|held| held.into_inner()))
     }
 
+    /// Whether a bench keeps records, for what would be read or kept only
+    /// for one.
+    #[doc(hidden)]
+    pub fn keeps_records(&self) -> bool {
+        self.keeping.load(Ordering::Acquire)
+    }
+
     /// Record an open of `partition` begun, beside `writer`'s entry for a
     /// copy's: its end is recorded as what this gives is told, or dropped.
     #[doc(hidden)]
     pub fn opening(
         self: &Arc<Self>,
-        partition: &(impl Display + ?Sized),
+        partition: impl FnOnce() -> String,
         kind: OpenKind,
         writer: Option<EntryState>,
     ) -> OpenSpan {
@@ -716,7 +732,7 @@ impl Timings {
             return OpenSpan(None);
         }
         let open = self.opens.fetch_add(1, Ordering::Relaxed);
-        let partition = partition.to_string();
+        let partition = partition();
         self.note(|| Record::OpenStarted {
             open,
             partition: partition.clone(),

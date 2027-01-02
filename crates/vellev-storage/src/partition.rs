@@ -4953,6 +4953,7 @@ impl Writer {
             return Ok(self.partition.read(State::position));
         };
         let mut staged = self.staging();
+        staged.recorded = true;
         let at = Some(HeldAt::Flush);
         let (snapshot, segment) = self.flushing(snapshot, &mut staged, stopping, at).await?;
         // Not committed, as when giving way below, it is freed off the
@@ -5059,7 +5060,7 @@ impl Writer {
             })
             .await?;
         if let Some(committing) = committing {
-            self.flush_phase(FlushPhase::Commit, committing);
+            self.record_flush_phase(FlushPhase::Commit, committing);
         }
         #[cfg(test)]
         let mut discarded = discarded;
@@ -5112,7 +5113,7 @@ impl Writer {
         {
             tokio::task::yield_now().await;
         }
-        self.flush_phase(FlushPhase::Copy, copying);
+        self.flush_phase(staged, FlushPhase::Copy, copying);
         let named_at = snapshot.position;
         let uploaded = self.uploaded(&mut snapshot, named_at, staged, stopping, held_at);
         let segment = match uploaded.await? {
@@ -5901,7 +5902,7 @@ impl Writer {
             return Err(stopped());
         };
         let prepared = prepared.into_inner();
-        self.flush_phase(FlushPhase::Build, building);
+        self.flush_phase(staged, FlushPhase::Build, building);
         staged.flushing = snapshot.share.clone();
         let uploading = Instant::now();
         let uploaded = self
@@ -5913,7 +5914,7 @@ impl Writer {
         if !uploaded? {
             return Err(stopped());
         }
-        self.flush_phase(FlushPhase::Upload, uploading);
+        self.flush_phase(staged, FlushPhase::Upload, uploading);
         Ok(Some(prepared))
     }
 
@@ -5926,6 +5927,7 @@ impl Writer {
             putting: Vec::new(),
             carrying: None,
             flushing: None,
+            recorded: false,
             again_if_cut_short: false,
             cut_short: false,
         }
@@ -7325,8 +7327,15 @@ impl Writer {
         })
     }
 
-    /// Record `phase` of a flush as ending now, begun at `begun`.
-    fn flush_phase(&self, phase: FlushPhase, begun: Instant) {
+    /// Record `phase` of making `staged` as ending now, begun at `begun`,
+    /// if it is a flush.
+    fn flush_phase(&self, staged: &Staged, phase: FlushPhase, begun: Instant) {
+        if staged.recorded {
+            self.record_flush_phase(phase, begun);
+        }
+    }
+
+    fn record_flush_phase(&self, phase: FlushPhase, begun: Instant) {
         let took = begun.elapsed();
         self.timings.note(|| Record::FlushPhase {
             partition: self.lease.key.to_string(),
@@ -9532,6 +9541,8 @@ struct Staged {
     /// A flush's, which each of its uploads keeps until it ends, awaited or
     /// not.
     flushing: Option<Arc<FlushShare>>,
+    /// Whether the phases of making these are recorded as a flush's.
+    recorded: bool,
     /// Delete the files a second time, should an upload fail or be aborted,
     /// once a write it had sent can no longer land
     /// ([`Blobs::lands_within`]). Only for files whose names no other

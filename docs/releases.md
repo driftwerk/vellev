@@ -35,6 +35,12 @@ by hand from main instead publishes the crates but does not name the image.
 
 ## 0.2.0
 
+New counters: `vellev_merge_rows_written_total`, the rows of the segments
+merges committed, and `vellev_merge_rows_lost_total`, the rows of segments
+merges built and then did not see committed. A commit whose answer was lost is
+counted as lost, and a build that ended before its segment was whole is not
+counted.
+
 A node that has panicked on a tenant twice or more lately, opening it,
 committing to it or in its flush or maintenance task, waits before it opens it
 again, from 5 seconds up to 5 minutes. A write, or starting shipping again, is

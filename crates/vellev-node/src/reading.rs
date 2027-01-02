@@ -948,7 +948,8 @@ impl Node {
                     return Err(error);
                 }
                 opening.store(true, Ordering::Relaxed);
-                let span = inner.timings.opening(&key(&id), OpenKind::Copy, writer);
+                let partition = || key(&id).to_string();
+                let span = inner.timings.opening(partition, OpenKind::Copy, writer);
                 let opened = inner.following(&id, warmed, &following).await;
                 match &opened {
                     Ok(copy) => {

@@ -1539,6 +1539,7 @@ async fn a_commit_behind_a_long_hold_gives_its_turn_back_and_stays_counted() {
         "{holding} of a peak of {peak}: it holds its peak no more"
     );
     assert_eq!(builds.draining(), 0, "a merge going on drains nothing");
+    assert_eq!(builds.planned_under_way(), 0, "its turn was given back");
     assert_eq!(builds.under_way(), 0, "counted among the turns held");
     // Too late to end it: it goes on to commit, and is counted as it was.
     assert!(first.stop_merges());

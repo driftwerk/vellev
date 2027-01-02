@@ -25,7 +25,7 @@ use vellev_storage::coordinator::{
     MAX_RESTORE_WINDOW,
 };
 use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION, LEFT_OUT_FORMAT};
-use vellev_storage::timings::{Event, KeptFor, OpenKind, Record, Timed, Timings};
+use vellev_storage::timings::{Event, KeptFor, MergeAt, OpenKind, Record, Timed, Timings};
 use vellev_storage::{
     merge_builds_for, Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds,
     MergeOutcome, MergesEnded, Merging, Mutation, Receipt, State, Stop, StorageError, Transfers,
@@ -3414,7 +3414,12 @@ struct Going {
     /// `None` for one taken at the end of its spare with its lock busy,
     /// which is not flushed.
     building: Option<BuildingHeld>,
-    closing: Closing,
+    /// This and the two after it are only for what is recorded of the let-go,
+    /// and kept only while a bench keeps records: that the tenant is closing,
+    /// the merge under way as it was taken, and whether the take stopped one.
+    closing: Option<Closing>,
+    merge: Option<MergeAt>,
+    stopped: bool,
 }
 
 /// What a sweep took out of what the node holds, and what it chose and
@@ -3437,6 +3442,8 @@ struct Taken {
     for_budget: u64,
     /// [`Settings::spared_at_most`].
     spared_at_most: Duration,
+    /// Whether a bench keeps records.
+    keeping: bool,
 }
 
 impl Taken {
@@ -3468,14 +3475,17 @@ impl Taken {
         held: &Held,
         tenant: &Arc<Tenant>,
         building: Option<BuildingHeld>,
+        (merge, stopped): (Option<MergeAt>, bool),
     ) -> bool {
         open.tenants.remove(&held.id);
         let tenant = tenant.clone();
-        let closing = open.closing.enter(held.id.clone());
+        let closing = self.keeping.then(|| open.closing.enter(held.id.clone()));
         self.going.push(Going {
             tenant,
             building,
             closing,
+            merge,
+            stopped,
         });
         self.freed += held.size;
         self.freed_reckoned += held.reckoned;
@@ -3503,6 +3513,11 @@ impl Taken {
                 let building = free_of_others
                     .then_some(tenant)
                     .and_then(|tenant| tenant.work.writer.building_if_free());
+                // Read before the merges are asked anything, which may stop
+                // the one under way.
+                let merge = (self.keeping && free_of_others)
+                    .then(|| tenant.work.writer.merge_at())
+                    .flatten();
                 let asked = building
                     .map(|building| (tenant.work.writer.end_merges_unless_held(), building));
                 let mut worked_on = false;
@@ -3512,7 +3527,7 @@ impl Taken {
                             tenant.work.hold.stops.count(Lost::LetGo);
                         }
                         tenant.work.spare_taken(|spares| &spares.merge_ended);
-                        return self.go(open, held, tenant, Some(building));
+                        return self.go(open, held, tenant, Some(building), (merge, stopped));
                     }
                     Some((MergesEnded::Planned, building)) => {
                         worked_on = true;
@@ -3537,11 +3552,12 @@ impl Taken {
                 if spared_out {
                     // Stopped at the take, not when the hold is lost, so that
                     // it does not run on while this waits to flush.
-                    if tenant.work.writer.close_merges() {
+                    let stopped = tenant.work.writer.close_merges();
+                    if stopped {
                         tenant.work.hold.stops.count(Lost::LetGo);
                     }
                     tenant.work.spare_taken(|spares| &spares.bound);
-                    return self.go(open, held, tenant, building);
+                    return self.go(open, held, tenant, building, (merge, stopped));
                 }
                 if same {
                     let why = match free_of_others && !worked_on {
@@ -5957,6 +5973,8 @@ impl Inner {
             tenant,
             mut building,
             closing: _closing,
+            merge,
+            stopped,
         } = going;
         let work = &tenant.work;
         match building.as_mut() {
@@ -5982,12 +6000,16 @@ impl Inner {
             None => {}
         }
         releases.flush_ended();
-        let merge = work.writer.merge_at();
-        let (_, stopped) = work.hold.lose_saying(Lost::LetGo);
+        // One begun since the take, if the take found none.
+        let merge = merge.or_else(|| {
+            let keeping = self.timings.keeps_records();
+            keeping.then(|| work.writer.merge_at()).flatten()
+        });
+        let (_, stopped_now) = work.hold.lose_saying(Lost::LetGo);
         self.timings.note(|| Record::LetGo {
             partition: work.writer.lease().key.to_string(),
             merge,
-            stopped,
+            stopped: stopped || stopped_now,
             at: std::time::Instant::now(),
         });
         drop(building);
@@ -6232,6 +6254,7 @@ impl Inner {
         let mut open = self.opened();
         let mut taken = Taken {
             spared_at_most: self.settings.spared_at_most,
+            keeping: self.timings.keeps_records(),
             ..Taken::default()
         };
         for held in idle {
@@ -6313,7 +6336,8 @@ impl Inner {
         opens: HowOpened,
         replaying: &mut Option<reading::Replaying>,
     ) -> Result<Arc<Tenant>> {
-        let span = self.timings.opening(&key(tenant), OpenKind::Writer, None);
+        let partition = || key(tenant).to_string();
+        let span = self.timings.opening(partition, OpenKind::Writer, None);
         let opened = self.opening_unrecorded(tenant, opens, replaying).await;
         match &opened {
             Ok(tenant) => {
