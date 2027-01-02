@@ -127,9 +127,11 @@ Limits:
   a position named, and a base link that cannot be read fails a restore by
   moment from before the break.
 - A moment exactly at a commit that is there is answered as before, unless
-  the checkpoint there replays a log that is cleared, or the link or the
-  checkpoint's file met first cannot be read: those are refused as above,
-  with the store's own error.
+  the checkpoint there replays a log that is gone: that is refused as
+  cleared or lost (404), or, where a log lies among the nearest 32 links
+  below, as lost, with the store's own error (500). It is also refused, with
+  the store's own error, where the link or the checkpoint's file met first
+  cannot be read.
 
 When a node that is stopping refuses a write sent on to it, the node that
 sent it on waits up to 10 seconds for the tenant to be let go, then sends
