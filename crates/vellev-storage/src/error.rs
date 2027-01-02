@@ -125,6 +125,10 @@ pub enum StorageError {
     Encode(String),
     #[error("work off the async threads did not finish: {0}")]
     Background(String),
+    /// [`Self::Background`] for work that panicked, which a node counts
+    /// against a tenant whose open it ends.
+    #[error("work off the async threads did not finish: {0}")]
+    Panicked(String),
     /// The right to delete the files of a tenant's backups was no longer
     /// held when they were to be deleted.
     #[error("the claim on the backups of tenant {0} was lost, so none of their files was deleted")]
@@ -242,6 +246,14 @@ impl StorageError {
             model,
             reason: why.reason,
             lasting: why.lasting,
+        }
+    }
+
+    /// What work off the async threads that was not joined came to.
+    pub(crate) fn unjoined(failed: tokio::task::JoinError) -> Self {
+        match failed.is_panic() {
+            true => Self::Panicked(failed.to_string()),
+            false => Self::Background(failed.to_string()),
         }
     }
 

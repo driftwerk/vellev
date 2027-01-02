@@ -133,5 +133,20 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T> {
     tokio::task::spawn_blocking(crate::account::carried(work))
         .await
-        .map_err(|error| StorageError::Background(error.to_string()))?
+        .map_err(StorageError::unjoined)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn work_that_panics_as_a_copy_is_made_says_that_it_panicked() {
+        let failed = blocking::<()>(|| panic!("a copy's making panics, as a test asks")).await;
+
+        assert!(
+            matches!(failed, Err(StorageError::Panicked(_))),
+            "{failed:?}"
+        );
+    }
 }

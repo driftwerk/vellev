@@ -72,6 +72,9 @@ struct Store {
     /// and how.
     faulty: std::sync::Mutex<Option<(&'static str, Fault)>>,
     unreadable: AtomicBool,
+    /// Set for every read to fail as one does whose work off the async
+    /// threads panicked.
+    reads_panicked: AtomicBool,
     /// Set for the next read to fail, and no other.
     failing_once: AtomicBool,
     /// How long each read takes, when reads are to be slow.
@@ -95,6 +98,10 @@ struct Store {
     gated: AtomicUsize,
     /// Whether the next write of a file of a merge's panics.
     merged_panics: AtomicBool,
+    /// The prefix of one tenant every write of whose segments panics, and
+    /// of one every read of whose files does.
+    panicking_flushes: std::sync::Mutex<Option<&'static str>>,
+    panicking_reads: std::sync::Mutex<Option<&'static str>>,
     /// How many writes of a segment were asked for, right or wrong: as a
     /// flush comes to them once its vectors are up.
     segments_written: AtomicUsize,
@@ -130,6 +137,7 @@ impl Store {
         }
         if key.ends_with(".segment") {
             self.segments_written.fetch_add(1, Ordering::SeqCst);
+            panics_for(&self.panicking_flushes, key);
         }
         if key.ends_with(".log") {
             self.logs_written.fetch_add(1, Ordering::SeqCst);
@@ -221,6 +229,7 @@ impl Blobs for Store {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        panics_for(&self.panicking_reads, key);
         let under = *self.slow_under.lock().unwrap();
         if let Some((prefix, delay)) = under {
             if key.starts_with(prefix) {
@@ -230,6 +239,9 @@ impl Blobs for Store {
         if key.ends_with(".segment") && self.segments_stuck.load(Ordering::SeqCst) {
             self.segments_waited_for.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        }
+        if self.reads_panicked.load(Ordering::SeqCst) {
+            return Err(StorageError::Panicked(format!("{key} panicked")));
         }
         let once = self.failing_once.swap(false, Ordering::SeqCst);
         if self.unreadable.load(Ordering::SeqCst) || once {
@@ -242,6 +254,7 @@ impl Blobs for Store {
     }
     async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
         self.listings.fetch_add(1, Ordering::SeqCst);
+        panics_for(&self.panicking_reads, prefix);
         if self.unreadable.load(Ordering::SeqCst) {
             return Err(StorageError::Blob {
                 key: prefix.into(),
@@ -266,6 +279,16 @@ impl Blobs for Store {
         self.forgotten.lock().unwrap().push(prefix.to_string());
         Ok(())
     }
+}
+
+/// Panic if `key` is under the prefix `poisoned` names.
+fn panics_for(poisoned: &std::sync::Mutex<Option<&'static str>>, key: &str) {
+    // Let go of before the panic, which would poison it.
+    let prefix = *poisoned.lock().unwrap();
+    assert!(
+        !prefix.is_some_and(|prefix| key.starts_with(prefix)),
+        "{key} panics, as a test asks"
+    );
 }
 
 /// What nodes of one cluster share.
@@ -299,6 +322,9 @@ impl Cluster {
                 gate: tokio::sync::Semaphore::new(0),
                 gated: AtomicUsize::new(0),
                 merged_panics: AtomicBool::new(false),
+                panicking_flushes: std::sync::Mutex::default(),
+                panicking_reads: std::sync::Mutex::default(),
+                reads_panicked: AtomicBool::new(false),
                 segments_written: AtomicUsize::new(0),
                 logs_written: AtomicUsize::new(0),
                 failing_once_landed: AtomicBool::new(false),
@@ -1844,6 +1870,486 @@ async fn a_tenant_whose_merge_panicked_is_given_up() {
     assert_eq!(node.tenants_given_up(), 1, "given up with nothing to show");
     let opened = node.tenant(&acme).await.unwrap();
     assert_eq!(opened.read(count), 40, "its rows were lost");
+}
+
+/// `work`, failed rather than left to hang.
+async fn timely<T>(what: &str, work: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), work)
+        .await
+        .unwrap_or_else(|_| panic!("{what} never ended"))
+}
+
+/// A node that flushes at ten rows, and takes writes however far behind
+/// its flushes are.
+fn node_taking_a_backlog(cluster: &Cluster) -> Node {
+    cluster.node_from(Settings {
+        flush_rows: 10,
+        backlog_rows: Some(100_000),
+        ..cluster.settings()
+    })
+}
+
+/// `rows` written to `name`, opened first if it has to be.
+async fn written(node: &Node, name: &TenantId, rows: Vec<Mutation>) -> Result<Receipt, NodeError> {
+    let opened = timely("an open", node.tenant(name)).await?;
+    timely("a write", opened.write(rows)).await
+}
+
+/// `name` created, with the collection notes are written to.
+async fn created_with_notes(node: &Node, name: &TenantId) {
+    node.create_tenant(name).await.unwrap();
+    written(node, name, vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+}
+
+/// How the task that opened `name` ended: a panic of the open is its
+/// caller's.
+async fn opened_on_a_task(
+    node: &Node,
+    name: &TenantId,
+) -> Result<Result<(), NodeError>, tokio::task::JoinError> {
+    let (node, name) = (node.clone(), name.clone());
+    let opening = tokio::spawn(async move { node.tenant(&name).await.map(drop) });
+    timely("an open on a task", opening).await
+}
+
+fn holds_every_row(opened: &Tenant, rows: &[u64]) {
+    let missing: Vec<u64> = opened.read(|state| {
+        rows.iter()
+            .copied()
+            .filter(|n| state.get(&notes(), id(*n)).is_none())
+            .collect()
+    });
+    assert!(missing.is_empty(), "acknowledged rows lost: {missing:?}");
+}
+
+/// A tenant whose every flush panics is not opened again for every write:
+/// each open replays what it holds only to give it up. Another tenant is
+/// served all along, and once the panics stop nothing acknowledged is lost.
+#[tokio::test(start_paused = true)]
+async fn a_tenant_whose_flush_panics_every_time_is_not_reopened_for_every_write() {
+    let cluster = Cluster::new();
+    let node = node_taking_a_backlog(&cluster);
+    let (acme, zeta) = (tenant("acme"), tenant("zeta"));
+    created_with_notes(&node, &acme).await;
+    created_with_notes(&node, &zeta).await;
+    let before = node.leases().acquired;
+    *cluster.store.panicking_flushes.lock().unwrap() = Some("acme/");
+    written(&node, &acme, ten_notes(100)).await.unwrap();
+    let mut acknowledged: Vec<u64> = (100..110).collect();
+
+    for n in 0..60 {
+        let wrote = written(&node, &acme, vec![note(n, "owl", None)]).await;
+        acknowledged.extend(wrote.is_ok().then_some(n));
+        written(&node, &zeta, vec![note(n, "hen", None)])
+            .await
+            .expect("another tenant is served");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    assert!(node.tenants_given_up() > 0, "no flush panicked");
+    let taken = node.leases().acquired - before;
+    assert!(taken <= 6, "{taken} leases taken in a minute");
+    *cluster.store.panicking_flushes.lock().unwrap() = None;
+    tokio::time::sleep(Duration::from_secs(5 * 60 + 1)).await;
+    let opened = timely("the last open", node.tenant(&acme)).await.unwrap();
+    holds_every_row(&opened, &acknowledged);
+}
+
+/// Nor is a tenant whose every open panics.
+#[tokio::test(start_paused = true)]
+async fn a_tenant_whose_open_panics_every_time_is_not_opened_for_every_request() {
+    let cluster = Cluster::new();
+    let first = cluster.node();
+    let (acme, zeta) = (tenant("acme"), tenant("zeta"));
+    created_with_notes(&first, &acme).await;
+    written(&first, &acme, ten_notes(0)).await.unwrap();
+    timely("the first node's shutdown", first.shutdown()).await;
+    let node = node_taking_a_backlog(&cluster);
+    created_with_notes(&node, &zeta).await;
+    let before = node.leases().acquired;
+    *cluster.store.panicking_reads.lock().unwrap() = Some("acme/");
+
+    for n in 0..60 {
+        let ended = opened_on_a_task(&node, &acme).await;
+        if n == 0 {
+            assert!(
+                ended.is_err_and(|ended| ended.is_panic()),
+                "the open did not panic"
+            );
+        }
+        written(&node, &zeta, vec![note(n, "hen", None)])
+            .await
+            .expect("another tenant is served");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    let taken = node.leases().acquired - before;
+    assert!(taken <= 6, "{taken} leases taken in a minute");
+    *cluster.store.panicking_reads.lock().unwrap() = None;
+    tokio::time::sleep(Duration::from_secs(5 * 60 + 1)).await;
+    let opened = timely("the last open", node.tenant(&acme)).await.unwrap();
+    holds_every_row(&opened, &(0..10).collect::<Vec<_>>());
+}
+
+/// One flush that panicked keeps nothing waiting.
+#[tokio::test(start_paused = true)]
+async fn a_tenant_whose_flush_panicked_once_is_opened_again_at_once() {
+    let cluster = Cluster::new();
+    let node = node_taking_a_backlog(&cluster);
+    let acme = tenant("acme");
+    created_with_notes(&node, &acme).await;
+    let held = timely("the open", node.tenant(&acme)).await.unwrap();
+    cluster.store.fault(Some(("segment", Fault::Panics)));
+    written(&node, &acme, ten_notes(0)).await.unwrap();
+    until("the panic", || node.tenants_given_up() == 1).await;
+
+    let asked = tokio::time::Instant::now();
+    let opened = timely("the open after", node.tenant(&acme)).await.unwrap();
+
+    assert!(!Arc::ptr_eq(&held, &opened), "the tenant was not given up");
+    assert!(asked.elapsed() < Duration::from_secs(1), "made to wait");
+    holds_every_row(&opened, &(0..10).collect::<Vec<_>>());
+}
+
+/// Nor does one open that panicked.
+#[tokio::test(start_paused = true)]
+async fn a_tenant_whose_open_panicked_once_is_opened_again_at_once() {
+    let cluster = Cluster::new();
+    let first = cluster.node();
+    let acme = tenant("acme");
+    created_with_notes(&first, &acme).await;
+    written(&first, &acme, ten_notes(0)).await.unwrap();
+    timely("the first node's shutdown", first.shutdown()).await;
+    let node = node_taking_a_backlog(&cluster);
+    *cluster.store.panicking_reads.lock().unwrap() = Some("acme/");
+    let ended = opened_on_a_task(&node, &acme).await;
+    assert!(
+        ended.is_err_and(|ended| ended.is_panic()),
+        "the open did not panic"
+    );
+    *cluster.store.panicking_reads.lock().unwrap() = None;
+
+    let asked = tokio::time::Instant::now();
+    let opened = timely("the open after", node.tenant(&acme)).await.unwrap();
+
+    assert!(asked.elapsed() < Duration::from_secs(1), "made to wait");
+    holds_every_row(&opened, &(0..10).collect::<Vec<_>>());
+}
+
+/// While a tenant waits to be opened again, its reads are still answered,
+/// by a copy of it.
+#[tokio::test(start_paused = true)]
+async fn a_tenant_waiting_to_be_opened_again_is_still_read_from_a_copy() {
+    let cluster = Cluster::new();
+    let node = node_taking_a_backlog(&cluster);
+    let acme = tenant("acme");
+    created_with_notes(&node, &acme).await;
+    *cluster.store.panicking_flushes.lock().unwrap() = Some("acme/");
+    written(&node, &acme, ten_notes(0)).await.unwrap();
+    until("the first panic", || node.tenants_given_up() == 1).await;
+    let receipt = written(&node, &acme, ten_notes(10)).await.unwrap();
+    until("the second panic", || node.tenants_given_up() == 2).await;
+    let opening_a_copy = node.reader(&acme, Freshness::Eventual);
+    let copy = timely("the first read", opening_a_copy)
+        .await
+        .expect("a copy answers");
+    assert!(copy.follows(), "not answered by a copy");
+    let before = node.leases().acquired;
+    let refused = timely("the refused open", node.tenant(&acme)).await;
+    assert!(
+        refused.is_err(),
+        "opened again at once after a second panic"
+    );
+    assert_eq!(node.leases().acquired, before, "a lease was taken");
+
+    for fresh in [Freshness::Eventual, after(&receipt), Freshness::Strong] {
+        let reader = timely("a read", node.reader(&acme, fresh))
+            .await
+            .expect("a copy answers");
+        assert!(reader.follows(), "{fresh:?} was not answered by a copy");
+        assert_eq!(reader.read(count), 20, "{fresh:?}");
+    }
+    assert_eq!(node.copies(), 1);
+}
+
+/// Open `name` on `node`, for the opening's task to end by panic.
+async fn open_panics(node: &Node, name: &TenantId) {
+    node.hold_openings(OpeningHeld::Dies);
+    let ended = opened_on_a_task(node, name).await;
+    node.hold_openings(OpeningHeld::Not);
+    assert!(
+        ended.is_err_and(|ended| ended.is_panic()),
+        "no opening was begun to panic"
+    );
+}
+
+/// What is left of the wait `name` is refused for.
+async fn refused_for(node: &Node, name: &TenantId) -> Duration {
+    match timely("a refused open", node.tenant(name)).await {
+        Err(NodeError::WaitingToReopen { wait, .. }) => wait,
+        other => panic!("not made to wait: {:?}", other.map(drop)),
+    }
+}
+
+/// Have openings of `name` on `node` panic until it waits the longest any
+/// tenant does.
+async fn waiting_the_longest(node: &Node, name: &TenantId) {
+    for before in [0, 0, 5, 10, 20, 40, 80, 160] {
+        tokio::time::sleep(Duration::from_secs(before) + Duration::from_millis(10)).await;
+        open_panics(node, name).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_doubles_with_each_panic_up_to_five_minutes() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let margin = Duration::from_millis(10);
+    open_panics(&node, &acme).await;
+
+    for wait in [5, 10, 20, 40, 80, 160, 300, 300].map(Duration::from_secs) {
+        open_panics(&node, &acme).await;
+        tokio::time::sleep(wait - margin).await;
+        let left = refused_for(&node, &acme).await;
+        assert!(left <= margin, "{left:?} left of a wait of {wait:?}");
+        tokio::time::sleep(margin * 2).await;
+    }
+
+    timely("the open after", node.tenant(&acme)).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tenant_s_panics_are_forgotten_half_an_hour_after_the_last() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let (half_an_hour, second) = (Duration::from_secs(30 * 60), Duration::from_secs(1));
+    open_panics(&node, &acme).await;
+    open_panics(&node, &acme).await;
+
+    tokio::time::sleep(half_an_hour - second).await;
+    open_panics(&node, &acme).await;
+    let left = refused_for(&node, &acme).await;
+    assert!(
+        left > Duration::from_secs(9),
+        "{left:?}: not counted as a third"
+    );
+
+    tokio::time::sleep(half_an_hour + second).await;
+    open_panics(&node, &acme).await;
+    timely("the open after a first panic", node.tenant(&acme))
+        .await
+        .expect("counted as more than a first");
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RestoreBy {
+    Point,
+    Backup,
+    Shipped,
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_kind_of_restore_is_made_while_a_tenant_waits_and_ends_its_wait() {
+    for by in [RestoreBy::Point, RestoreBy::Backup, RestoreBy::Shipped] {
+        let (cluster, first, backup) = shipping_cluster();
+        let acme = tenant("acme");
+        created_with_notes(&first, &acme).await;
+        let receipt = written(&first, &acme, vec![note(1, "fox", None)])
+            .await
+            .unwrap();
+        let kept = first.back_up(&acme).await.unwrap();
+        shipped_through(&cluster, &first, &backup, &acme).await;
+        timely("the first node's shutdown", first.shutdown()).await;
+        let node = cluster.node_from(Settings {
+            backups: Some(backup),
+            backups_scheduled: false,
+            restore_window: Duration::from_secs(24 * 60 * 60),
+            ..cluster.settings()
+        });
+        waiting_the_longest(&node, &acme).await;
+        refused_for(&node, &acme).await;
+
+        let request = RequestId::generate();
+        let restored = match by {
+            RestoreBy::Point => {
+                let point = Point::Position(receipt.position);
+                node.restore(&acme, point, request).await.map(drop)
+            }
+            RestoreBy::Backup => node.restore_backup(&acme, kept.id, request).await.map(drop),
+            RestoreBy::Shipped => node
+                .restore_shipped(&acme, ShippedPoint::Latest, request)
+                .await
+                .map(drop),
+        };
+
+        restored.unwrap_or_else(|error| panic!("{by:?}: {error}"));
+        // Opened again for the write: only a count cleared lets it be.
+        timely("the open", node.tenant(&acme))
+            .await
+            .unwrap()
+            .lose_hold();
+        written(&node, &acme, vec![note(2, "hen", None)])
+            .await
+            .unwrap_or_else(|error| panic!("{by:?}: {error}"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_node_sends_a_write_on_to_the_node_that_took_the_tenant() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let settings = cluster.settings();
+    let taker = settings.node.clone();
+    let other = cluster.node_from(settings);
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    open_panics(&node, &acme).await;
+    open_panics(&node, &acme).await;
+    timely("the other node's open", other.tenant(&acme))
+        .await
+        .unwrap();
+
+    let sent_on = timely("the open here", node.tenant(&acme)).await.map(drop);
+
+    assert!(
+        matches!(&sent_on, Err(NodeError::Elsewhere { holder, .. }) if *holder == taker),
+        "{sent_on:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_that_fails_with_an_error_never_makes_a_tenant_wait() {
+    let cluster = Cluster::new();
+    let first = cluster.node();
+    let acme = tenant("acme");
+    created_with_notes(&first, &acme).await;
+    written(&first, &acme, ten_notes(0)).await.unwrap();
+    timely("the first node's shutdown", first.shutdown()).await;
+    let node = cluster.node();
+    cluster.store.unreadable.store(true, Ordering::SeqCst);
+
+    for _ in 0..4 {
+        let failed = timely("a failing open", node.tenant(&acme)).await.map(drop);
+        assert!(
+            matches!(&failed, Err(error) if !matches!(error, NodeError::WaitingToReopen { .. })),
+            "{failed:?}"
+        );
+    }
+
+    cluster.store.unreadable.store(false, Ordering::SeqCst);
+    timely("the open after", node.tenant(&acme)).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_given_a_panic_as_an_error_counts_it_once() {
+    let cluster = Cluster::new();
+    let first = cluster.node();
+    let acme = tenant("acme");
+    created_with_notes(&first, &acme).await;
+    written(&first, &acme, ten_notes(0)).await.unwrap();
+    timely("the first node's shutdown", first.shutdown()).await;
+    let node = cluster.node();
+    cluster.store.reads_panicked.store(true, Ordering::SeqCst);
+
+    // Counted twice an opening, the second would be refused.
+    for _ in 0..2 {
+        let failed = timely("a failing open", node.tenant(&acme)).await.map(drop);
+        assert!(
+            matches!(&failed, Err(NodeError::Storage(StorageError::Panicked(_)))),
+            "{failed:?}"
+        );
+    }
+
+    let left = refused_for(&node, &acme).await;
+    assert!(left <= Duration::from_secs(5), "{left:?}");
+    cluster.store.reads_panicked.store(false, Ordering::SeqCst);
+    tokio::time::sleep(left + Duration::from_millis(10)).await;
+    let opened = timely("the open after", node.tenant(&acme)).await.unwrap();
+    holds_every_row(&opened, &(0..10).collect::<Vec<_>>());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_tenant_s_panics_are_forgotten() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    open_panics(&node, &acme).await;
+    open_panics(&node, &acme).await;
+    assert_eq!(node.tenants_waiting_to_reopen(), 1);
+
+    assert!(node.drop_tenant(&acme).await.unwrap());
+
+    assert_eq!(node.tenants_waiting_to_reopen(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tenant_opening_or_open_is_never_refused_for_its_earlier_panics() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    waiting_the_longest(&node, &acme).await;
+    refused_for(&node, &acme).await;
+
+    // Only a restore begins an opening meanwhile, and one to a point there
+    // is not leaves the tenant open and its count standing.
+    node.hold_openings(OpeningHeld::Waiting);
+    let restoring = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        let never = Point::At(Utc.with_ymd_and_hms(2200, 1, 1, 0, 0, 0).unwrap());
+        async move { node.restore(&acme, never, RequestId::generate()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let asking = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        async move { node.tenant(&acme).await.map(drop) }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(!asking.is_finished(), "not left waiting for the opening");
+    node.hold_openings(OpeningHeld::Not);
+
+    let asked = timely("the request of an opening tenant", asking).await;
+    asked.unwrap().unwrap();
+    let restored = timely("the restore", restoring).await.unwrap();
+    assert!(
+        matches!(restored, Err(NodeError::NoRestorePoint(_))),
+        "{restored:?}"
+    );
+    assert_eq!(node.tenants_waiting_to_reopen(), 1);
+    timely("the request of an open tenant", node.tenant(&acme))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn restarting_shipping_waits_as_any_request_does() {
+    let (cluster, _, backup) = shipping_cluster();
+    let node = cluster.node_from(Settings {
+        shipping: true,
+        backups: Some(backup),
+        backups_scheduled: false,
+        ..cluster.settings()
+    });
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    waiting_the_longest(&node, &acme).await;
+    let before = node.leases().acquired;
+
+    let restart = node.restart_shipping(&acme, RequestId::generate());
+    let refused = timely("a restart of shipping", restart).await;
+
+    assert!(
+        matches!(refused, Err(NodeError::WaitingToReopen { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(node.leases().acquired, before, "a lease was taken");
 }
 
 /// A flush that lands during a lapse asks for a round, and a round is no more
