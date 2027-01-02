@@ -10,9 +10,12 @@ use std::path::{Path, PathBuf};
 
 use common::*;
 use object_store::local::LocalFileSystem;
+use serde::{Serialize, Serializer};
 use vellev_core::AccessRule;
+use vellev_core::Object;
 use vellev_core::RequestId;
-use vellev_storage::format::{SegmentIndex, FORMAT_VERSION};
+use vellev_index::clustered::ClusteredIndex;
+use vellev_storage::format::{Op, SegmentIndex, FORMAT_VERSION};
 use vellev_storage::{Batch, Embedded, Keywords, Merging, Query};
 
 const ROWS: u32 = 4_100;
@@ -530,4 +533,159 @@ fn a_released_index_file_is_rekeyed_whole() {
         format::rekeyed_index(&key, &frame, &other.unwrap().key, &to),
         Err(StorageError::Corrupt { .. })
     ));
+}
+
+/// `value` framed by building its body whole and copying it after the
+/// header, made here apart from the code that frames it.
+fn as_two_copies<T: Serialize>(kind: Kind, version: u16, value: &T) -> Vec<u8> {
+    let body = rmp_serde::to_vec_named(value).unwrap();
+    let mut frame = b"VLLV".to_vec();
+    frame.push(kind as u8);
+    frame.extend_from_slice(&version.to_le_bytes());
+    frame.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    let mut sum = crc32fast::Hasher::new();
+    sum.update(&frame[4..]);
+    sum.update(&body);
+    frame.extend_from_slice(&sum.finalize().to_le_bytes());
+    frame.extend_from_slice(&body);
+    frame
+}
+
+fn framed_as_two_copies_are<T: Serialize>(kind: Kind, value: &T, what: &str) {
+    for format in 1..=FORMAT_VERSION {
+        let frame = format::encode_as(kind, format, value).unwrap();
+        assert!(
+            frame == as_two_copies(kind, format, value),
+            "{what} is framed otherwise at format {format}"
+        );
+    }
+}
+
+/// Every log, checkpoint, segment and index of every released format, and
+/// a large log and an index the fixtures have none like, is framed to the
+/// byte as its body built whole and copied after the header is.
+#[test]
+fn every_kind_of_file_is_framed_to_the_byte_as_two_copies_framed_it() {
+    for format in 1..=FORMAT_VERSION {
+        for kind in ["log", "manifest", "segment", "index"] {
+            let directory = fixtures(format).join("tenant-a/0").join(kind);
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let key = path.to_string_lossy();
+                let frame = std::fs::read(&path).unwrap();
+                match kind {
+                    "log" => framed_as_two_copies_are(
+                        Kind::Log,
+                        &format::decode::<LogSegment>(&key, Kind::Log, &frame).unwrap(),
+                        &key,
+                    ),
+                    "manifest" => framed_as_two_copies_are(
+                        Kind::Manifest,
+                        &format::decode::<Manifest>(&key, Kind::Manifest, &frame).unwrap(),
+                        &key,
+                    ),
+                    "segment" => framed_as_two_copies_are(
+                        Kind::Segment,
+                        &format::decode::<SegmentFile>(&key, Kind::Segment, &frame).unwrap(),
+                        &key,
+                    ),
+                    _ => framed_as_two_copies_are(
+                        Kind::Index,
+                        &format::decode::<SegmentIndex>(&key, Kind::Index, &frame).unwrap(),
+                        &key,
+                    ),
+                }
+            }
+        }
+    }
+    let rows: Vec<Vec<f32>> = (0..3_000)
+        .map(|n| {
+            (0..64)
+                .map(|at| ((n * 31 + at * 17) % 97) as f32 / 97.0 - 0.5)
+                .collect()
+        })
+        .collect();
+    let log = LogSegment {
+        position: LogPosition(7),
+        prev: Some("a head".into()),
+        ops: (0u32..)
+            .zip(&rows)
+            .map(|(n, vector)| Op::Upsert {
+                collection: CollectionId(1),
+                object: Object {
+                    id: object(n),
+                    properties: Default::default(),
+                    vector: Some(vector.clone()),
+                },
+            })
+            .chain([
+                Op::Delete {
+                    collection: CollectionId(1),
+                    id: object(1),
+                },
+                Op::DropCollection {
+                    collection: CollectionId(1),
+                },
+            ])
+            .collect(),
+        answered: vec![],
+    };
+    framed_as_two_copies_are(Kind::Log, &log, "a large log");
+    let of: Vec<(u32, &[f32])> = (0u32..).zip(rows.iter().map(Vec::as_slice)).collect();
+    let index = SegmentIndex {
+        segment: "a segment".into(),
+        vectors: vec![(
+            CollectionId(1),
+            Arc::new(ClusteredIndex::build(Distance::Cosine, &of).unwrap()),
+        )],
+    };
+    framed_as_two_copies_are(Kind::Index, &index, "a clustered index");
+}
+
+/// Serializes as a string of one length the first time and of another
+/// after.
+struct Changes {
+    lengths: [usize; 2],
+    asked: AtomicUsize,
+}
+
+impl Serialize for Changes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let asked = self.asked.fetch_add(1, Ordering::SeqCst).min(1);
+        serializer.serialize_str(&"a".repeat(self.lengths[asked]))
+    }
+}
+
+/// Every released index, read and encoded again, is the file it was.
+#[test]
+fn a_released_index_is_encoded_to_its_own_bytes() {
+    for format in 1..=FORMAT_VERSION {
+        let directory = fixtures(format).join("tenant-a/0/index");
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let key = path.to_string_lossy();
+            let frame = std::fs::read(&path).unwrap();
+            let index = format::decode::<SegmentIndex>(&key, Kind::Index, &frame).unwrap();
+            let version = u16::from_le_bytes([frame[5], frame[6]]);
+            let again = format::encode_as(Kind::Index, version, &index).unwrap();
+            assert!(again == frame, "{key}");
+        }
+    }
+}
+
+/// A value whose length is not the one counted is refused: a frame saying
+/// another length than its body's would read as corrupt to every node.
+#[test]
+fn a_value_written_otherwise_than_it_was_counted_is_refused() {
+    for lengths in [[3, 900], [900, 3]] {
+        let value = Changes {
+            lengths,
+            asked: AtomicUsize::new(0),
+        };
+        let framed = format::encode_as(Kind::Index, FORMAT_VERSION, &value);
+        assert!(
+            matches!(framed, Err(StorageError::Encode(_))),
+            "{lengths:?}: {framed:?}"
+        );
+    }
 }

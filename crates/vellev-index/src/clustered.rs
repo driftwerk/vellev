@@ -20,7 +20,9 @@ use std::fmt;
 
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
+use serde_bytes::ByteBuf;
 use vellev_core::Distance;
 
 use crate::curve::{Curve, Source};
@@ -163,8 +165,8 @@ impl fmt::Debug for ClusteredIndex {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "ClusterWire", into = "ClusterWire")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "ClusterWire")]
 struct Cluster {
     rows: Vec<u32>,
     /// The rows' codes, laid out in blocks for the scan.
@@ -351,15 +353,20 @@ struct ClusterWire {
     alongs: Vec<f32>,
 }
 
-impl From<Cluster> for ClusterWire {
-    fn from(cluster: Cluster) -> Self {
-        Self {
-            codes: cluster.blocks.codes(),
-            rows: cluster.rows,
-            norms: cluster.factors.iter().map(|f| f.norm).collect(),
-            aligns: cluster.factors.iter().map(|f| f.align).collect(),
-            alongs: cluster.factors.iter().map(|f| f.along).collect(),
-        }
+/// A cluster as [`ClusterWire`] reads it, each column made into its bytes
+/// from where it is held and dropped before the next, so that no more than
+/// one column is held beside what is written.
+impl Serialize for Cluster {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let factors =
+            |of: fn(&Factor) -> f32| ByteBuf::from(le::bytes(self.factors.iter().map(of)));
+        let mut wire = serializer.serialize_struct("ClusterWire", 5)?;
+        wire.serialize_field("rows", &ByteBuf::from(le::bytes(self.rows.iter().copied())))?;
+        wire.serialize_field("codes", &ByteBuf::from(self.blocks.code_bytes()))?;
+        wire.serialize_field("norms", &factors(|f| f.norm))?;
+        wire.serialize_field("aligns", &factors(|f| f.align))?;
+        wire.serialize_field("alongs", &factors(|f| f.along))?;
+        wire.end()
     }
 }
 
@@ -1832,13 +1839,17 @@ mod le {
     }
     word!(u32, u64, f32);
 
+    pub fn bytes<T: Word>(words: impl ExactSizeIterator<Item = T>) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(words.len() * T::SIZE);
+        words.for_each(|word| word.to_le(&mut bytes));
+        bytes
+    }
+
     pub fn serialize<T: Word + Copy, S: Serializer>(
         words: &[T],
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let mut bytes = Vec::with_capacity(words.len() * T::SIZE);
-        words.iter().for_each(|word| word.to_le(&mut bytes));
-        serde_bytes::serialize(&bytes, serializer)
+        serde_bytes::serialize(&bytes(words.iter().copied()), serializer)
     }
 
     pub fn deserialize<'de, T: Word, D: Deserializer<'de>>(
@@ -2669,6 +2680,62 @@ mod tests {
     use super::*;
     use crate::vector::distance;
     use vellev_core::SQUARED_LENGTH_UNDER;
+
+    impl From<Cluster> for ClusterWire {
+        fn from(cluster: Cluster) -> Self {
+            Self {
+                codes: cluster.blocks.codes(),
+                rows: cluster.rows,
+                norms: cluster.factors.iter().map(|f| f.norm).collect(),
+                aligns: cluster.factors.iter().map(|f| f.align).collect(),
+                alongs: cluster.factors.iter().map(|f| f.along).collect(),
+            }
+        }
+    }
+
+    /// A cluster is written to the byte as the [`ClusterWire`] made of it:
+    /// of no rows, one, part of a block, several blocks, and every row of an
+    /// index whose rows are all one vector.
+    #[test]
+    fn a_cluster_is_written_as_its_wire_form_is() {
+        let made = |rows: usize, words: usize| Cluster {
+            rows: (0..rows as u32).map(|row| row * 3).collect(),
+            blocks: Blocks::new(
+                &(0..rows * words)
+                    .map(|at| (at as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                    .collect::<Vec<_>>(),
+                words,
+            ),
+            factors: (0..rows)
+                .map(|row| match row % 5 {
+                    4 => Factor::UNMEASURED,
+                    _ => Factor {
+                        norm: row as f32,
+                        align: 1.0 / (row + 1) as f32,
+                        along: -(row as f32) / 7.0,
+                    },
+                })
+                .collect(),
+        };
+        let one = vec![0.25f32; 64];
+        let of: Vec<(u32, &[f32])> = (0..500).map(|row| (row, one.as_slice())).collect();
+        let skewed = ClusteredIndex::build(Distance::Cosine, &of).unwrap();
+        assert!(skewed
+            .clusters
+            .iter()
+            .any(|cluster| cluster.rows.len() == 500));
+        let sizes = [0, 1, BLOCK - 1, BLOCK, 3 * BLOCK + 5];
+        for cluster in sizes
+            .into_iter()
+            .flat_map(|rows| [made(rows, 1), made(rows, 12)])
+            .chain(skewed.clusters)
+        {
+            let written = rmp_serde::to_vec_named(&cluster).unwrap();
+            let rows = cluster.rows.len();
+            let wire = rmp_serde::to_vec_named(&ClusterWire::from(cluster)).unwrap();
+            assert!(written == wire, "a cluster of {rows} rows");
+        }
+    }
 
     struct Noise(u64);
 

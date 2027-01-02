@@ -868,8 +868,8 @@ async fn a_merge_gathered_on_disk_reckons_what_it_holds_within_thirty_percent() 
 
 /// M8-R17: a clustered index's file, encoded as a merge encodes it once its
 /// build is done, holds at its peak what the merge reckons it to, within
-/// thirty percent: the body as it grows and the frame it is copied into,
-/// at files that fall at different points of the body's doubling.
+/// thirty percent: its frame, at files of several sizes and widths, the
+/// column held beside it being reckoned apart.
 ///
 /// As the rules above: run optimised, in CI's Test job.
 #[tokio::test(flavor = "current_thread")]
@@ -932,10 +932,127 @@ const SPILLED_BUILDS: [Shape; 4] = [
 /// last piece, where each row starts.
 const SPILL_SAVES_AT_LEAST: f64 = 0.9;
 
-/// M8-R2. A merge gathered on disk holds, at its peak on the heap, less than
-/// the same merge gathered in memory by at least 0.9 of its vectors' bytes,
-/// by the counting allocator: whatever stage sets the peak, its vectors
-/// are held at none of them.
+/// How many stages of a merge can be kept.
+const MOST_STAGES: usize = 4_096;
+
+/// A stage's end, as [`weigh_stage`] heard it: the mark it ends at, and the
+/// most held since the one before.
+#[derive(Debug, Clone, Copy)]
+struct Stage {
+    name: &'static str,
+    ended: bool,
+    held: usize,
+}
+
+/// The stages heard of while [`Listening`], in room made beforehand, so that
+/// keeping them adds nothing to what is held.
+struct Stages {
+    at: [Stage; MOST_STAGES],
+    count: usize,
+}
+
+static STAGES: std::sync::Mutex<Stages> = std::sync::Mutex::new(Stages {
+    at: [Stage {
+        name: "",
+        ended: false,
+        held: 0,
+    }; MOST_STAGES],
+    count: 0,
+});
+
+fn weigh_stage(merge: Option<u64>, name: &'static str, ended: bool) {
+    if merge.is_none() {
+        return;
+    }
+    let mut stages = STAGES.lock().unwrap();
+    let (at, held) = (stages.count, COUNTING.peak());
+    if let Some(stage) = stages.at.get_mut(at) {
+        *stage = Stage { name, ended, held };
+    }
+    stages.count += 1;
+    COUNTING.reset_peak();
+}
+
+/// Each merge's stages are weighed while this lasts: the hook is the whole
+/// process's, and is turned off however this ends.
+struct Listening;
+
+impl Listening {
+    fn begin() -> Self {
+        STAGES.lock().unwrap().count = 0;
+        vellev_storage::tell_stages(Some(weigh_stage));
+        Self
+    }
+
+    /// The stages heard of, each with what it held past `before`.
+    fn heard(&self, before: usize) -> Vec<Stage> {
+        let stages = STAGES.lock().unwrap();
+        assert!(stages.count <= MOST_STAGES, "{} stages", stages.count);
+        stages.at[..stages.count]
+            .iter()
+            .map(|stage| Stage {
+                held: stage.held.saturating_sub(before),
+                ..*stage
+            })
+            .collect()
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        vellev_storage::tell_stages(None);
+    }
+}
+
+/// A merge of `shape`, weighed whole and stage by stage, from its gather's
+/// end to its load's, and what of a file its store holds as it goes up.
+async fn merge_staged(shape: Shape, gathered: Gathered) -> (Measured, Vec<Stage>, Option<usize>) {
+    let ready = ready_to_merge(shape, AT_ONCE, gathered).await;
+    let going_up = ready
+        ._kept
+        .3
+        .blobs
+        .spills()
+        .map(|spills| spills.held_going_up());
+    let (writer, builds) = (&ready.writer, &ready.builds);
+    count_settled().await;
+    let listening = Listening::begin();
+    COUNTING.reset_peak();
+    let before = COUNTING.now();
+    let merged = within(MERGED_WITHIN, "the merge ended", writer.merge()).await;
+    let last = COUNTING.peak() - before;
+    merged.unwrap().expect("the segments merge");
+    let mut stages = listening.heard(before);
+    let measured = Measured {
+        peak: stages
+            .iter()
+            .map(|stage| stage.held)
+            .max()
+            .unwrap_or(0)
+            .max(last),
+        reckoned: builds.last_reckoned(),
+        planned: builds.last_planned(),
+        tokenized_at_once: writer.last_tokenized_at_once(),
+        spilled: writer.last_spilled(),
+    };
+    let gathered_by = stages
+        .iter()
+        .rposition(|stage| stage.name == "gathering" && stage.ended)
+        .expect("the merge gathered");
+    let loaded_by = stages
+        .iter()
+        .position(|stage| stage.name == "load" && stage.ended)
+        .expect("the merge loaded");
+    stages.truncate(loaded_by + 1);
+    stages.drain(..=gathered_by);
+    (measured, stages, going_up)
+}
+
+/// M8-R2. A merge gathered on disk holds less on the heap than the same merge
+/// gathered in memory by at least 0.9 of its vectors' bytes, by the counting
+/// allocator, at every stage from its gather's end to its load's, and less
+/// over the whole of it. As its vectors' file goes up the store holds parts
+/// of it, which are given back at that stage alone.
 ///
 /// As the reckoning's rule: run optimised, in CI's Test job.
 #[tokio::test(flavor = "current_thread")]
@@ -944,31 +1061,66 @@ async fn a_merge_gathered_on_disk_holds_none_of_its_vectors_on_the_heap() {
     let _alone = ALONE.lock().await;
     let mut measured = Vec::new();
     for shape in SPILLED_BUILDS {
-        let in_memory = merge_measured(shape, AT_ONCE, Gathered::InMemory).await;
-        let on_disk = merge_measured(shape, AT_ONCE, Gathered::OnDisk).await;
+        let in_memory = merge_staged(shape, Gathered::InMemory).await;
+        let on_disk = merge_staged(shape, Gathered::OnDisk).await;
         let vectors = shape.rows * shape.dimensions * 4;
-        let saved = in_memory.peak as f64 - on_disk.peak as f64;
+        let going_up = on_disk.2.expect("the store spills");
+        assert_ne!(going_up, usize::MAX, "the store puts a file whole");
+        let going_up = going_up.min(on_disk.0.spilled);
         eprintln!(
-            "a merge of {shape:?} held {} bytes in memory and {} on disk, {:.3} of its {vectors} \
-             bytes of vectors less, {} bytes spilled",
-            in_memory.peak,
-            on_disk.peak,
-            saved / vectors as f64,
-            on_disk.spilled,
+            "a merge of {shape:?} held {} bytes in memory and {} on disk, of {vectors} bytes of \
+             vectors, {} bytes spilled",
+            in_memory.0.peak, on_disk.0.peak, on_disk.0.spilled,
         );
-        measured.push((shape, in_memory, on_disk));
+        let marks = |stages: &[Stage]| -> Vec<(&str, bool)> {
+            stages
+                .iter()
+                .map(|stage| (stage.name, stage.ended))
+                .collect()
+        };
+        assert_eq!(marks(&in_memory.1), marks(&on_disk.1), "{shape:?}");
+        let saved: Vec<(Stage, Stage, f64)> = in_memory
+            .1
+            .iter()
+            .zip(&on_disk.1)
+            .map(|(&memory, &disk)| {
+                let parts = match (disk.name, disk.ended) {
+                    ("upload", true) => going_up,
+                    _ => 0,
+                };
+                let saved = memory.held as f64 + parts as f64 - disk.held as f64;
+                (memory, disk, saved / vectors as f64)
+            })
+            .collect();
+        for (memory, disk, saved) in &saved {
+            eprintln!(
+                "  to {} {}: {} in memory, {} on disk, {saved:.3} of the vectors less",
+                disk.name,
+                if disk.ended { "ended" } else { "begun" },
+                memory.held,
+                disk.held,
+            );
+        }
+        measured.push((shape, in_memory.0, on_disk.0, saved));
     }
-    for (shape, in_memory, on_disk) in measured {
+    for (shape, in_memory, on_disk, saved) in measured {
         let vectors = shape.rows * shape.dimensions * 4;
         assert_eq!(in_memory.spilled, 0, "{shape:?}");
         assert_eq!(on_disk.spilled, vectors, "{shape:?} gathered in memory");
-        let saved = in_memory.peak as f64 - on_disk.peak as f64;
         assert!(
-            saved >= SPILL_SAVES_AT_LEAST * vectors as f64,
-            "{shape:?} saved {saved} of {vectors} bytes of vectors: {} in memory, {} on disk",
-            in_memory.peak,
-            on_disk.peak
+            on_disk.peak < in_memory.peak,
+            "{shape:?}: {} on disk, {} in memory",
+            on_disk.peak,
+            in_memory.peak
         );
+        for (_, disk, saved) in saved {
+            assert!(
+                saved >= SPILL_SAVES_AT_LEAST,
+                "{shape:?} to {} (ended: {}) saved {saved:.3} of {vectors} bytes of vectors",
+                disk.name,
+                disk.ended
+            );
+        }
     }
 }
 
@@ -1002,12 +1154,11 @@ const PEAK_TOLD_TO: f64 = 0.001;
 ///
 /// What this holds of the tokens themselves differs by shape, and only Wide
 /// text's peak tells of them. At 768 dimensions, passages lose a quarter from
-/// the stage that indexes them, but encoding the segment, with its body and
-/// its frame both held, comes to as much as that stage held before, and sets
-/// the peak now, so that a build keeping a chunk's tokens on for longer
-/// stays under it unseen here: the peak of an open, which encodes nothing,
-/// is what bites on tokens at passages (see below). Wide text's tokens hold
-/// more than encoding does, and chunks must save 15% of it. The count of
+/// the stage that indexes them, and another stage may then set the peak, so
+/// that a build keeping a chunk's tokens on for longer stays under it unseen
+/// here: the peak of an open, which encodes nothing, is what bites on tokens
+/// at passages (see below). Wide text's tokens set the peak of their build,
+/// and chunks must save 15% of it. The count of
 /// rows held is what the build says: it cannot see tokens kept on after they
 /// are indexed. Each merge holds the reckoning's bounds too.
 ///
@@ -1143,9 +1294,9 @@ const MB: usize = 1_000_000;
 /// carry that arm's spread of a tenth, and leave room for tokens kept on:
 /// a chunk of passages' tokens is 42 MB, past each of these.
 const FLUSHED_AND_OPENED: [(usize, usize, Text, usize, usize); 3] = [
-    (100_000, WIDE, Text::Passage, 868 * MB, 471 * MB),
-    (200_000, WIDE, Text::Passage, 1_727 * MB, 917 * MB),
-    (CHUNKED, NARROW, Text::Wide, 385 * MB, 386 * MB),
+    (100_000, WIDE, Text::Passage, 767 * MB, 471 * MB),
+    (200_000, WIDE, Text::Passage, 1_526 * MB, 917 * MB),
+    (CHUNKED, NARROW, Text::Wide, 335 * MB, 386 * MB),
 ];
 
 /// M1-R5. A flush and an open tokenize a chunk at a time, as a merge does,
@@ -1698,4 +1849,190 @@ async fn a_repair_holds_at_its_peak_what_it_reckons() {
         peak as f64 <= reckoned as f64 * 1.3,
         "a repair reckoned {reckoned} bytes, held {peak} at its peak"
     );
+}
+
+/// The longest run of bytes anywhere in a body: what serializing it holds
+/// beside the frame, as a column or a vector is made into bytes to be
+/// written.
+struct Longest(usize);
+
+impl<'de> serde::Deserialize<'de> for Longest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Longest(0))
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Longest {
+    type Value = Longest;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("anything")
+    }
+
+    fn visit_bytes<E>(self, bytes: &[u8]) -> Result<Longest, E> {
+        Ok(Longest(bytes.len()))
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Longest, E> {
+        Ok(self)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Longest, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Longest, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Longest, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Longest, E> {
+        Ok(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Longest, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Longest, A::Error> {
+        let mut longest = 0;
+        while let Some(of) = seq.next_element::<Longest>()? {
+            longest = longest.max(of.0);
+        }
+        Ok(Longest(longest))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Longest, A::Error> {
+        let mut longest = 0;
+        while let Some((key, value)) = map.next_entry::<Longest, Longest>()? {
+            longest = longest.max(key.0).max(value.0);
+        }
+        Ok(Longest(longest))
+    }
+}
+
+/// What framing `value` holds, held to the frame once and what serializing
+/// it holds beside, with a twentieth and 64 KiB to spare: the frame's
+/// length.
+fn encoded_once<T: serde::Serialize>(what: &str, kind: Kind, value: &T) -> usize {
+    COUNTING.reset_peak();
+    let before = COUNTING.now();
+    let frame = format::encode_as(kind, format::FORMAT_VERSION, value).unwrap();
+    let held = COUNTING.peak() - before;
+    // Past the header: magic, kind, version, length and checksum.
+    let longest = rmp_serde::from_slice::<Longest>(&frame[19..]).unwrap().0;
+    let allowed = frame.len() + frame.len() / 20 + (64 << 10) + longest;
+    eprintln!(
+        "{what}: a frame of {} bytes held {held} as it was encoded, {:.2} times it",
+        frame.len(),
+        held as f64 / frame.len() as f64
+    );
+    assert!(
+        held <= allowed,
+        "{what}: a frame of {} bytes held {held} as it was encoded, over {allowed}",
+        frame.len()
+    );
+    frame.len()
+}
+
+/// A segment, a log, a checkpoint and an index file are each held once as
+/// they are framed: at sizes either side of a power of two, where a body
+/// grown by doubling holds most and least.
+///
+/// As the rules above: run optimised, in CI's Test job.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "measured optimised, in CI's Test job"]
+async fn a_file_is_held_once_as_it_is_encoded() {
+    use vellev_core::{Distance, Object};
+    use vellev_index::clustered::ClusteredIndex;
+    use vellev_storage::format::Op;
+    let _alone = ALONE.lock().await;
+    let text = |n: u32| BTreeMap::from([("body".to_string(), Value::Text(format!("{n:01000}")))]);
+    let row = |n: u32, vector: Option<Vec<f32>>, properties| Object {
+        id: ObjectId(uuid::Uuid::from_u128(u128::from(n))),
+        properties,
+        vector,
+    };
+    let either_side = |what: &str, sizes: [usize; 2]| {
+        let [under, over] = sizes;
+        assert!(
+            under < 1 << 20 && over > 1 << 20,
+            "{what}: {sizes:?} do not straddle 1 MiB"
+        );
+    };
+    let segments = [900, 1_100].map(|rows| {
+        let file = SegmentFile {
+            position: LogPosition(1),
+            rows: (0..rows)
+                .map(|n| Row {
+                    collection: CollectionId(0),
+                    object: row(n, None, text(n)),
+                })
+                .collect(),
+            tombstones: vec![],
+        };
+        encoded_once("a segment", Kind::Segment, &file)
+    });
+    either_side("segments", segments);
+    let logs = [300, 360].map(|rows| {
+        let log = LogSegment {
+            position: LogPosition(1),
+            prev: None,
+            ops: (0..rows)
+                .map(|n| Op::Upsert {
+                    collection: CollectionId(0),
+                    object: row(n, Some(vec![n as f32; WIDE]), BTreeMap::new()),
+                })
+                .collect(),
+            answered: vec![],
+        };
+        encoded_once("a log", Kind::Log, &log)
+    });
+    either_side("logs", logs);
+    let checkpoints = [1_000, 1_100].map(|logs| {
+        let manifest = Manifest {
+            position: LogPosition(1),
+            prev: None,
+            next_collection_id: 1,
+            collections: vec![],
+            left_out: vec![],
+            segments: vec![],
+            replay: (0..logs).map(|n| format!("{n:01000}")).collect(),
+            replay_after: LogPosition(0),
+            answered: vec![],
+        };
+        encoded_once("a checkpoint", Kind::Manifest, &manifest)
+    });
+    either_side("checkpoints", checkpoints);
+    for rows in [5_000, 12_000] {
+        let vectors: Vec<Vec<f32>> = (0..rows)
+            .map(|n| {
+                (0..WIDE)
+                    .map(|at| ((n * 31 + at * 17) % 97) as f32 / 97.0 - 0.5)
+                    .collect()
+            })
+            .collect();
+        let of: Vec<(u32, &[f32])> = (0u32..).zip(vectors.iter().map(Vec::as_slice)).collect();
+        let file = SegmentIndex {
+            segment: "k".into(),
+            vectors: vec![(
+                CollectionId(0),
+                Arc::new(ClusteredIndex::build(Distance::Cosine, &of).unwrap()),
+            )],
+        };
+        encoded_once("an index", Kind::Index, &file);
+    }
+    let one = Random(11).vector(WIDE);
+    let of: Vec<(u32, &[f32])> = (0..20_000).map(|n| (n, one.as_slice())).collect();
+    let file = SegmentIndex {
+        segment: "k".into(),
+        vectors: vec![(
+            CollectionId(0),
+            Arc::new(ClusteredIndex::build(Distance::Cosine, &of).unwrap()),
+        )],
+    };
+    encoded_once("an index of one cluster", Kind::Index, &file);
 }

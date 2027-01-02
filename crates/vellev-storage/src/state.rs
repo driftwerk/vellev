@@ -12,7 +12,7 @@ use vellev_index::clustered::{ClusteredIndex, Unfit};
 use vellev_index::filter::{Filter, Predicate, RowIndex, RowValues};
 use vellev_index::text::{
     dictionary_bytes, last_grown_at, table_bytes, FieldShape, TextIndex, Tokenized, Vocabulary,
-    VOCABULARY_OFF,
+    SCALES, VOCABULARY_OFF,
 };
 use vellev_index::vector::{BinaryIndex, Coded, Skipped, Ties, VectorIndex};
 
@@ -1156,10 +1156,12 @@ pub(crate) struct Reckoning {
     /// The most a store holds of a frame going up, which `part` never
     /// passes, whatever frame was gathered: none, gathered in memory.
     pub part_at_most: f64,
-    /// A clustered index's file: as it is encoded once the index is built,
-    /// held as a frame is, at [`ENCODED_AT_PEAK`] of it, and then whole as
-    /// the vectors go up.
+    /// A clustered index's file: whole from when it is encoded, once the
+    /// index is built, until the vectors have gone up.
     pub index_file: f64,
+    /// The longest column of a clustered index, were one cluster to hold all
+    /// its rows: held beside the file as it is encoded, and no longer.
+    pub index_column: f64,
     /// What the run's tombstones take, if they are carried on.
     pub tombstones: f64,
     /// Their segment's frame, as [`encoded_bytes`] counts it.
@@ -1182,26 +1184,23 @@ pub(crate) struct Reckoning {
 const CODING_EACH_ROW: f64 = 64.0;
 /// What a row's code keeps besides its bits: its number and its factors.
 const CODE_EACH_ROW: f64 = 12.0;
-/// What a segment's encoding holds at its crest, for each byte of its frame.
-/// Not fitted: its body is grown by doubling, to between one and two times
-/// its length, and `frame` copies it, the two then held together, so that it
-/// comes to two to three times the frame. Which, nothing here can tell: the
-/// doubling starts from the first rows' lengths. So the middle, off by half a
-/// frame at the most either way, which keeps any shape inside the rule's
-/// bounds, where three would pass 30% on rows mostly of frame as the doubling
-/// fell (2.03 to 2.48 measured, all of them counted over).
-pub const ENCODED_AT_PEAK: f64 = 2.5;
+/// What a segment's encoding holds at its crest, for each byte of its frame:
+/// the frame, once, as it is counted first and written where it stays (see
+/// [`crate::format::encode_as`]). An index file holds beside it one column of
+/// the cluster being written, which [`index_column_bytes`] counts.
+pub const ENCODED_AT_PEAK: f64 = 1.0;
 
 impl Reckoning {
     /// About how many bytes the merge holds at its peak.
     pub(crate) fn peak(&self) -> usize {
         let built = self.indexed + self.training.max(self.encoded * ENCODED_AT_PEAK);
-        // Its index file encoded as its frame is, beside it.
-        let encoding = self.indexed + self.encoded + self.index_file * ENCODED_AT_PEAK;
-        let going_up = self.indexed + self.encoded + self.index_file + self.part;
-        let staged = (self.piece.max(self.indexing).max(built))
-            .max(encoding)
-            .max(going_up);
+        let holding = self.indexed + self.encoded + self.index_file;
+        let staged = self
+            .piece
+            .max(self.indexing)
+            .max(built)
+            .max(holding + self.index_column)
+            .max(holding + self.part);
         (self.rows + self.vectors + self.tombstones + staged) as usize
     }
 
@@ -1225,6 +1224,7 @@ impl Reckoning {
             encoded: self.encoded * by,
             indexed: self.indexed * by,
             index_file: self.index_file * by,
+            index_column: self.index_column * by,
             indexing: self.indexing * by,
             ..self
         }
@@ -1453,8 +1453,9 @@ struct RunField {
     /// different tokens a merge of them can have, a sketch taking nothing
     /// away for the rows that die.
     live_holders: f64,
-    /// Their live rows' postings.
-    postings: f64,
+    /// Their live rows' postings, as [`FieldShape::postings`] tells them for
+    /// each size of merged field.
+    postings: [f64; SCALES],
     vocabulary: Vocabulary,
 }
 
@@ -1469,9 +1470,18 @@ impl RunField {
         self.tokens += shape.tokens;
         self.token_bytes += shape.token_bytes;
         self.live_holders += shape.holders as f64 * live;
-        let of_rows = (shape.rows.len() * ROW_AND_LENGTH).min(shape.postings);
-        self.postings += of_rows as f64 * rows + (shape.postings - of_rows) as f64 * live;
+        for (postings, &of_shape) in self.postings.iter_mut().zip(&shape.postings) {
+            let of_rows = (shape.rows.len() * ROW_AND_LENGTH).min(of_shape);
+            *postings += of_rows as f64 * rows + (of_shape - of_rows) as f64 * live;
+        }
         self.vocabulary.union(&shape.vocabulary);
+    }
+
+    /// Its postings, as those of the field its segments make together: as
+    /// many times as large as each as there are segments.
+    fn postings(&self) -> f64 {
+        let scale = (self.segments.max(1) as f64).log2().round() as usize;
+        self.postings[scale.min(SCALES - 1)]
     }
 
     /// How many different tokens the run holds: one segment's own count, or
@@ -1543,7 +1553,7 @@ fn chunked(rows: impl Iterator<Item = (f64, f64)>) -> Vec<(f64, f64)> {
 /// it doubles, which is the crest of text of few repeats.
 fn indexing_crest(chunks: &[(f64, f64)], fields: &[RunField], besides: f64) -> f64 {
     let dictionary: f64 = fields.iter().map(RunField::dictionary).sum();
-    let postings: f64 = fields.iter().map(|field| field.postings).sum();
+    let postings: f64 = fields.iter().map(RunField::postings).sum();
     let rows: f64 = chunks.iter().map(|(rows, _)| rows).sum();
     let tokens: f64 = chunks.iter().map(|(_, tokens)| tokens).sum();
     let share = |rows_up_to: f64, tokens_up_to: f64| match tokens > 0.0 {
@@ -1720,6 +1730,12 @@ const FILED_EACH_VALUE: f64 = 5.0;
 fn index_file_bytes(rows: f64, dimensions: usize) -> f64 {
     let width = rotated_width(dimensions);
     rows * (width / 8.0 + FILED_EACH_ROW) + clusters_of(rows) * width * FILED_EACH_VALUE
+}
+
+/// The bytes of the codes of `rows` vectors of `dimensions` in one cluster:
+/// the longest column an index file of them can hold.
+fn index_column_bytes(rows: f64, dimensions: usize) -> f64 {
+    rows * rotated_width(dimensions) / 8.0
 }
 
 /// About how many bytes a segment's vector indexes take in memory: its
@@ -2738,14 +2754,19 @@ fn repair_peak(
             .map(|&(rows, dimensions)| index_file_bytes(rows as f64, dimensions))
             .sum()
     };
+    // Its file is encoded as a merge's is, beside what was built.
+    let column = built
+        .iter()
+        .chain(held)
+        .map(|&(rows, dimensions)| index_column_bytes(rows as f64, dimensions))
+        .fold(0.0, f64::max);
     let (built, held) = (files(built), files(held));
     // A file named is read first: its bytes, and what they decode to.
     let read = match listed {
         true => 2.0 * (built + held),
         false => 0.0,
     };
-    // Its file is encoded as a merge's is, beside what was built.
-    let encoding = (built + held) * ENCODED_AT_PEAK;
+    let encoding = (built + held) * ENCODED_AT_PEAK + column;
     (read + built + training.max(encoding)) as usize
 }
 
@@ -4260,15 +4281,13 @@ impl State {
             let rows = index.rows.rows().len() as f64 * share;
             besides += index.rows.running_bytes() as f64 * share;
             for tally in index.text.tallies() {
-                let postings = (tally.holders * 2 * std::mem::size_of::<u32>()) as f64;
-                let of_rows = (tally.rows * ROW_AND_LENGTH) as f64;
                 fields.push(RunField {
                     segments: 1,
                     most_tokens: tally.tokens,
                     tokens: tally.tokens,
                     token_bytes: tally.token_bytes,
                     live_holders: tally.holders as f64 * share,
-                    postings: (postings + of_rows) * share,
+                    postings: [tally.postings as f64 * share; SCALES],
                     vocabulary: Vocabulary::default(),
                 });
             }
@@ -4280,6 +4299,9 @@ impl State {
             let clustered = rows > clustered_above as f64;
             if clustered {
                 reckoning.index_file += index_file_bytes(rows, dimensions);
+                reckoning.index_column = reckoning
+                    .index_column
+                    .max(index_column_bytes(rows, dimensions));
             }
             reckoning.training = reckoning.training.max(match clustered {
                 true => training_bytes(rows, dimensions),
@@ -4288,7 +4310,7 @@ impl State {
         }
         let text: f64 = fields
             .iter()
-            .map(|field| field.dictionary() + field.postings)
+            .map(|field| field.dictionary() + field.postings())
             .sum();
         reckoning.indexed = besides + text;
         // Each block's tokens go by the share of its rows taken.
@@ -4396,6 +4418,9 @@ impl State {
             besides += coded_bytes(rows, dimensions);
             if rows > clustered_above as f64 {
                 reckoning.index_file += index_file_bytes(rows, dimensions);
+                reckoning.index_column = reckoning
+                    .index_column
+                    .max(index_column_bytes(rows, dimensions));
             }
             // Clustered as `clustered` says a merged segment's vectors are,
             // and one collection's at a time, as `indexed_stopping` builds.
@@ -4414,7 +4439,7 @@ impl State {
         let fields: Vec<RunField> = fields.into_values().collect();
         let text: f64 = fields
             .iter()
-            .map(|field| field.dictionary() + field.postings)
+            .map(|field| field.dictionary() + field.postings())
             .sum();
         reckoning.indexed = besides + text;
         reckoning.indexing = indexing_crest(&chunked(tokens.into_iter()), &fields, besides);
@@ -5268,7 +5293,8 @@ mod tests {
     }
 
     /// Indexes held in memory alone, as of several collections, are all in
-    /// the one file encoded, at what encoding holds at its peak.
+    /// the one file encoded, at what encoding holds at its peak, beside the
+    /// largest column of them: the codes of 5,000 rows 1,024 bits wide.
     #[test]
     fn a_repair_is_reckoned_to_encode_its_file_as_a_merge_does() {
         let held = [(5_000, 768), (9_000, 384)];
@@ -5276,9 +5302,9 @@ mod tests {
             .iter()
             .map(|&(rows, dimensions)| super::index_file_bytes(rows as f64, dimensions))
             .sum();
-        let encoded = (files * super::ENCODED_AT_PEAK) as usize;
+        let encoded = (files * super::ENCODED_AT_PEAK + 640_000.0) as usize;
         assert_eq!(super::repair_peak(0.0, &[], &held, false), encoded);
-        let read = (2.0 * files + files * super::ENCODED_AT_PEAK) as usize;
+        let read = (2.0 * files + files * super::ENCODED_AT_PEAK + 640_000.0) as usize;
         assert_eq!(super::repair_peak(0.0, &[], &held, true), read);
     }
 
@@ -6683,7 +6709,7 @@ mod tests {
     fn a_fields_rows_go_by_rows_left_and_its_postings_by_holders_left() {
         let shape = FieldShape {
             holders: 300,
-            postings: 1_800,
+            postings: [1_800; SCALES],
             rows: (0..100).collect(),
             ..FieldShape::default()
         };
@@ -6691,7 +6717,7 @@ mod tests {
             let mut field = RunField::default();
             field.add(&shape, holders, rows);
             assert_eq!(
-                field.postings,
+                field.postings(),
                 800.0 * rows + 1_000.0 * holders,
                 "{holders} of holders, {rows} of rows"
             );
@@ -7320,26 +7346,78 @@ mod tests {
         assert_eq!(going_up.peak(), 150);
     }
 
-    /// A clustered merge encodes its index file once its build is done,
-    /// holding its indexes, the segment's frame and the file as it grows:
-    /// reckoned as a frame is, at [`ENCODED_AT_PEAK`] of it, which a file
-    /// larger than a part holds more of than going up does.
+    /// A clustered merge holds its index file once, beside its indexes and
+    /// the segment's frame, from when it is encoded to when the vectors
+    /// have gone up: no more as it is encoded than as they go up.
     #[test]
-    fn a_clustered_merge_reckons_its_index_file_as_it_is_encoded() {
-        let encoding = Reckoning {
+    fn a_clustered_merge_reckons_its_index_file_once() {
+        let clustered = Reckoning {
             indexed: 10.0,
             encoded: 20.0,
             index_file: 100.0,
             part: 50.0,
             ..Reckoning::default()
         };
-        assert_eq!(
-            encoding.peak(),
-            (10.0 + 20.0 + 100.0 * ENCODED_AT_PEAK) as usize
-        );
-        // No merge small enough for a unit rule has its peak set here (past
-        // about 0.4M rows in one clustered collection): what an encoding
-        // holds is measured by M8-R17, at this very factor.
+        assert_eq!(clustered.peak(), 10 + 20 + 100 + 50);
+    }
+
+    /// Where one cluster holds every row of an index, its codes are a column
+    /// of them all, held beside the file as it is encoded: reckoned as the
+    /// longest the file holds, and as a stage of its own, before anything
+    /// goes up.
+    #[test]
+    fn a_clustered_merge_reckons_its_index_column_as_a_stage_of_its_own() {
+        #[derive(serde::Deserialize)]
+        struct File {
+            vectors: Vec<(CollectionId, Index)>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Index {
+            clusters: Vec<Codes>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Codes {
+            codes: serde_bytes::ByteBuf,
+        }
+        let (rows, width) = (5_000, 384);
+        let built = of_vectors(rows, width);
+        let whole = Merge {
+            run: 0..1,
+            keys: Vec::new(),
+        };
+        let reckoned = built.state.merge_reckoning(&whole, 1_000, None);
+        let one = row_vector(0, width);
+        let rows_of: Vec<(u32, &[f32])> = (0..rows as u32).map(|n| (n, one.as_slice())).collect();
+        let index = ClusteredIndex::build(Distance::Cosine, &rows_of).unwrap();
+        let file = SegmentIndex {
+            segment: "k".into(),
+            vectors: vec![(CollectionId(0), Arc::new(index))],
+        };
+        use crate::format::{encode_as, Kind, FORMAT_VERSION};
+        let frame = encode_as(Kind::Index, FORMAT_VERSION, &file).unwrap();
+        let written: File = crate::format::decode("k", Kind::Index, &frame).unwrap();
+        assert_eq!(written.vectors[0].0, CollectionId(0));
+        let longest = written.vectors[0]
+            .1
+            .clusters
+            .iter()
+            .map(|cluster| cluster.codes.len())
+            .max();
+        assert_eq!(longest, Some(reckoned.index_column as usize));
+        let encoding = Reckoning {
+            indexed: 10.0,
+            encoded: 20.0,
+            index_file: 100.0,
+            index_column: 80.0,
+            part: 50.0,
+            ..Reckoning::default()
+        };
+        assert_eq!(encoding.peak(), 10 + 20 + 100 + 80);
+        let going_up = Reckoning {
+            part: 90.0,
+            ..encoding
+        };
+        assert_eq!(going_up.peak(), 10 + 20 + 100 + 90);
     }
 
     /// A run with no vectors gathers none on disk, and so is reckoned to
@@ -7544,7 +7622,7 @@ mod tests {
             tokens: 4,
             token_bytes: 40,
             live_holders: 4.0,
-            postings: 3_000_000.0,
+            postings: [3_000_000.0; SCALES],
             vocabulary: Vocabulary::default(),
         };
         let chunks = [(10.0, 1_000_000.0); 3];
@@ -7830,6 +7908,51 @@ mod tests {
         let after = built.state.flush_reckoning(&snapshot, CLUSTERED_ABOVE);
         assert!(before > 0);
         assert_eq!(after, before);
+    }
+
+    /// Rows applied since a flush's snapshot are in the running totals it takes
+    /// its share of, and in no count of the rows it took: it is reckoned no
+    /// lower for them, and over by at most their share of the rows it took.
+    #[test]
+    fn a_flush_is_reckoned_no_lower_for_rows_applied_after_its_snapshot() {
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0]));
+        built.commit((0..3_000).map(|n| titled(0, n, 40)).collect());
+        let snapshot = built.state.snapshot().unwrap();
+        let before = built.state.flush_reckoning(&snapshot, CLUSTERED_ABOVE) as f64;
+        built.commit((3_000..6_000).map(|n| titled(0, n, 40)).collect());
+        let after = built.state.flush_reckoning(&snapshot, CLUSTERED_ABOVE) as f64;
+        // As many applied since as the snapshot holds.
+        assert!(
+            (1.0..=2.0).contains(&(after / before)),
+            "{after} after, {before} before"
+        );
+    }
+
+    /// Rows dead before the snapshot are in the running totals still, and a
+    /// flush takes its share of them: close to what the live rows alone are.
+    #[test]
+    fn a_flush_with_dead_rows_is_reckoned_as_one_of_its_live_rows() {
+        let reckoned = |rows: u128, dies: fn(u128) -> bool| {
+            let mut built = Built::new(&[]);
+            built.commit(two_shapes(&[0]));
+            let live = (0..rows).filter(|&n| !dies(n));
+            built.commit((0..rows).map(|n| titled(0, n, 40)).collect());
+            built.commit(
+                (0..rows)
+                    .filter(|&n| dies(n))
+                    .map(|n| delete(0, n))
+                    .collect(),
+            );
+            let snapshot = built.state.snapshot().unwrap();
+            assert_eq!(snapshot.at.len(), live.count());
+            built.state.flush_reckoning(&snapshot, CLUSTERED_ABOVE) as f64
+        };
+        let (with_dead, alone) = (reckoned(6_000, |n| n % 2 == 1), reckoned(3_000, |_| false));
+        assert!(
+            (0.85..=1.15).contains(&(with_dead / alone)),
+            "{with_dead} with dead rows, {alone} of the live alone"
+        );
     }
 
     #[test]
