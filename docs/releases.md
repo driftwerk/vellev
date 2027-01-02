@@ -91,8 +91,11 @@ coordinator before it is answered (DW-1261). So it fails with 503 while
 Postgres cannot be reached, where a node still holding the tenant answered
 it before, and a tenant that has been removed is answered 404. Each group
 of such writes that commits nothing costs one read of the partition's row,
-asked again if it fails; the cost is not measured. A refusal the node makes
-before the commit, as for a backlog or a limit, is not checked.
+asked again if it fails; the cost is not measured. Some refusals for good
+that a node makes before the commit, as of a write too large for the tenant
+or a model the node does not run, are now checked the same way, at the cost
+of one read each: they too answer 503 while Postgres cannot be reached. A
+refusal that says to try again later, as for a backlog, is not checked.
 
 Bring clients up to this release before the nodes: see
 `model_unavailable` below.
