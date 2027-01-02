@@ -1,8 +1,8 @@
 # case	the most it may rise over the base, in percent	the count it is expected to be about
 # Counts are of the bench binary's own instructions (see scripts/bench-instructions/own.py).
-vector_default	2	8708669
-vector_hybrid_pool	2	9731645
-vector_filtered_mid	2	1833438
-vector_clustered	2	10196930
+vector_default	2	8245565
+vector_hybrid_pool	2	9163674
+vector_filtered_mid	2	1658188
+vector_clustered	2	9695840
 keyword	2	810775
 hybrid_broad	2	12023271
