@@ -3541,6 +3541,10 @@ async fn what_the_oldest_whole_checkpoint_replays_is_refused_as_cleared_by_posit
     let backup = a_backup();
     let timeline = shipped_from(&cluster, &backup, 3).await;
     let at = commit_times(&backup, &timeline, 3..=13).await;
+    assert!(
+        at[&11] < at[&12],
+        "the checkpoint at 12 is committed after the log at 11, not at its time"
+    );
 
     cleared(&backup, &timeline, &[4, 5, 6, 8, 9]).await;
     for position in [10, 11] {
@@ -4010,6 +4014,10 @@ async fn a_moment_exactly_at_a_kept_checkpoint_that_replays_cleared_logs_is_refu
     let backup = a_backup();
     let timeline = shipped_from(&cluster, &backup, 3).await;
     let at = commit_times(&backup, &timeline, 3..=13).await;
+    assert!(
+        at[&6] < at[&7],
+        "the checkpoint at 7 is committed after the log at 6, not at its time"
+    );
     cleared(&backup, &timeline, &[4, 5, 6, 8, 9]).await;
     let reason = said_not_shipped(
         "a moment at 7",
