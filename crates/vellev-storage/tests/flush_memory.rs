@@ -2088,14 +2088,22 @@ mod stages {
     /// The first frames of `taken` that say whose it is.
     fn site(taken: &Backtrace) -> String {
         let text = taken.to_string();
-        text.lines()
+        let names: Vec<&str> = text
+            .lines()
             .map(str::trim)
             .filter_map(|line| line.split_once(": ").map(|(_, name)| name))
+            .collect();
+        let ours: Vec<&str> = names
+            .iter()
+            .copied()
             .filter(|name| name.contains("vellev") || name.contains("object_store"))
             .filter(|name| !name.contains("flush_memory"))
             .take(5)
-            .collect::<Vec<_>>()
-            .join(" < ")
+            .collect();
+        match ours.is_empty() {
+            false => ours.join(" < "),
+            true => names[..names.len().min(12)].join(" < "),
+        }
     }
 
     pub fn report() {
