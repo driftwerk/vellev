@@ -5261,7 +5261,8 @@ mod tests {
     }
 
     /// Indexes held in memory alone, as of several collections, are all in
-    /// the one file encoded, at what encoding holds at its peak.
+    /// the one file encoded, at what encoding holds at its peak, beside the
+    /// largest column of them: the codes of 5,000 rows 1,024 bits wide.
     #[test]
     fn a_repair_is_reckoned_to_encode_its_file_as_a_merge_does() {
         let held = [(5_000, 768), (9_000, 384)];
@@ -5269,9 +5270,9 @@ mod tests {
             .iter()
             .map(|&(rows, dimensions)| super::index_file_bytes(rows as f64, dimensions))
             .sum();
-        let encoded = (files * super::ENCODED_AT_PEAK) as usize;
+        let encoded = (files * super::ENCODED_AT_PEAK + 640_000.0) as usize;
         assert_eq!(super::repair_peak(0.0, &[], &held, false), encoded);
-        let read = (2.0 * files + files * super::ENCODED_AT_PEAK) as usize;
+        let read = (2.0 * files + files * super::ENCODED_AT_PEAK + 640_000.0) as usize;
         assert_eq!(super::repair_peak(0.0, &[], &held, true), read);
     }
 
@@ -7326,6 +7327,65 @@ mod tests {
             ..Reckoning::default()
         };
         assert_eq!(clustered.peak(), 10 + 20 + 100 + 50);
+    }
+
+    /// Where one cluster holds every row of an index, its codes are a column
+    /// of them all, held beside the file as it is encoded: reckoned as the
+    /// longest the file holds, and as a stage of its own, before anything
+    /// goes up.
+    #[test]
+    fn a_clustered_merge_reckons_its_index_column_as_a_stage_of_its_own() {
+        #[derive(serde::Deserialize)]
+        struct File {
+            vectors: Vec<(CollectionId, Index)>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Index {
+            clusters: Vec<Codes>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Codes {
+            codes: serde_bytes::ByteBuf,
+        }
+        let (rows, width) = (5_000, 384);
+        let built = of_vectors(rows, width);
+        let whole = Merge {
+            run: 0..1,
+            keys: Vec::new(),
+        };
+        let reckoned = built.state.merge_reckoning(&whole, 1_000, None);
+        let one = row_vector(0, width);
+        let rows_of: Vec<(u32, &[f32])> = (0..rows as u32).map(|n| (n, one.as_slice())).collect();
+        let index = ClusteredIndex::build(Distance::Cosine, &rows_of).unwrap();
+        let file = SegmentIndex {
+            segment: "k".into(),
+            vectors: vec![(CollectionId(0), Arc::new(index))],
+        };
+        use crate::format::{encode_as, Kind, FORMAT_VERSION};
+        let frame = encode_as(Kind::Index, FORMAT_VERSION, &file).unwrap();
+        let written: File = crate::format::decode("k", Kind::Index, &frame).unwrap();
+        assert_eq!(written.vectors[0].0, CollectionId(0));
+        let longest = written.vectors[0]
+            .1
+            .clusters
+            .iter()
+            .map(|cluster| cluster.codes.len())
+            .max();
+        assert_eq!(longest, Some(reckoned.index_column as usize));
+        let encoding = Reckoning {
+            indexed: 10.0,
+            encoded: 20.0,
+            index_file: 100.0,
+            index_column: 80.0,
+            part: 50.0,
+            ..Reckoning::default()
+        };
+        assert_eq!(encoding.peak(), 10 + 20 + 100 + 80);
+        let going_up = Reckoning {
+            part: 90.0,
+            ..encoding
+        };
+        assert_eq!(going_up.peak(), 10 + 20 + 100 + 90);
     }
 
     /// A run with no vectors gathers none on disk, and so is reckoned to
