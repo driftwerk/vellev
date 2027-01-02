@@ -98,9 +98,13 @@ impl Stand {
                     return;
                 }
             }
-            let line = String::from_utf8_lossy(&read[..head]);
-            let line = line.lines().next().unwrap_or_default();
-            let line = line.trim_end_matches(" HTTP/1.1").to_string();
+            // Owned at once, so that nothing borrows `read` past here.
+            let line = String::from_utf8_lossy(&read[..head])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches(" HTTP/1.1")
+                .to_string();
             let body = String::from_utf8_lossy(&read[head..head + length]).into_owned();
             read.drain(..head + length);
             self.asked.lock().unwrap().push((line.clone(), body));
