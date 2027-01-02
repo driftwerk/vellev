@@ -956,9 +956,51 @@ Above 0, find the panic in the log and see whether it began with a release. If
 it did, roll back. If it is one tenant's, its data is the suspect. A restore
 is let through while the tenant waits, and ends the wait if it succeeds, but
 it opens the tenant first. So it helps where a flush, maintenance or a commit
-panics: restore the tenant to before the trouble. It does not help where
-opening panics: there, roll back the release if it began with one, and
-otherwise tell the maintainers. Tell them the panic's message either way.
+panics: restore the tenant to before the trouble.
+
+Where opening panics, in this order:
+
+1. If it began with a release, roll back. Nothing is lost.
+2. Otherwise send the maintainers the panic's message: a release that reads
+   the log loses nothing either.
+3. Only where the tenant must be back before a fix, restore it without
+   opening it (below), knowing what that sets aside.
+
+Tell the maintainers the panic's message whatever the case.
+
+### Restoring without opening the tenant
+
+For a tenant whose log cannot be replayed, on a node with a backup store:
+
+    vellev backup restore --without-opening --shipped-position <n>
+
+or with `--backup <id>`, `--shipped-at` or `--shipped-latest`. Over the API
+it is `{"without_opening": {"from": {"backup": "..."}}}` or
+`{"without_opening": {"from": {"shipped": "latest"}}}` on
+`POST /v1/tenants/{tenant}/restore`, an admin's call like any restore.
+
+Everything committed after what is restored is **set aside**: every write
+acknowledged since leaves the tenant, sound ones with the one at fault. So
+the first try is refused as a conflict that names the positions, and changes
+nothing. Ask again with `--accepting <first> <last>` (`"accepting":
+{"first": n, "last": m}`). If more has been committed meanwhile, it is
+refused again with the new positions. A point from which nothing was
+committed since needs no `accepting`.
+
+The answer says `set_aside`, and the node logs `a restore set aside what was
+committed`. Nothing is deleted by this: the set-aside commits stay within the
+restore window as any others, and shipping goes on over them, so once the
+fault is fixed a restore to one of those positions brings the writes back
+(and sets aside what was written in between).
+
+The restore reads the log, to keep collection ids unused again and requests
+already answered from being made twice. A commit it cannot read is passed
+over, and the answer counts them in `unread`. Their requests are then not
+remembered: a client that retries a write answered in one makes it again.
+
+It is not a way past a checkpoint or segment that cannot be loaded from the
+backup store, nor past a fault in the code that loads them: the restore then
+fails before its commit and changes nothing.
 
 The limits: each node keeps its own count, so another may try the tenant once
 the lease runs out, and a restart forgets it. An open that ends in a panic is

@@ -40,8 +40,12 @@ committing to it or in its flush or maintenance task, waits before it opens it
 again, from 5 seconds up to 5 minutes. A write, or starting shipping again, is
 answered 503 with `Retry-After` meanwhile; reads are answered from a read
 copy. A restore is let through and ends the wait if it succeeds, but it opens
-the tenant first, so it does not help where opening is what panics. Before, a
-tenant was opened again for the next request, however often it had panicked.
+the tenant first, so it does not help where opening is what panics: there, a
+restore from the backup store can be asked for without opening it (`vellev
+backup restore --without-opening`, or `without_opening` in `vellev-api`'s
+`RestoreTo`), which sets aside what was committed since and is refused until
+the request names those positions. Before, a tenant was opened again for the
+next request, however often it had panicked.
 The wait is each node's own and is lost at a restart. A panic that comes back
 as an error is counted where it ends an open or a commit, and not where it
 fails a flush's build. `vellev_tenants_waiting_to_reopen` is new. See

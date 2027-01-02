@@ -492,6 +492,40 @@ pub enum RestoreTo {
     /// As what was shipped to the backup store of it had it: a position,
     /// a moment, or the latest the shipped history reaches.
     Shipped(Shipped),
+    /// From the backup store, without opening the tenant first, for one
+    /// whose log cannot be replayed.
+    WithoutOpening(WithoutOpening),
+}
+
+/// A restore made without opening the tenant. Everything committed after
+/// what is restored is set aside, and it is refused until `accepting` names
+/// those positions: the refusal says which they are.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WithoutOpening {
+    pub from: Elsewhere,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepting: Option<Accepted>,
+}
+
+/// What of the backup store a tenant is restored from.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Elsewhere {
+    /// Its own backup with this id.
+    Backup(uuid::Uuid),
+    /// What was shipped of it.
+    Shipped(Shipped),
+}
+
+/// The positions a caller accepts being set aside: from `first` to `last`,
+/// both included. `last` is the tenant's last commit.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Accepted {
+    pub first: u64,
+    pub last: u64,
 }
 
 /// A point of the history shipped to the backup store. A moment is
@@ -660,7 +694,8 @@ pub struct Backups {
     pub backups: Vec<Backup>,
 }
 
-/// Positions committed and lost: from `first` to `last`, both included.
+/// Positions committed that a restore does not have: from `first` to
+/// `last`, both included.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -693,6 +728,17 @@ pub struct Restored {
     /// were lost, nor when a request made again is answered as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost: Option<LostPositions>,
+    /// For a restore made without opening the tenant: the positions it set
+    /// aside. Their history is kept for the restore window. Not said when a
+    /// request made again is answered as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_aside: Option<LostPositions>,
+    /// For a restore made without opening the tenant: how many commits
+    /// could not be read. The collection ids and answered requests they
+    /// recorded were not kept, so a write answered in them would be made
+    /// again if retried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread: Option<usize>,
     /// Of a restore from a backup, the collections the backup left out,
     /// which the tenant no longer has.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1658,7 +1704,19 @@ impl Restored {
             position,
             newest_shipped: None,
             lost: None,
+            set_aside: None,
+            unread: None,
             left_out: Vec::new(),
+        }
+    }
+
+    /// Say what came of restoring without opening the tenant: the positions
+    /// set aside, and how many commits could not be read.
+    pub fn without_opening(self, set_aside: Option<(u64, u64)>, unread: usize) -> Self {
+        Self {
+            set_aside: set_aside.map(|(first, last)| LostPositions { first, last }),
+            unread: (unread > 0).then_some(unread),
+            ..self
         }
     }
 

@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use vellev::config::Config;
 use vellev::database_url;
 use vellev::server::{App, Stopping};
-use vellev_api::{Adopt, RestoreTo, Shipped};
+use vellev_api::{Accepted, Adopt, Elsewhere, RestoreTo, Shipped, WithoutOpening};
 use vellev_core::{Embedding, TenantId};
 use vellev_storage::blobs::ObjectBlobs;
 use zeroize::Zeroize;
@@ -148,6 +148,15 @@ enum BackupAction {
         /// The newest position of the shipped history that is unbroken.
         #[arg(long, group = "to")]
         shipped_latest: bool,
+        /// Restore without opening the tenant first, from a backup or what
+        /// was shipped: for one whose log cannot be replayed. Everything
+        /// committed after what is restored is set aside.
+        #[arg(long, conflicts_with_all = ["at", "position", "adopt"])]
+        without_opening: bool,
+        /// The first and last positions accepted being set aside, as the
+        /// refusal without them says they are.
+        #[arg(long, num_args = 2, value_names = ["FIRST", "LAST"], requires = "without_opening")]
+        accepting: Option<Vec<u64>>,
     },
     /// Set how far back the tenant may be restored.
     Window {
@@ -561,18 +570,32 @@ async fn main() -> Result<ExitCode> {
                     shipped_at,
                     shipped_position,
                     shipped_latest,
+                    without_opening,
+                    accepting,
                 } => {
                     let adopt = adopt.map(|backup| Adopt { backup, with_keys });
                     let shipped = shipped_at
                         .map(Shipped::At)
                         .or(shipped_position.map(Shipped::Position))
                         .or(shipped_latest.then_some(Shipped::Latest));
+                    let elsewhere = backup
+                        .map(Elsewhere::Backup)
+                        .or(shipped.map(Elsewhere::Shipped));
+                    let accepting = accepting.map(|named| Accepted {
+                        first: named[0],
+                        last: named[1],
+                    });
                     let to = at
                         .map(RestoreTo::At)
                         .or(position.map(RestoreTo::Position))
-                        .or(backup.map(RestoreTo::Backup))
                         .or(adopt.map(RestoreTo::Adopt))
-                        .or(shipped.map(RestoreTo::Shipped))
+                        .or(elsewhere.map(|from| match (without_opening, from) {
+                            (true, from) => {
+                                RestoreTo::WithoutOpening(WithoutOpening { from, accepting })
+                            }
+                            (false, Elsewhere::Backup(id)) => RestoreTo::Backup(id),
+                            (false, Elsewhere::Shipped(shipped)) => RestoreTo::Shipped(shipped),
+                        }))
                         .ok_or_else(|| {
                             eyre::eyre!(
                                 "restore to --at, --position, --backup, --adopt, \

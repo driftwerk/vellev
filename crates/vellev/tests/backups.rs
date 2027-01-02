@@ -287,6 +287,38 @@ async fn command(served: &Served, args: &[&str]) -> Result<Value, String> {
 }
 
 #[tokio::test]
+async fn a_restore_without_opening_is_refused_until_what_it_sets_aside_is_named() {
+    let served = Cluster::new().serve_backing_up_to(memory()).await;
+    served.with_notes(supplied()).await;
+    served.ok(Method::PUT, &object(1), Some(titled(1))).await;
+    let backup = served.ok(Method::POST, BACKUPS, None).await;
+    served.ok(Method::PUT, &object(2), Some(titled(2))).await;
+    let id = backup["id"].as_str().unwrap();
+    let asked = ["restore", "--without-opening", "--backup", id];
+
+    let first = backup["position"].as_u64().unwrap() + 1;
+    let told = command(&served, &asked).await.unwrap_err();
+    assert!(told.contains(&first.to_string()), "{told}");
+
+    let points = served
+        .ok(Method::GET, "/v1/tenants/acme/restore-points", None)
+        .await;
+    let last = points["latest"]["position"].as_u64().unwrap();
+    let (first_named, last_named) = (first.to_string(), last.to_string());
+    let accepting = ["--accepting", &first_named, &last_named];
+    let restored = command(&served, &[&asked[..], &accepting[..]].concat())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        restored["set_aside"],
+        json!({ "first": first, "last": last })
+    );
+    assert_eq!(restored.get("unread"), None);
+    assert_eq!(titles(&served).await, ["note 1"]);
+}
+
+#[tokio::test]
 async fn the_command_line_backs_up_and_restores() {
     let served = Cluster::new().serve_backing_up_to(memory()).await;
     served.with_notes(supplied()).await;
