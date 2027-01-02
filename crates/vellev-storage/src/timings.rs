@@ -662,7 +662,9 @@ impl Timings {
         self.rows_written.load(Ordering::Relaxed)
     }
 
-    /// The rows merges built into segments and then did not commit.
+    /// The rows merges built into segments and then did not commit, or whose
+    /// commit was not known to have landed: one whose answer was lost, or
+    /// that was dropped while it waited for it.
     pub fn merge_rows_lost(&self) -> u64 {
         self.rows_lost.load(Ordering::Relaxed)
     }

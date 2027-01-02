@@ -7663,13 +7663,15 @@ impl Writer {
             position,
         };
         self.checkpoint(filed, turn, Some(taking), |state| {
+            // Run as soon as the commit is known to have landed, with no
+            // await between: a merge dropped later has written its rows.
+            written.committed();
             let replaced = state.compacted(&merge, merged.into_inner());
             let segment = segment.into_inner();
             let flushed = state.flushed(&key, position, snapshot, segment, Some(kept));
             flushed.and(replaced)
         })
         .await?;
-        written.committed();
         self.epoch.fetch_add(1, Ordering::SeqCst);
         Ok(Ended::Committed(position))
     }

@@ -850,7 +850,7 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
         ),
         (
             "merge_rows_lost",
-            "Rows of segments merges built and then did not see committed; a commit whose answer was lost is counted here, and a build that ended before its segment was whole is not",
+            "Rows of segments merges built and then did not commit, or whose commit was not known to have landed; a build that ended before its segment was whole is not counted",
             timings.merge_rows_lost(),
         ),
     ] {
