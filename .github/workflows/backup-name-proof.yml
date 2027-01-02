@@ -1,0 +1,137 @@
+name: Backup name proof
+
+# Proof only, on a branch that is never merged and has no pull request: the
+# first jobs check the code and tests as they are; each of the others takes
+# one part of the change out and passes only if its test fails at the
+# assertion for it, the code having compiled.
+on:
+  push:
+    branches: [backup-name-proof]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  checks:
+    name: format and clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  proof:
+    name: ${{ matrix.change }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - change: nothing
+            pkg: ""
+            bin: ""
+            test: ""
+            says: ""
+          - change: name-not-kept
+            pkg: vellev
+            bin: backup_requests
+            test: a_backup_asked_for_again_under_its_name_is_answered_as_it_was
+            says: "answered with the backup the first made"
+          - change: no-look-before-claim
+            pkg: vellev
+            bin: backup_requests
+            test: a_backup_made_is_answered_again_while_the_claim_is_held
+            says: "answered while the claim is held"
+          - change: under-claim-found-ignored
+            pkg: vellev-node
+            bin: backup_names
+            test: a_backup_made_between_the_look_for_its_name_and_the_claim_is_answered
+            says: "answered with the first node's backup"
+          - change: under-claim-refusal-ignored
+            pkg: vellev-node
+            bin: backup_names
+            test: a_backup_made_between_the_look_and_the_claim_refuses_the_name_for_other_settings
+            says: "refused for other settings"
+          - change: repeat-moves-schedule
+            pkg: vellev-node
+            bin: backup_names
+            test: a_backup_made_between_the_look_for_its_name_and_the_claim_is_answered
+            says: "a repeat is no backup made under the claim"
+          - change: backing-up-stays-conflict
+            pkg: vellev
+            bin: backup_requests
+            test: a_named_ask_met_by_a_backup_under_way_is_told_to_ask_again
+            says: "a named ask is to be asked again, not a conflict"
+          - change: digest-ignored
+            pkg: vellev-node
+            bin: backup_names
+            test: a_name_asked_with_other_settings_is_refused_at_the_node
+            says: "other settings are refused"
+          - change: window-not-applied
+            pkg: vellev-storage
+            bin: backups
+            test: a_backup_answers_to_its_name_for_a_day_from_when_it_was_taken
+            says: "the name is free again"
+          - change: old-records-read
+            pkg: vellev-storage
+            bin: backups
+            test: looking_for_a_name_reads_only_the_records_of_the_last_day
+            says: "the backup just taken and the one an hour ago"
+          - change: client-no-name
+            pkg: vellev
+            bin: client
+            test: each_call_of_back_up_names_its_own_backup
+            says: "each call names its backup"
+          - change: client-spends-tries
+            pkg: vellev
+            bin: client
+            test: a_backup_told_to_ask_again_goes_on_asking_under_one_name_past_its_tries
+            says: "asked again past its tries"
+          - change: client-waits-on-any
+            pkg: vellev
+            bin: client
+            test: a_backup_told_to_ask_again_for_another_reason_keeps_its_tries
+            says: "another reason keeps the tries"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: python3 -I proof/mutate.py ${{ matrix.change }}
+      - run: git diff
+      - name: The tests the change adds, and the ones it touches, nothing taken out
+        if: matrix.change == 'nothing'
+        run: |
+          set -o pipefail
+          cargo test --locked -p vellev --test backup_requests --test client --test backups 2>&1 | tee proof.log
+          cargo test --locked -p vellev --lib problem 2>&1 | tee -a proof.log
+          cargo test --locked -p vellev-node --test backup_names 2>&1 | tee -a proof.log
+          cargo test --locked -p vellev-storage --test backups 2>&1 | tee -a proof.log
+      - name: The test, with the part taken out
+        if: matrix.change != 'nothing'
+        run: |
+          set +e
+          cargo test --locked -p "$PKG" --test "$BIN" -- --exact "$TEST" 2>&1 | tee proof.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -eq 0 ]; then echo "the test passed without the part"; exit 1; fi
+          grep -q "Finished" proof.log || { echo "it did not compile"; exit 1; }
+          grep -q "panicked at" proof.log || { echo "no test panicked"; exit 1; }
+          grep -qF -- "$SAYS" proof.log || { echo "it failed, but not at: $SAYS"; exit 1; }
+          echo "failed at: $SAYS"
+        env:
+          PKG: ${{ matrix.pkg }}
+          BIN: ${{ matrix.bin }}
+          TEST: ${{ matrix.test }}
+          SAYS: ${{ matrix.says }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-${{ matrix.change }}
+          path: proof.log
