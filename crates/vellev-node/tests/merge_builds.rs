@@ -18,7 +18,7 @@ use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{LetGoSpares, MergesStopped, Node, NodeError, Settings};
 use vellev_storage::blobs::{Blobs, CachedBlobs, Listed, ObjectBlobs, SpillFigures, SpillsTold};
 use vellev_storage::coordinator::{Coordinator, MemoryCoordinator, Point};
-use vellev_storage::timings::{Holder, MergeEnd, Timed};
+use vellev_storage::timings::{Holder, MergeAt, MergeEnd, Record, Timed};
 use vellev_storage::{Disk, Holding, MergeGate, Mutation, State, MERGE_BUILDS};
 
 /// Notes written between flushes: as many as a flush is made at.
@@ -239,6 +239,7 @@ async fn over_its_budget_a_node_keeps_a_tenant_for_its_merge_no_longer_than_its_
         settings.tenant_idle = Duration::from_secs(60 * 60);
         settings.spared_at_most = bound;
     });
+    node.timings().keep_events(true);
     let builds = node.merge_builds().clone();
     builds.hold(Some(Holding::UntilStopped));
     four_flushes(&node, "merging").await;
@@ -272,6 +273,18 @@ async fn over_its_budget_a_node_keeps_a_tenant_for_its_merge_no_longer_than_its_
             ..LetGoSpares::default()
         }
     );
+    // PR 12: recorded as the merge stood when the sweep took the tenant,
+    // though the take itself stopped it.
+    let let_go: Vec<_> = node
+        .timings()
+        .drain_records()
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::LetGo { merge, stopped, .. } => Some((merge, stopped)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(let_go, [(Some(MergeAt::Building), true)]);
 }
 
 /// M7-R2: a merge a request makes is never stopped for the budget, and a

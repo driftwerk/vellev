@@ -12,10 +12,11 @@ use serde_json::Value as Document;
 use vellev_api::{
     After, Backup, BackupRequest, BackupState, BackupStatus, Backups, Batch, Bounded, Change,
     Changes, Code, Collections, Consistency, Content, Counted, Counting,
-    Described as CollectionDescribed, Failure, Found, Hybrid, IssuedKey, Keyword, Limits, Missing,
-    Nearest, ObjectQuery, Objects, OnlyIf, Outcome, Page, RestorePoint, RestorePoints, RestoreTo,
-    RestoreWindow, Restored, Results, Shipped, ShippingRestarted, Stored, TenantKey, TenantKeys,
-    TenantPage, Tenants, VectorFormat, Weighted, Written, AFTER, CONSISTENCY, REQUEST,
+    Described as CollectionDescribed, Elsewhere, Failure, Found, Hybrid, IssuedKey, Keyword,
+    Limits, Missing, Nearest, ObjectQuery, Objects, OnlyIf, Outcome, Page, RestorePoint,
+    RestorePoints, RestoreTo, RestoreWindow, Restored, Results, Shipped, ShippingRestarted, Stored,
+    TenantKey, TenantKeys, TenantPage, Tenants, VectorFormat, Weighted, WithoutOpening, Written,
+    AFTER, CONSISTENCY, REQUEST,
 };
 use vellev_core::{
     Collection, CollectionName, Object, ObjectId, Property, RequestId, TenantId, Version,
@@ -594,6 +595,10 @@ pub async fn restore_points(
 /// Put the tenant back as it stood at a moment or a commit within its
 /// restore window, or as one of its own backups took it; a point out of
 /// reach, a moment to come, or a backup that is not its own is not found.
+/// A restore from the backup store may be asked for without opening the
+/// tenant, for one whose log cannot be replayed: everything committed after
+/// what is restored is set aside, and it is refused as a conflict, naming
+/// those positions, until the request accepts them.
 /// To adopt a backup instead takes up again a tenant this cluster has
 /// lost, from any backup kept under its name, and with the keys the backup
 /// kept only if asked: as any restore, only an admin key may ask for it.
@@ -626,11 +631,22 @@ pub async fn restore(
     let request = request.unwrap_or_else(RequestId::generate);
     let mut newest_shipped = None;
     let mut lost = None;
+    let mut without = None;
     // Looked up first: once adopted, or pruned, it may not be found again.
     let left_out = match &to {
-        RestoreTo::Backup(id) => node.left_out_of(&tenant, *id).await?,
+        RestoreTo::Backup(id)
+        | RestoreTo::WithoutOpening(WithoutOpening {
+            from: Elsewhere::Backup(id),
+            ..
+        }) => node.left_out_of(&tenant, *id).await?,
         RestoreTo::Adopt(adopt) => node.left_out_of(&tenant, adopt.backup).await?,
-        RestoreTo::At(_) | RestoreTo::Position(_) | RestoreTo::Shipped(_) => Vec::new(),
+        RestoreTo::At(_)
+        | RestoreTo::Position(_)
+        | RestoreTo::Shipped(_)
+        | RestoreTo::WithoutOpening(WithoutOpening {
+            from: Elsewhere::Shipped(_),
+            ..
+        }) => Vec::new(),
     };
     let restored = match to {
         RestoreTo::At(at) => node.restore(&tenant, Point::At(at), request).await?,
@@ -645,15 +661,34 @@ pub async fn restore(
         }
         RestoreTo::Backup(id) => node.restore_backup(&tenant, id, request).await?,
         RestoreTo::Shipped(shipped) => {
-            let point = match shipped {
-                Shipped::At(at) => ShippedPoint::At(at),
-                Shipped::Position(position) => ShippedPoint::Position(LogPosition(position)),
-                Shipped::Latest => ShippedPoint::Latest,
-            };
-            let made = node.restore_shipped(&tenant, point, request).await?;
+            let made = node
+                .restore_shipped(&tenant, shipped_point(shipped), request)
+                .await?;
             newest_shipped = made.newest_shipped.map(|position| position.0);
             lost = made.lost.map(|(first, last)| (first.0, last.0));
             made.restored
+        }
+        RestoreTo::WithoutOpening(WithoutOpening { from, accepting }) => {
+            let accepting =
+                accepting.map(|named| (LogPosition(named.first), LogPosition(named.last)));
+            match from {
+                Elsewhere::Backup(id) => {
+                    let (restored, told) = node
+                        .restore_backup_without_opening(&tenant, id, request, accepting)
+                        .await?;
+                    without = told;
+                    restored
+                }
+                Elsewhere::Shipped(shipped) => {
+                    let point = shipped_point(shipped);
+                    let made = node
+                        .restore_shipped_without_opening(&tenant, point, request, accepting)
+                        .await?;
+                    newest_shipped = made.newest_shipped.map(|position| position.0);
+                    without = made.without_opening;
+                    made.restored
+                }
+            }
         }
     };
     let vellev_storage::coordinator::Restored {
@@ -665,16 +700,36 @@ pub async fn restore(
     let mut answer = Restored::new(from, incarnation.0, position.0)
         .shipped_through(newest_shipped)
         .lost_positions(lost);
+    if let Some(told) = without {
+        let set_aside = told.set_aside.map(|(first, last)| (first.0, last.0));
+        answer = answer.without_opening(set_aside, told.unread, told.checkpoint_unreached);
+    }
     answer.left_out = left_out.iter().map(ToString::to_string).collect();
     Ok(Json(answer))
 }
 
+/// The point of the shipped history `shipped` names.
+fn shipped_point(shipped: Shipped) -> ShippedPoint {
+    match shipped {
+        Shipped::At(at) => ShippedPoint::At(at),
+        Shipped::Position(position) => ShippedPoint::Position(LogPosition(position)),
+        Shipped::Latest => ShippedPoint::Latest,
+    }
+}
+
 /// Back the tenant up now, whenever it was last backed up. A body may say,
 /// for this backup alone, which collections it holds or leaves out.
+///
+/// With a request name (`x-vellev-request`, a UUID), a backup asked for
+/// again under it is answered with the backup it made, for a day after it
+/// was taken, and is not made twice. Asked for while the first is made, it
+/// is refused as unavailable, with a wait, to be asked for again under the
+/// name. The same name with other settings is refused as unprocessable.
+/// With no name a backup is made each time.
 #[utoipa::path(
     post,
     path = "/v1/tenants/{tenant}/backups",
-    params(("tenant" = TenantId, Path,)),
+    params(WriteHeaders, ("tenant" = TenantId, Path,)),
     request_body = Option<BackupRequest>,
     responses((status = CREATED, body = Backup), (status = "4XX", body = Failure),
         (status = "5XX", body = Failure)
@@ -683,6 +738,7 @@ pub async fn restore(
 pub async fn back_up(
     Shared(app): Shared<App>,
     Named(tenant): Named<TenantId>,
+    Requested(request): Requested,
     IfSent(asked): IfSent<BackupRequest>,
 ) -> Result<(StatusCode, Json<Backup>), ApiError> {
     let mut choices = std::collections::BTreeMap::new();
@@ -690,7 +746,11 @@ pub async fn back_up(
         let name = CollectionName::new(&name).map_err(|e| ApiError::invalid(e.to_string()))?;
         choices.insert(name, held);
     }
-    let backup = app.node()?.back_up_choosing(&tenant, choices).await?;
+    let node = app.node()?;
+    let backup = match request {
+        Some(request) => node.back_up_as(&tenant, choices, request).await?,
+        None => node.back_up_choosing(&tenant, choices).await?,
+    };
     Ok((StatusCode::CREATED, Json(kept(backup))))
 }
 

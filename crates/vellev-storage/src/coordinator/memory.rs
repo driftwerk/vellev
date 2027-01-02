@@ -13,11 +13,12 @@ use vellev_core::{NodeId, RequestId, TenantId};
 
 use super::{
     base_decision, checked_hold, checked_note, checked_ship_base, checked_ttl, checked_window,
-    hold_decision, past_shipped, same_incarnation, window_start, Acquired, Adoption, BackupAges,
-    Cleaned, ClusterId, Commit, Committed, Coordinator, CoordinatorError, Epoch, Era, Forgotten,
-    Generation, Identity, Incarnation, KeyHash, Lease, Lineage, LogPosition, ManifestRef,
-    OlderNode, PartitionKey, Point, PurgeClaim, Purges, Removed, RestorePoint, Restored, Result,
-    Ship, ShipBase, ShipFacts, Shipping, TenantKey, Unshipped, Versions, RESTORES_KEPT_FOR,
+    hold_decision, not_of_history, past_shipped, same_incarnation, window_start, Acquired,
+    Adoption, BackupAges, Cleaned, ClusterId, Commit, Committed, Coordinator, CoordinatorError,
+    Epoch, Era, Forgotten, Generation, Identity, Incarnation, KeyHash, Lease, Lineage, LogPosition,
+    ManifestRef, OlderNode, PartitionKey, Point, PurgeClaim, Purges, Removed, RestorePoint,
+    Restored, Result, Ship, ShipBase, ShipFacts, Shipping, TenantKey, Unshipped, Versions,
+    RESTORES_KEPT_FOR,
 };
 
 pub trait Clock: fmt::Debug + Send + Sync {
@@ -277,6 +278,13 @@ fn expiry(now: DateTime<Utc>, ttl: Duration) -> Result<DateTime<Utc>> {
         .ok_or_else(|| {
             CoordinatorError::InvalidArgument(format!("ttl {ttl:?} overflows the clock"))
         })
+}
+
+/// Whether `history` has the commit at `position`, of the head `head`.
+fn holds(history: &[RestorePoint], position: LogPosition, head: &str) -> bool {
+    history
+        .binary_search_by_key(&position, |commit| commit.position)
+        .is_ok_and(|at| history[at].head.0 == head)
 }
 
 /// The run a shipper's write on the run from `base` is made to, as its own
@@ -700,6 +708,66 @@ impl Coordinator for MemoryCoordinator {
         })
     }
 
+    async fn note_shipped_commit(
+        &self,
+        key: &PartitionKey,
+        incarnation: Incarnation,
+        base: LogPosition,
+        position: LogPosition,
+        head: &str,
+    ) -> Result<Shipping> {
+        checked_note(base, position)?;
+        self.with_row(key, |row, _| {
+            let standing = shipper_run(key, incarnation, base, row)?.shipped;
+            if standing.is_none_or(|shipped| shipped < position) {
+                if !holds(&row.history, position, head) {
+                    return Err(not_of_history(key, position, head));
+                }
+                shipper_run(key, incarnation, base, row)?.shipped = Some(position);
+            }
+            Ok(row.shipping())
+        })
+    }
+
+    async fn stall_shipping_commit(
+        &self,
+        key: &PartitionKey,
+        incarnation: Incarnation,
+        base: LogPosition,
+        seen: Option<LogPosition>,
+        through: Option<(LogPosition, &str)>,
+        reason: &str,
+    ) -> Result<Shipping> {
+        if let Some((through, _)) = through {
+            checked_note(base, through)?;
+        }
+        self.with_row(key, |row, _| {
+            let run = shipper_run(key, incarnation, base, row)?;
+            if run.stalled.is_some() {
+                return Ok(row.shipping());
+            }
+            if run.shipped != seen {
+                return Err(CoordinatorError::ShippedSince {
+                    key: key.clone(),
+                    seen,
+                    shipped: run.shipped,
+                });
+            }
+            let shipped = run.shipped;
+            if let Some((position, head)) = through.filter(|(at, _)| shipped < Some(*at)) {
+                if !holds(&row.history, position, head) {
+                    return Err(not_of_history(key, position, head));
+                }
+            }
+            let run = shipper_run(key, incarnation, base, row)?;
+            if let Some((through, _)) = through.filter(|(at, _)| run.shipped < Some(*at)) {
+                run.shipped = Some(through);
+            }
+            run.stalled = Some(reason.to_string());
+            Ok(row.shipping())
+        })
+    }
+
     async fn stall_shipping(
         &self,
         key: &PartitionKey,
@@ -995,13 +1063,13 @@ impl Coordinator for MemoryCoordinator {
         self.with_row(key, |row, now| {
             let start = window_start(now, window)?;
             let unreachable = row.history.len() - row.reachable(start).len();
-            // Nothing from the floor shipping needs: after what its run
-            // shipped, else from its base, else from its hold.
+            // Nothing from the floor shipping needs: what its run shipped,
+            // whose row a checkpoint made on its link is checked against
+            // (DW-1350), else from its base, else from its hold.
             let floor = row
                 .ship_run
                 .as_ref()
                 .and_then(|run| run.shipped)
-                .map(|shipped| LogPosition(shipped.0 + 1))
                 .or(row.ship_base.as_ref().map(|base| base.position))
                 .or(row.ship_hold_from);
             let below = floor.map_or(row.history.len(), |floor| {

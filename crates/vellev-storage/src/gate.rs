@@ -89,6 +89,22 @@ impl Gate {
         }
     }
 
+    /// As [`Self::charge`], only if `bytes`, or the whole allowance if it
+    /// is less, fit within it now.
+    pub(crate) fn try_charge(&self, bytes: usize) -> Option<Charge> {
+        let held = self.change(|state| {
+            let bytes = bytes.min(state.allowance);
+            state.fits(bytes).then(|| {
+                state.taken = state.taken.saturating_add(bytes);
+                bytes
+            })
+        });
+        held.map(|bytes| Charge {
+            gate: self.clone(),
+            bytes,
+        })
+    }
+
     /// Whether an allowance holds grants back.
     pub(crate) fn limited(&self) -> bool {
         self.state().allowance != usize::MAX

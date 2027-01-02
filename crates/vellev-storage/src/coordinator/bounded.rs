@@ -196,6 +196,37 @@ impl Coordinator for Bounded {
         )
         .await
     }
+    async fn note_shipped_commit(
+        &self,
+        key: &PartitionKey,
+        incarnation: Incarnation,
+        base: LogPosition,
+        position: LogPosition,
+        head: &str,
+    ) -> Result<Shipping> {
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner
+                .note_shipped_commit(key, incarnation, base, position, head),
+        )
+        .await
+    }
+    async fn stall_shipping_commit(
+        &self,
+        key: &PartitionKey,
+        incarnation: Incarnation,
+        base: LogPosition,
+        seen: Option<LogPosition>,
+        through: Option<(LogPosition, &str)>,
+        reason: &str,
+    ) -> Result<Shipping> {
+        self.bounded(
+            CoordinatorOp::Other,
+            self.inner
+                .stall_shipping_commit(key, incarnation, base, seen, through, reason),
+        )
+        .await
+    }
     async fn stall_shipping(
         &self,
         key: &PartitionKey,

@@ -148,6 +148,173 @@ impl MergePhase {
     }
 }
 
+/// What a bench is told beside the durations: see [`Timings::note`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Record {
+    OpenStarted {
+        open: u64,
+        partition: String,
+        kind: OpenKind,
+        /// For a copy, the writer's entry on the node as it was asked for.
+        writer: Option<EntryState>,
+        at: Instant,
+    },
+    OpenEnded {
+        open: u64,
+        partition: String,
+        kind: OpenKind,
+        outcome: OpenOutcome,
+        /// The rows of what was opened and what they are reckoned at, none
+        /// unless it opened.
+        rows: u64,
+        bytes: u64,
+        at: Instant,
+    },
+    /// A tenant a sweep let go: the merge under way as the sweep took it, or
+    /// else one under way as its hold was about to be lost, and whether
+    /// either stopped one. Nothing is recorded of a let-go dropped before its
+    /// hold was lost.
+    LetGo {
+        partition: String,
+        merge: Option<MergeAt>,
+        stopped: bool,
+        at: Instant,
+    },
+    /// A phase of a flush that ended well: one that failed or was dropped is
+    /// not recorded, nor is a flush made along with a merge.
+    FlushPhase {
+        partition: String,
+        phase: FlushPhase,
+        took: Duration,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenKind {
+    Writer,
+    /// A read copy, opened for a read or by warming.
+    Copy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenOutcome {
+    /// Opened, though a writer may still be given up before it is handed to
+    /// a caller.
+    Opened,
+    /// Ended in an error, one saying the tenant is another node's or unknown
+    /// among them.
+    Failed,
+    /// Dropped with neither said, as by a panic.
+    Cancelled,
+}
+
+/// How a writer's entry on a node stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryState {
+    Opening,
+    Open,
+    /// Taken out by a sweep and not yet let go of.
+    Closing,
+}
+
+/// How far a merge under way has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeAt {
+    /// Not planned: queued for its turn, looking for something to merge, or
+    /// an index repair, which takes a merge's place.
+    Unplanned,
+    /// Planned, and not past loading back what it built.
+    Building,
+    /// Past where a stop ends it.
+    PastLoading,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushPhase {
+    Copy,
+    Build,
+    Upload,
+    Commit,
+}
+
+impl FlushPhase {
+    pub const ALL: [FlushPhase; 4] = [
+        FlushPhase::Copy,
+        FlushPhase::Build,
+        FlushPhase::Upload,
+        FlushPhase::Commit,
+    ];
+}
+
+/// An open being recorded: see [`Timings::opening`].
+#[doc(hidden)]
+#[must_use]
+pub struct OpenSpan(Option<(Arc<Timings>, u64, String, OpenKind)>);
+
+impl OpenSpan {
+    pub fn opened(mut self, rows: u64, bytes: u64) {
+        self.end(OpenOutcome::Opened, rows, bytes);
+    }
+
+    pub fn failed(mut self) {
+        self.end(OpenOutcome::Failed, 0, 0);
+    }
+
+    fn end(&mut self, outcome: OpenOutcome, rows: u64, bytes: u64) {
+        let Some((timings, open, partition, kind)) = self.0.take() else {
+            return;
+        };
+        timings.note(|| Record::OpenEnded {
+            open,
+            partition,
+            kind,
+            outcome,
+            rows,
+            bytes,
+            at: Instant::now(),
+        });
+    }
+}
+
+impl Drop for OpenSpan {
+    fn drop(&mut self) {
+        self.end(OpenOutcome::Cancelled, 0, 0);
+    }
+}
+
+/// The rows a merge built into its segment: counted as lost when this is
+/// dropped, unless the merge committed them, however it came not to.
+#[must_use]
+pub(crate) struct MergeRows {
+    timings: Arc<Timings>,
+    rows: u64,
+    written: bool,
+}
+
+impl MergeRows {
+    pub(crate) fn built(timings: &Arc<Timings>, rows: usize) -> Self {
+        Self {
+            timings: timings.clone(),
+            rows: rows as u64,
+            written: false,
+        }
+    }
+
+    pub(crate) fn committed(mut self) {
+        self.written = true;
+    }
+}
+
+impl Drop for MergeRows {
+    fn drop(&mut self) {
+        let counted = match self.written {
+            true => &self.timings.rows_written,
+            false => &self.timings.rows_lost,
+        };
+        counted.fetch_add(self.rows, Ordering::Relaxed);
+    }
+}
+
 /// How a merge that took a turn among the node's merge builds ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MergeEnd {
@@ -416,6 +583,9 @@ pub struct Event {
 pub struct Timings {
     histograms: [Histogram; SLOTS],
     ended: [AtomicU64; MergeEnd::ALL.len()],
+    /// See [`Self::merge_rows_written`] and [`Self::merge_rows_lost`].
+    rows_written: AtomicU64,
+    rows_lost: AtomicU64,
     /// What checkpoints of the node's writers took out of memory and has
     /// yet to be freed: here, not on a writer, as a tenant let go goes on
     /// freeing.
@@ -426,6 +596,10 @@ pub struct Timings {
     keeping: AtomicBool,
     /// Every duration as it is timed, while a bench keeps them.
     events: Mutex<Option<Vec<Event>>>,
+    /// Every [`Record`] as it is made, while a bench keeps them.
+    records: Mutex<Vec<Record>>,
+    /// How many opens have been recorded: each one's number.
+    opens: AtomicU64,
 }
 
 impl Default for Timings {
@@ -433,9 +607,13 @@ impl Default for Timings {
         Self {
             histograms: std::array::from_fn(|_| Histogram::default()),
             ended: std::array::from_fn(|_| AtomicU64::new(0)),
+            rows_written: AtomicU64::new(0),
+            rows_lost: AtomicU64::new(0),
             freeing: Arc::default(),
             keeping: AtomicBool::new(false),
             events: Mutex::new(None),
+            records: Mutex::default(),
+            opens: AtomicU64::new(0),
         }
     }
 }
@@ -479,6 +657,18 @@ impl Timings {
         self.ended[at].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// The rows of the segments merges committed.
+    pub fn merge_rows_written(&self) -> u64 {
+        self.rows_written.load(Ordering::Relaxed)
+    }
+
+    /// The rows merges built into segments and then did not commit, or whose
+    /// commit was not known to have landed: one whose answer was lost, or
+    /// that was dropped while it waited for it.
+    pub fn merge_rows_lost(&self) -> u64 {
+        self.rows_lost.load(Ordering::Relaxed)
+    }
+
     /// The histogram of `timed` as it stands.
     pub fn seconds(&self, timed: Timed) -> Seconds {
         self.histograms[timed.slot()].read()
@@ -497,7 +687,62 @@ impl Timings {
     pub fn keep_events(&self, keep: bool) {
         let mut events = self.events.lock().unwrap_or_else(|held| held.into_inner());
         *events = keep.then(Vec::new);
+        self.records
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .clear();
         self.keeping.store(keep, Ordering::Release);
+    }
+
+    /// Keep what `record` makes, if a bench keeps records: nothing is made
+    /// for it otherwise.
+    #[doc(hidden)]
+    pub fn note(&self, record: impl FnOnce() -> Record) {
+        if !self.keeping.load(Ordering::Acquire) {
+            return;
+        }
+        let record = record();
+        self.records
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .push(record);
+    }
+
+    /// The records kept since the last drain, oldest first. For a bench.
+    #[doc(hidden)]
+    pub fn drain_records(&self) -> Vec<Record> {
+        std::mem::take(&mut *self.records.lock().unwrap_or_else(|held| held.into_inner()))
+    }
+
+    /// Whether a bench keeps records, for what would be read or kept only
+    /// for one.
+    #[doc(hidden)]
+    pub fn keeps_records(&self) -> bool {
+        self.keeping.load(Ordering::Acquire)
+    }
+
+    /// Record an open of `partition` begun, beside `writer`'s entry for a
+    /// copy's: its end is recorded as what this gives is told, or dropped.
+    #[doc(hidden)]
+    pub fn opening(
+        self: &Arc<Self>,
+        partition: impl FnOnce() -> String,
+        kind: OpenKind,
+        writer: Option<EntryState>,
+    ) -> OpenSpan {
+        if !self.keeping.load(Ordering::Acquire) {
+            return OpenSpan(None);
+        }
+        let open = self.opens.fetch_add(1, Ordering::Relaxed);
+        let partition = partition();
+        self.note(|| Record::OpenStarted {
+            open,
+            partition: partition.clone(),
+            kind,
+            writer,
+            at: Instant::now(),
+        });
+        OpenSpan(Some((self.clone(), open, partition, kind)))
     }
 
     /// The durations kept since the last drain, oldest first. For a bench.

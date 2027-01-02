@@ -449,7 +449,7 @@ impl Counted {
         labelled(
             encoder,
             "cgroup_memory_stat_bytes",
-            "The node's cgroup's anonymous and file-backed memory, as memory.stat says",
+            "The node's cgroup's anonymous and file-backed memory, and how much of the file-backed is still to be written to disk (file_dirty), as memory.stat says",
             "kind",
             memory
                 .stat
@@ -841,6 +841,21 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
     for end in MergeEnd::ALL {
         ConstCounter::new(timings.merges_ended(end))
             .encode(family.encode_family(&[("outcome", end.name())])?)?;
+    }
+    for (name, help, rows) in [
+        (
+            "merge_rows_written",
+            "Rows of the segments merges committed",
+            timings.merge_rows_written(),
+        ),
+        (
+            "merge_rows_lost",
+            "Rows of segments merges built and then did not commit, or whose commit was not known to have landed; a build that ended before its segment was whole is not counted",
+            timings.merge_rows_lost(),
+        ),
+    ] {
+        let counter = ConstCounter::new(rows);
+        counter.encode(encoder.encode_descriptor(name, help, None, counter.metric_type())?)?;
     }
     backups(encoder, node)?;
     shipping(encoder, node)?;
@@ -1234,6 +1249,11 @@ impl Collector for Counted {
                 held.full_unclustered as u64,
             ),
             (
+                "segments_index_missing",
+                "Segments with vectors due a clustered index that lack its index file, as after a restore that passed a damaged one over: until it is built, searched by a scan, or by an index held in memory alone. One too large to build under the node's limits stays counted",
+                held.index_missing as u64,
+            ),
+            (
                 "merge_cap_short",
                 "1 while a merge build's share of VELLEV_MERGE_BUILD_BYTES holds too few rows for a merge to reach twice what gets a clustered index, 0 otherwise",
                 u64::from(node.merge_cap_short()),
@@ -1321,6 +1341,13 @@ impl Collector for Counted {
             None,
             counter.metric_type(),
         )?)?;
+        let counter = ConstCounter::new(node.copies_reopened());
+        counter.encode(encoder.encode_descriptor(
+            "read_copy_reopened",
+            "Copies for reads let go as they were ahead of the committed state, as after the coordinator's database was restored to an earlier time, and opened afresh by the next read: at most one for each tenant in a minute",
+            None,
+            counter.metric_type(),
+        )?)?;
         let merges = node.merges();
         let counter = ConstCounter::new(node.sweeps());
         counter.encode(encoder.encode_descriptor(
@@ -1347,6 +1374,13 @@ impl Collector for Counted {
             "Tenants given up as their maintenance or their flush task panicked, and opened afresh for the next caller: a merge lost so is in no count of merges stopped",
             None,
             counter.metric_type(),
+        )?)?;
+        let gauge = gauge_of(node.tenants_waiting_to_reopen());
+        gauge.encode(encoder.encode_descriptor(
+            "tenants_waiting_to_reopen",
+            "Tenants not opened here for now, as their opens or their tasks panicked more than once lately",
+            None,
+            gauge.metric_type(),
         )?)?;
         let counter = ConstCounter::new(merges.stopped_for_budget);
         counter.encode(encoder.encode_descriptor(
