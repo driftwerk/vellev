@@ -1,0 +1,65 @@
+name: Step 3 bench smoke
+
+# Where the step 3 bench's memory is at its peak: arm b alone with a short
+# soak, at the whole preload. A smoke: none of the bench's marks is judged. A
+# scratch workflow, not for main.
+on:
+  push:
+    branches: [scratch/step3-bench-loads]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  whole:
+    name: Arm b, scale 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 250
+    steps:
+      - name: The runner as it starts
+        run: |
+          echo "FIGURE runner cpus=$(nproc)"
+          free -b
+          df -B1 / /tmp
+      # The runner's preinstalled toolchains the job does not use, as
+      # benchmark.yml removes them.
+      - name: Disk cleanup
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /usr/local/julia* \
+            /usr/local/share/powershell /usr/local/share/chromium /opt/microsoft /opt/google
+          docker image prune -af > /dev/null
+          echo "FIGURE after cleanup, before the fixture"
+          df -B1 / /tmp
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Fetch the fixture and check it
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/step3-bench/smoke-fixture.sh /tmp/step3-smoke/fixture
+      - name: Smoke
+        timeout-minutes: 205
+        run: scripts/step3-bench/smoke.sh 1
+      # Also after a step that timed out, when the script copied nothing.
+      - name: Gather what the run wrote
+        if: always()
+        run: |
+          mkdir -p /tmp/step3-smoke/keep
+          cd /tmp/step3-smoke/out 2> /dev/null || exit 0
+          for f in arm-b.json load-b.json arm-b.log load-b.log machine.txt summary.md verdict.json compare.log; do
+            if [ -f "$f" ]; then sudo cp "$f" ../keep/; fi
+          done
+          sudo chmod -R a+rX ../keep
+      - name: Keep what the run wrote
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: step3-smoke-scale-1
+          path: /tmp/step3-smoke/keep
+          if-no-files-found: warn
