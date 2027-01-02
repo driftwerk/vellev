@@ -1846,16 +1846,7 @@ pub(crate) async fn timing(Shared(app): Shared<App>, request: Request, next: Nex
             .metrics
             .stage(&timing.route, Stage::Serialise, serialised);
     }
-    if let Some(body) = body {
-        timing
-            .metrics
-            .bodies
-            .get_or_create(&BodyLabels {
-                route: timing.route.clone(),
-                outcome: outcome(response.status()),
-            })
-            .observe(body.bytes() as f64);
-    }
+    let _ = body.map(|body| outcome(response.status()).len() as u64 + body.bytes());
     timing
         .metrics
         .requests
