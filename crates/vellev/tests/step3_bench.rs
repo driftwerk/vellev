@@ -3047,6 +3047,50 @@ mod reported_from_what_was_read {
         assert_eq!(largest, &json!(5), "{report}");
     }
 
+    /// PR 12: the sample kept is the one taken as the highest allocation was
+    /// seen, and no other: none is taken at an allocation no higher.
+    #[test]
+    fn the_peak_keeps_the_sample_taken_as_it_was_seen() {
+        let mut sampled = Sampled::default();
+        sampled.allocated(5, || json!({ "t": 1.0 }));
+        sampled.allocated(3, || panic!("sampled below the peak"));
+        sampled.allocated(5, || panic!("sampled at the peak again"));
+        assert_eq!(sampled.allocated_peak, 5);
+        assert_eq!(sampled.allocated_peak_sample, json!({ "t": 1.0 }));
+        sampled.allocated(8, || json!({ "t": 2.0 }));
+        let mut soak = a_soak();
+        soak.sampled = sampled;
+        let report = report_of(soak);
+        assert_eq!(
+            report["memory"]["allocated_peak_sample"],
+            json!({ "t": 2.0 }),
+            "{report}"
+        );
+    }
+
+    /// PR 12: a sample says what the loads and the flushes under way hold,
+    /// beside what the node counts.
+    #[tokio::test]
+    async fn a_sample_says_what_loads_and_flushes_hold() {
+        let coordinator = Arc::new(MemoryCoordinator::default());
+        let blobs: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let settings = Settings::new(NodeId::generate("sampled"));
+        let sample = memory_sample(&node(&coordinator, &blobs, settings), 1.0, 0);
+        for field in [
+            "t",
+            "allocated",
+            "resident_now",
+            "census_resident",
+            "loading",
+            "flush_build_bytes",
+            "abandoned",
+        ] {
+            assert!(sample.get(field).is_some(), "no {field}: {sample}");
+        }
+    }
+
     /// A wait counts by when it began, in the mark as in the report, though
     /// it ended after the soak; and what began after it does not.
     #[test]
