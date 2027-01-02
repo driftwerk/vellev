@@ -56,6 +56,7 @@ mod common;
 
 use chrono::{DateTime, SubsecRound};
 use std::collections::VecDeque;
+use std::io::Write as _;
 use vellev_core::{RequestId, Version};
 use vellev_storage::coordinator::{
     Cleaned, Clock, KeyHash, Point, Restore, RestorePoint, Restored, TenantKey,
@@ -109,9 +110,26 @@ fn lost() -> StorageError {
     }
 }
 
+/// A put refused for good: for who asks, which a writer does not try
+/// again.
+fn denied() -> StorageError {
+    let path = "simulated".to_string();
+    let source = "simulated refusal".into();
+    StorageError::Blob {
+        key: path.clone(),
+        source: Box::new(object_store::Error::PermissionDenied { path, source }),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PutFault {
     Refuse,
+    /// Refused for who asks, so that one fault is enough for a writer to
+    /// give a head file up (DW-1170). Any other is tried again, past the
+    /// faults a history queues.
+    Deny,
+    /// As [`Self::Deny`], and the file arrives later.
+    DenyLate,
     LandThenFail,
     /// The writer sees an error and the file arrives later.
     Delay,
@@ -214,9 +232,11 @@ struct Faults {
 }
 
 /// A store that fails on command and records every file it was ever given,
-/// deleted since or not, so a second write to one key is noticed. Whoever
-/// asks anything of it waits a moment for the answer, as of any store, so
-/// that what is done at once takes turns.
+/// deleted since or not, so a second write to one key is noticed: one is
+/// let be only where it is another try of the put of a head file (see
+/// [`SimBlobs::note_written`]). Whoever asks anything of it waits a moment
+/// for the answer, as of any store, so that what is done at once takes
+/// turns.
 #[derive(Debug)]
 struct SimBlobs {
     clean: Arc<dyn Blobs>,
@@ -228,7 +248,11 @@ struct SimBlobs {
     /// How many files had ever landed when the store was last asked to
     /// list them, which only a clean asks.
     listed: AtomicUsize,
-    delayed: Mutex<Vec<(String, Bytes)>>,
+    /// Each put to be made late, and for a head file given up, how many
+    /// head keys had been named when it was.
+    delayed: Mutex<Vec<(String, Bytes, Option<usize>)>>,
+    /// The puts of head files refused for good.
+    given_up: AtomicUsize,
     rewritten: Mutex<Vec<String>>,
     /// The deletes given up by whoever asked for them, which the store has
     /// yet to make.
@@ -263,6 +287,8 @@ struct SimBlobs {
     /// position as it was when it was last asked.
     record: Arc<Mutex<Option<u64>>>,
     asked_under: Mutex<BTreeMap<String, Option<u64>>>,
+    /// The key of every head the coordinator has recorded.
+    named: Arc<Mutex<BTreeSet<String>>>,
     /// Whether a checkpoint's next uploads are to wait, and where:
     /// `waiting` is told when they do, and they go on once `resumed` is.
     pausing: Mutex<Option<Pause>>,
@@ -317,10 +343,42 @@ const WINDOW: usize = 6;
 const GRACE: usize = WINDOW + 2;
 
 impl SimBlobs {
-    async fn land(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
-        if !self.written.lock().unwrap().insert(key.to_string()) {
+    /// Note that `bytes` are written under `key`, and, if a file was
+    /// written there before, whether that is a second write.
+    ///
+    /// A writer puts a head file again, under the same key, while the store
+    /// fails it (DW-1170). Such a try is let be only if its bytes are the
+    /// ones first written, no head has ever named the key, and no delete of
+    /// it was ever asked for.
+    ///
+    /// `late` is a request the store makes after whoever sent it gave it
+    /// up. A later try has then written the key already, and may have had
+    /// it committed, and a clean may have asked for its delete or made it.
+    /// The late one is let be if its bytes are the ones first written,
+    /// whatever became of the key since. A head that names it loads as it
+    /// did. A file put back after its delete is one no head needs, young
+    /// and under an old position, which a clean walks past (DW-681) and
+    /// deletes once it is old.
+    fn note_written(&self, key: &str, bytes: &Bytes, late: bool) {
+        if self.written.lock().unwrap().insert(key.to_string()) {
+            return;
+        }
+        let head = key.ends_with(".log") || key.ends_with(".manifest");
+        let same = self.shadow.lock().unwrap().get(key) == Some(bytes);
+        let unused = !self.named.lock().unwrap().contains(key)
+            && !self.asked_under.lock().unwrap().contains_key(key);
+        if !(head && same && (late || unused)) {
             self.rewritten.lock().unwrap().push(key.to_string());
         }
+    }
+
+    async fn land(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.note_written(key, &bytes, false);
+        self.store_landed(key, bytes).await
+    }
+
+    /// Store what was noted written under `key`.
+    async fn store_landed(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
         {
             let mut landed = self.landed.lock().unwrap();
             let before = landed.len();
@@ -347,11 +405,19 @@ impl SimBlobs {
         (asked, self.deleted.load(Ordering::SeqCst))
     }
 
-    async fn deliver_delayed(&self) {
+    /// Make the puts given up, and say how many of them were of head files
+    /// given up before a later writer's commit.
+    async fn deliver_delayed(&self) -> usize {
         let delayed = std::mem::take(&mut *self.delayed.lock().unwrap());
-        for (key, bytes) in delayed {
-            self.land(&key, bytes).await.unwrap();
+        let mut overtaken = 0;
+        for (key, bytes, given_up) in delayed {
+            // Its writer closed, so what was named since is a later one's.
+            let named = self.named.lock().unwrap().len();
+            overtaken += usize::from(given_up.is_some_and(|then| named > then));
+            self.note_written(&key, &bytes, true);
+            self.store_landed(&key, bytes).await.unwrap();
         }
+        overtaken
     }
 
     async fn remove(&self, key: &str) -> vellev_storage::Result<()> {
@@ -429,8 +495,18 @@ impl Blobs for SimBlobs {
             Some(PutFault::Refuse) => Err(lost()),
             Some(PutFault::LandThenFail) => self.land(key, bytes).await.and(Err(lost())),
             Some(PutFault::Delay) => {
-                self.delayed.lock().unwrap().push((key.to_string(), bytes));
+                (self.delayed.lock().unwrap()).push((key.to_string(), bytes, None));
                 Err(lost())
+            }
+            Some(PutFault::Deny) => {
+                self.given_up.fetch_add(usize::from(head), Ordering::SeqCst);
+                Err(denied())
+            }
+            Some(PutFault::DenyLate) => {
+                self.given_up.fetch_add(usize::from(head), Ordering::SeqCst);
+                let then = head.then(|| self.named.lock().unwrap().len());
+                (self.delayed.lock().unwrap()).push((key.to_string(), bytes, then));
+                Err(denied())
             }
         };
         if pause == Some(Pause::After) {
@@ -654,13 +730,13 @@ impl Blobs for BackupBlobs {
                 self.landed(key, &bytes);
                 Ok(())
             }
-            Some(PutFault::Refuse) => Err(lost()),
+            Some(PutFault::Refuse | PutFault::Deny) => Err(lost()),
             Some(PutFault::LandThenFail) => {
                 self.clean.put(key, bytes.clone()).await?;
                 self.landed(key, &bytes);
                 Err(lost())
             }
-            Some(PutFault::Delay) => {
+            Some(PutFault::Delay | PutFault::DenyLate) => {
                 (self.delayed.lock().unwrap()).push((key.to_string(), bytes, false));
                 Err(lost())
             }
@@ -686,8 +762,8 @@ impl Blobs for BackupBlobs {
         }
         let fault = self.faults.lock().unwrap().pop_front();
         match fault {
-            Some(PutFault::Refuse) => Err(lost()),
-            Some(PutFault::Delay) => {
+            Some(PutFault::Refuse | PutFault::Deny) => Err(lost()),
+            Some(PutFault::Delay | PutFault::DenyLate) => {
                 (self.delayed.lock().unwrap()).push((key.to_string(), bytes, true));
                 Err(lost())
             }
@@ -846,6 +922,12 @@ impl Coordinator for StaleView {
     }
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {
         self.inner.committed(key).await
+    }
+    async fn committed_held(
+        &self,
+        key: &PartitionKey,
+    ) -> Result<Option<(Committed, Option<NodeId>)>, CoordinatorError> {
+        self.inner.committed_held(key).await
     }
     async fn cleaned(
         &self,
@@ -1203,6 +1285,8 @@ struct SimCoordinator {
     /// The record of what cleans deleted below, as the store sees it when
     /// each delete is asked for.
     record: Arc<Mutex<Option<u64>>>,
+    /// The key of every head recorded, as the store sees it.
+    named: Arc<Mutex<BTreeSet<String>>>,
     /// Every record a clean asked for, and whether it was made.
     records: Mutex<Vec<(Cleaned, bool)>>,
     /// What the coordinator answers a reading of the record with instead
@@ -1293,6 +1377,9 @@ impl Coordinator for SimCoordinator {
                 self.recorded.fetch_add(1, Ordering::SeqCst);
                 let restores = usize::from(commit.restore.is_some());
                 self.restores.fetch_add(restores, Ordering::SeqCst);
+                if let Some(key) = &commit.manifest {
+                    self.named.lock().unwrap().insert(key.0.clone());
+                }
                 let mut heads = self.heads.lock().unwrap();
                 let newest = heads.last().map(|head: &Head| head.position);
                 if let Some(key) = commit
@@ -1338,6 +1425,12 @@ impl Coordinator for SimCoordinator {
     }
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {
         self.clean.committed(key).await
+    }
+    async fn committed_held(
+        &self,
+        key: &PartitionKey,
+    ) -> Result<Option<(Committed, Option<NodeId>)>, CoordinatorError> {
+        self.clean.committed_held(key).await
     }
     async fn cleaned(
         &self,
@@ -2340,6 +2433,9 @@ impl vellev_storage::backups::Held for Held {
     async fn held(&self) -> vellev_storage::Result<bool> {
         Ok(true)
     }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
     fn still(&self) -> bool {
         true
     }
@@ -2419,6 +2515,12 @@ struct Made {
     stale_held: usize,
     stale_notes_fenced: usize,
     stale_stalls_fenced: usize,
+    /// Puts of head files refused for good, those of them that landed late,
+    /// before the history's end, after a later writer had committed, and
+    /// takeovers made because the newest writer was closed (DW-1170).
+    given_up: usize,
+    overtaken: usize,
+    closed_takeovers: usize,
 }
 
 impl Made {
@@ -2462,6 +2564,9 @@ impl Made {
             stale_held: self.stale_held + other.stale_held,
             stale_notes_fenced: self.stale_notes_fenced + other.stale_notes_fenced,
             stale_stalls_fenced: self.stale_stalls_fenced + other.stale_stalls_fenced,
+            given_up: self.given_up + other.given_up,
+            overtaken: self.overtaken + other.overtaken,
+            closed_takeovers: self.closed_takeovers + other.closed_takeovers,
         }
     }
 }
@@ -2527,6 +2632,7 @@ impl World {
         let faults = Arc::new(Mutex::new(Faults::default()));
         let sent = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::new(Mutex::new(None));
+        let named = Arc::new(Mutex::new(BTreeSet::new()));
         let coordinator = Arc::new(SimCoordinator {
             clean: cluster.coordinator.clone(),
             clock: cluster.clock.clone(),
@@ -2538,6 +2644,7 @@ impl World {
             unfenced: Mutex::default(),
             sent: sent.clone(),
             record: record.clone(),
+            named: named.clone(),
             records: Mutex::default(),
             answering: Mutex::default(),
             above_cap: Mutex::default(),
@@ -2550,6 +2657,7 @@ impl World {
             written: Mutex::default(),
             listed: AtomicUsize::new(0),
             delayed: Mutex::default(),
+            given_up: AtomicUsize::new(0),
             rewritten: Mutex::default(),
             held: Mutex::default(),
             unanswered: AtomicUsize::new(0),
@@ -2564,6 +2672,7 @@ impl World {
             sent,
             record,
             asked_under: Mutex::default(),
+            named,
             pausing: Mutex::default(),
             waiting: tokio::sync::Notify::new(),
             resumed: tokio::sync::Notify::new(),
@@ -3105,6 +3214,7 @@ impl World {
             Who::Any(pick) => pick % self.seats.len(),
             Who::Current => {
                 if !self.seats[self.seats.len() - 1].open {
+                    self.made.closed_takeovers += 1;
                     self.take_over().await;
                 }
                 self.seats.len() - 1
@@ -4018,7 +4128,9 @@ impl World {
                 .extend(std::iter::repeat_n(fault, times)),
             Action::FailReads(times) => self.faults.lock().unwrap().failing_gets += times,
             Action::FailRecord(fault) => self.faults.lock().unwrap().records.push_back(fault),
-            Action::DeliverDelayed => self.blobs.deliver_delayed().await,
+            Action::DeliverDelayed => {
+                self.made.overtaken += self.blobs.deliver_delayed().await;
+            }
             Action::DelayDelete(after) => {
                 self.faults.lock().unwrap().held_delete = Some(after);
                 self.made.delays += 1;
@@ -4560,7 +4672,8 @@ impl World {
     /// are every head a restore may go to and some more. A clean with no
     /// grace, which no node makes, was to keep only the newest.
     ///
-    /// A file once written is never written again, so a head that loaded
+    /// A file once written is never written again with other bytes, so a
+    /// head that loaded
     /// loads until the store deletes something: each is loaded when it is
     /// first seen and again whenever a delete has been made since. The
     /// newest is `committed`, read already as the truth.
@@ -4737,6 +4850,7 @@ async fn simulate(
     let (held, took) = world.blobs.deliver_held_deletes().await;
     world.made.held += held;
     world.made.late += took;
+    world.made.given_up = world.blobs.given_up.load(Ordering::SeqCst);
     world.made.passed = world.in_reach();
     world.made.stale_notes_fenced = world.stale_fences.notes.load(Ordering::SeqCst);
     world.made.stale_stalls_fenced = world.stale_fences.stalls.load(Ordering::SeqCst);
@@ -4904,6 +5018,65 @@ proptest! {
     }
 }
 
+/// A history of the partition with its commits shipped, in which head files
+/// are given up too (DW-1170): [`action`] and [`shipping_action`], a put
+/// refused for good and now and then made late, and a node taken over from
+/// shipping on after its successor's write. Apart from [`histories`] and
+/// [`shipping_histories`], whose fixed seeds their canaries keep.
+fn given_up_histories() -> impl Strategy<Value = (Clocks, Vec<Action>)> {
+    let give_up = prop_oneof![Just(PutFault::Deny), Just(PutFault::DenyLate)];
+    let stale = vec![Action::Takeover, written(), Action::ShipStale(5)];
+    let part = prop_oneof![
+        12 => action().prop_map(|action| vec![action]),
+        8 => shipping_action().prop_map(|action| vec![action]),
+        2 => give_up.prop_map(|fault| vec![Action::FailUpload(fault)]),
+        1 => Just(stale),
+    ];
+    let actions = prop::collection::vec(part, 1..60).prop_map(|parts| {
+        let mut history = vec![
+            Action::BackupCreatesAtMost(HEADERS_FIT),
+            written(),
+            flushed(),
+            Action::BeginShipping,
+        ];
+        history.extend(parts.concat());
+        history
+    });
+    let clocks =
+        (-3..=3i64, -AHEAD..=0).prop_map(|(coordinator, node)| Clocks { coordinator, node });
+    (clocks, actions)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        // As for the shipping histories.
+        failure_persistence: Some(Box::new(
+            proptest::test_runner::FileFailurePersistence::WithSource("proptest-regressions"),
+        )),
+        ..ProptestConfig::with_cases(256)
+    })]
+
+    #[test]
+    fn no_history_of_puts_given_up_loses_a_write_or_ships_what_was_not_committed(
+        history in given_up_histories()
+    ) {
+        run_on(history, None).map_err(TestCaseError::fail)?;
+    }
+}
+
+#[test]
+fn puts_given_up_are_met_with_shipping_and_break_nothing() {
+    let (violation, made) = first_violation_in(given_up_histories(), 200, None);
+    writeln!(std::io::stderr(), "puts given up: {made:?}").unwrap();
+    assert_eq!(violation, None);
+    // Each about half what the fixed seed makes: 388, 11, 246 and 228.
+    assert!(made.given_up > 190 && made.overtaken > 5, "{made:?}");
+    assert!(
+        made.closed_takeovers > 120 && made.stale_shipped > 110,
+        "{made:?}"
+    );
+}
+
 /// A handover re-ships the base (bootstrap note F): the old node's
 /// create of the base's link was answered as failed and landed later, so
 /// nothing of the run was noted; the node that takes the partition over
@@ -5031,20 +5204,32 @@ fn caught_shipping(canary: Canary) -> String {
 
 #[test]
 fn the_checker_passes_healthy_shipping_and_catches_a_broken_backup() {
-    let (violation, made) = first_violation_in(shipping_histories(), 200, None);
+    // Twice the histories a canary's run takes, for the counts below to
+    // have room over their floors.
+    let (violation, made) = first_violation_in(shipping_histories(), 400, None);
+    // Written past the test harness's capture, so that a passing run shows
+    // how far over its floor each count is.
+    writeln!(std::io::stderr(), "healthy shipping: {made:?}").unwrap();
     assert_eq!(violation, None);
     // Shipping is done in earnest: commits and checkpoints shipped, the
     // watermark checked, and batches failed by the store and tried again.
     assert!(
-        made.shipped > 50 && made.shipped_checkpoints > 300 && made.watermarks > 300,
+        made.shipped > 100 && made.shipped_checkpoints > 600 && made.watermarks > 600,
         "{made:?}"
     );
-    assert!(made.ship_failed > 30, "{made:?}");
+    assert!(made.ship_failed > 60, "{made:?}");
     // Frames go inline and spill both.
-    assert!(made.inlined > 120 && made.spilled > 25, "{made:?}");
-    assert!(made.spilled_logs > 10, "{made:?}");
-    // And nodes taken over from ship on as they last saw the run.
-    assert!(made.stale_shipped > 10 && made.stale_failed > 5, "{made:?}");
+    assert!(made.inlined > 240 && made.spilled > 50, "{made:?}");
+    assert!(made.spilled_logs > 20, "{made:?}");
+    // And nodes taken over from ship on as they last saw the run. The floor
+    // on what they ship is not doubled with the histories: they measure 19,
+    // as a writer that tries a put again is taken over from less (DW-1170).
+    // Stale shipping is covered on purpose by
+    // `puts_given_up_are_met_with_shipping_and_break_nothing`.
+    assert!(
+        made.stale_shipped > 10 && made.stale_failed > 10,
+        "{made:?}"
+    );
 
     let dropped = caught_shipping(Canary::DropsLinks);
     assert!(
@@ -5378,6 +5563,83 @@ fn the_store_holds_a_delete_it_gave_up_and_makes_it_later() {
             blobs.clean.get("held").await.is_err() && blobs.clean.get("dropped").await.is_err()
         );
         assert_eq!(blobs.deliver_held_deletes().await, (0, 0));
+    });
+}
+
+/// What `SimBlobs::note_written` lets be, and what it still takes for a
+/// second write (DW-1170).
+#[test]
+fn a_head_file_put_again_is_let_be_only_as_another_try_of_its_put() {
+    paused().block_on(async {
+        let world = World::new(None).await;
+        let blobs = &world.blobs;
+        let first = || Bytes::from_static(b"A");
+        let other = || Bytes::from_static(b"B");
+        let caught = || std::mem::take(&mut *blobs.rewritten.lock().unwrap());
+        let name = |key: &str| blobs.named.lock().unwrap().insert(key.to_string());
+        assert!(caught().is_empty());
+
+        // The same bytes, under a key no head named and no delete asked for.
+        blobs.put("again.log", first()).await.unwrap();
+        blobs.put("again.log", first()).await.unwrap();
+        assert!(caught().is_empty());
+        // Other bytes.
+        blobs.put("again.log", other()).await.unwrap();
+        assert_eq!(caught(), ["again.log"]);
+        // A key a head has named.
+        blobs.put("named.manifest", first()).await.unwrap();
+        name("named.manifest");
+        blobs.put("named.manifest", first()).await.unwrap();
+        assert_eq!(caught(), ["named.manifest"]);
+        // A key whose delete was asked for.
+        blobs.put("gone.log", first()).await.unwrap();
+        blobs.delete("gone.log").await.unwrap();
+        blobs.put("gone.log", first()).await.unwrap();
+        assert_eq!(caught(), ["gone.log"]);
+        // A file that is no head file, which is put once.
+        blobs.put("once.segment", first()).await.unwrap();
+        blobs.put("once.segment", first()).await.unwrap();
+        assert_eq!(caught(), ["once.segment"]);
+
+        // A try given up that lands after the next was committed and its
+        // delete made, and one that does so with other bytes.
+        for (key, late, found) in [
+            ("late.log", first(), vec![]),
+            ("other.log", other(), vec!["other.log".to_string()]),
+            ("late.segment", first(), vec!["late.segment".to_string()]),
+        ] {
+            let delay = PutFault::Delay;
+            blobs.faults.lock().unwrap().puts.push_back(delay);
+            assert!(blobs.put(key, late).await.is_err());
+            blobs.put(key, first()).await.unwrap();
+            name(key);
+            blobs.delete(key).await.unwrap();
+            blobs.deliver_delayed().await;
+            assert_eq!(caught(), found);
+        }
+    });
+}
+
+/// The coordinator notes the key of every head it records for the store,
+/// one whose every answer was lost too.
+#[test]
+fn a_head_file_put_again_once_committed_is_a_second_write() {
+    paused().block_on(async {
+        let mut world = World::new(None).await;
+        let lost = Action::FailCommits(CommitFault::LoseResponse, 3);
+        for actions in [vec![written()], vec![lost, written()]] {
+            for action in actions {
+                world.step(action).await.unwrap();
+            }
+            let head = world.coordinator.heads.lock().unwrap().last().cloned();
+            let key = head.expect("a write makes a head").key.0;
+            let bytes = world.blobs.clean.get(&key).await.unwrap();
+            assert!(world.blobs.rewritten.lock().unwrap().is_empty());
+            world.blobs.put(&key, bytes).await.unwrap();
+            let caught = std::mem::take(&mut *world.blobs.rewritten.lock().unwrap());
+            assert_eq!(caught, [key]);
+        }
+        assert!(world.faults.lock().unwrap().commits.is_empty());
     });
 }
 
@@ -6328,10 +6590,25 @@ fn a_chain_manifest_lost_above_what_was_recorded_fails_the_clean_and_deletes_not
 /// a caller of `Writer::clean` with a short grace meets it.
 #[test]
 fn a_clean_succeeds_after_a_put_lands_late_under_an_old_position() {
+    a_late_log_is_cleaned_past(PutFault::DenyLate, 2);
+}
+
+/// As above, with the put tried again (DW-1170): the first try of it is
+/// given up and the next lands, so the writer stays and its log is
+/// committed, and deleted by the clean with the rest, before the first try
+/// lands and puts it back.
+#[test]
+fn a_clean_succeeds_after_a_try_of_a_put_lands_late_under_an_old_position() {
+    a_late_log_is_cleaned_past(PutFault::Delay, 1);
+}
+
+/// Trigger A with `fault` on the put of the second write's log, after
+/// which the partition has had `writers` writers.
+fn a_late_log_is_cleaned_past(fault: PutFault, writers: usize) {
     paused().block_on(async {
         let world = made(vec![
             written(),
-            Action::FailUpload(PutFault::Delay),
+            Action::FailUpload(fault),
             written(),
             written(),
             flushed(),
@@ -6341,6 +6618,7 @@ fn a_clean_succeeds_after_a_put_lands_late_under_an_old_position() {
             Action::Wait(7),
         ])
         .await;
+        assert_eq!(world.seats.len(), writers);
         assert!(world.cleans(graced()).await > 0);
         assert!(!world.blobs.delayed.lock().unwrap().is_empty());
         world.blobs.deliver_delayed().await;

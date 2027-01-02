@@ -8,8 +8,19 @@ cannot see.
 
 ## What stops a release
 
-A release is checked by every gate a commit to main is, and by one more:
-no dependency may have an advisory in the RustSec database that
+A release is checked by every gate a commit to main is, and by two more.
+
+The benchmark's hard gate is run on the commit released, on 100,000 rows
+and on 1,000,000. If it fails, is cancelled or times out, no crate is
+published and no image is named by the version, though a tag's push still
+pushes the image `sha-<commit>`, which does not wait for the benchmark. A
+run of Publish by hand tests the branch or tag it was started from, which
+need not be a tagged commit. If the cause lay outside the commit, as an
+error from Docker Hub does, use "Re-run failed jobs". If the benchmark
+really failed, fix it and tag the commit that does; if any crate is already
+published at that version, bump the version too.
+
+No dependency may have an advisory in the RustSec database that
 `deny.toml` does not ignore. No per-commit gate is held to that, so that
 an advisory reported overnight does not turn unrelated work red; the
 nightly checks it instead, and opens an issue while it fails. An
@@ -17,10 +28,10 @@ advisory reported the morning of a release therefore stops it, until the
 dependency is moved off or the advisory is ignored in `deny.toml` with
 its reason, a date to look at it again, and the owner's OK.
 
-The check reads `deny.toml` as the tagged commit has it, so running the
-stopped release again changes nothing: tag the commit that carries the
-fix, a new version or the same one moved to it. Running Publish by hand
-from main instead publishes the crates but does not name the image.
+The check reads `deny.toml` as the tagged commit has it, so running a
+release an advisory stopped again changes nothing: tag the commit that
+carries the fix, a new version or the same one moved to it. Running Publish
+by hand from main instead publishes the crates but does not name the image.
 
 ## 0.2.0
 
@@ -38,6 +49,17 @@ vellev's own client, to have the write made after a wait.
 `vellev_hand_over_waits_total` counts these waits, and
 `vellev_hand_over_waiting_bytes` is what waits now.
 
+While the store fails to take a tenant's log or checkpoint file, the node
+tries again before it gives the tenant's writer up. It starts no new try
+later than 15 seconds after the first, or half the lease if that is shorter
+(DW-1170). A try already under way is waited for until its upload ends or
+times out; a large file goes up in parts, so that can take longer than one
+request to the store. A write can therefore take longer where before it
+failed at once: usually up to about 20 seconds. If the store stops
+answering, a write could already take minutes, and can now take up to about
+15 seconds more. A client that times out first does not know whether the
+write was made. A refusal for permission is not tried again.
+
 A node notices that the coordinator's database was restored to an earlier
 time, or lost commits, and serves nothing from it until `vellev coordinator
 renew-era` is run (DW-997). A restore to about the last 10 seconds before it
@@ -45,6 +67,35 @@ is not noticed, and longer if the node's marks could not be put meanwhile.
 Migration `0014_database_mark.sql` adds a column. A node now needs the store
 to answer a listing before it starts. See `docs/runbook.md` and
 `docs/compatibility.md`.
+
+A node that kept a copy of a tenant for reads from before such a restore no
+longer answers a read that asks for the latest state, or for a position past
+what the copy has, from that copy once the database says the tenant is behind
+it (DW-1190). Before,
+the copy was taken for out of date and answered from, so a client could read
+rows the restore took back, with `renew-era` run or not. The copy is now let go
+and opened again from what the database says, and the read gets the restored
+rows. It is let go for this at most once a minute for each tenant. A read that
+finds the copy ahead again within that minute is answered with a 503 (`this
+node has not caught up with tenant ... as far as asked`), and is to be sent
+again; reads that ask for no more than the node has are answered as before, and
+are corrected within `follow_every`, a second by default, as the node follows
+the tenant, or, if a copy of that tenant was already let go in the last
+minute, once that minute is over. Each copy let go is logged as a warning, and
+`vellev_read_copy_reopened_total` counts them. This is a safety net. The steps
+in `docs/runbook.md` after a restore are still all of them.
+
+A write that changes nothing and names no request, one refused as it is
+committed for what the tenant holds among them, is now checked with the
+coordinator before it is answered (DW-1261). So it fails with 503 while
+Postgres cannot be reached, where a node still holding the tenant answered
+it before, and a tenant that has been removed is answered 404. Each group
+of such writes that commits nothing costs one read of the partition's row,
+asked again if it fails; the cost is not measured. Some refusals for good
+that a node makes before the commit, as of a write too large for the tenant
+or a model the node does not run, are now checked the same way, at the cost
+of one read each: they too answer 503 while Postgres cannot be reached. A
+refusal that says to try again later, as for a backlog, is not checked.
 
 Bring clients up to this release before the nodes: see
 `model_unavailable` below.
@@ -109,6 +160,28 @@ nothing written, until it ends. Once the 30 s are over, tries that keep
 giving up can hold reads off for another 60 s. A read that waits twice, as
 a text search can, may be counted twice in
 `vellev_reads_waited_for_writer_total`.
+
+On a node with a bound on unflushed rows a read copy now loads in parts,
+keeping no log it has applied, so that a long backlog is not held twice as
+it loads. The first pass over a backlog keeps at most about a quarter of the
+bound; a backlog larger than that may be read twice in full, the second time
+from the disk cache where it has room. A writer also waits for what a failed
+load of a copy still holds, however small: the exemption for a small copy
+does not apply to it. A read or write of the disk cache still under way as
+the load fails is not waited for, and can hold that file's bytes until the
+disk answers.
+
+Reads of a tenant that are waiting on the load of its read copy, when that
+load fails in storage, now all get its error, where before the next in line
+loaded again. A fault of the object store, or of the coordinator as the load
+asks it, or a local disk that does not answer, answers every one of them
+`503 unavailable` with no `Retry-After`,
+which the Rust client retries. Other faults, such as a file that is missing
+or corrupt, answer every one of them `500`, which it does not retry. A read
+asking afterwards loads afresh. A write can get such an error too, from a
+load already under way: on a node that has met a model it cannot run, a
+write that may need a vector made, to a tenant no node holds, reads the
+tenant first.
 
 A node that is killed while it builds those lots leaves what it stored, which
 is deleted only after a later commit. So that a node killed again and again
@@ -215,8 +288,8 @@ request of more than four and a half. The grace is how much longer than
 a tenant's restore window a file nothing reaches any more is kept, and it
 is all that keeps cleaning up from deleting a file a restore within the
 window names: it has to cover a file being written a few minutes before
-its commit (its upload, its copy to local disk and three tries to commit:
-3 minutes 51 seconds at most by default), a restore waiting up to a minute
+its commit (the tries to upload it, its copy to local disk and three tries
+to commit: 4 minutes 6 seconds at most by default), a restore waiting up to a minute
 for a clean-up to settle what it deletes, and what the clocks of the node,
 the store and Postgres differ by. A node left at the default, an hour,
 starts as before.
@@ -357,6 +430,20 @@ whole (write beside it and rename), so that none is read half-written.
   200,000 vectors about 140 B a row. With `VELLEV_MEMORY_MB` unchanged,
   a node lets the least recently used tenants go sooner than before;
   raise it by as much if the node has the memory to spare.
+- **A tenant is now counted at what opening it took**, where that is more
+  than its rows come to by size; where it is less, the reported figure is
+  lower but the rows still decide what is let go. What tenants being opened
+  hold counts too. For a tenant the node writes for, segments that a flush or
+  merge writes afterwards count by their rows alone until the tenant is opened
+  again; a read copy counts them at what loading them took. With `VELLEV_MEMORY_MB` unchanged a node can
+  let tenants go much sooner than before; raise it if the node has the
+  memory to spare. What loads and that correction alone put over the budget
+  lets go no tenant used in the last 30 seconds (longer for one slow to
+  open), nor the one used last, so the node can be over its budget:
+  `vellev_memory_over_budget` says by how many bytes. A load ending while a
+  sweep looked counts twice in that sweep, which can let go tenants one
+  count would have kept, and read high: alert only on several sweeps in a
+  row.
 - **A new code, `model_unavailable` (501)**, where a node used to answer
   `unavailable` (503): it cannot use the collection's embedding model as
   it is set up, and will not until someone puts that right. Nothing was
@@ -495,7 +582,9 @@ whole (write beside it and rename), so that none is read half-written.
   lately is not sent again, so a search by a new text that is turned
   away is counted once for that; further turn-aways of the same text are
   free, while its vector is kept (a text of up to 1,024 bytes whose
-  embedding succeeded, among the 1,024 asked last); and the search answered at last is counted like any other. Ask
+  embedding succeeded; the cache holds 1,024 texts and, when it is full,
+  drops the one first asked longest ago, asking it again not making it
+  newer); and the search answered at last is counted like any other. Ask
   again after the wait.
 - **A search waits at most ten seconds for its text to be embedded**
   (`VELLEV_EMBED_QUERY_SECS`, 120 at the most), by a model the node runs
@@ -673,6 +762,10 @@ whole (write beside it and rename), so that none is read half-written.
 - **A restarted node opens what it lately served before it is read**
   (`VELLEV_WARM_TENANTS`, 16; 0 for none): it keeps a list of those
   tenants in its cache directory and opens copies of them as it starts.
+  It stops once its share of the memory budget is filled, counting the tenants
+  being opened at that moment: one large open while the node starts can end it
+  early. What it had not come to drops off the list at its next write, so a
+  later start does not warm it either, unless it was used since.
   Opening a tenant fetches the logs it replays sixteen at a time, named by
   the commits the coordinator records, rather than one after another.
 - **Metrics for Prometheus**, on a listener of their own: set
@@ -770,6 +863,21 @@ whole (write beside it and rename), so that none is read half-written.
   once a restore is under way, allowance or none; should the restore fail,
   its segments are merged again.
   `vellev_merge_cap_short` and `vellev_segments_full_unclustered` are new.
+- **A node bounds what writes waiting for their commit hold**, by default a
+  sixteenth of its memory (`VELLEV_WAITING_WRITES_MB`, 0 for no bound). Busy
+  nodes and tenants get new 429s. 2 GiB nodes get new 413s too. By estimate,
+  on 2 GiB: rows of one number, 100 bytes of body each, from about 14 MiB;
+  `text[]` of one-letter texts from about 9 MiB; rows of 640 bytes of text
+  the node embeds at 768 dimensions from about 17,400. Smaller nodes get
+  more: long texts are counted about twice, so on 512 MiB, where the bound
+  is 32 MiB, a body over about 16 MiB of them is refused. A write with no
+  `Content-Length`, or of 256 KiB or less, never waits, so a busy node can
+  refuse it with 429 each time. So can a retry of a write already made,
+  until there is room. Over 256 KiB, send a `Content-Length`.
+- **A very slow upload can be refused**, with 408: the body of any request
+  but a query must arrive at 256 KiB a second once ten seconds have passed
+  (`VELLEV_LEAST_BODY_KIB_PER_SECOND`, 0 for no least speed). New:
+  `vellev_write_bodies_being_read_bytes`.
 - **A merge keeps its tenant.** A node over its memory budget no longer
   stops a merge to let its tenant go: a tenant whose merge has planned is
   kept, begins no further merge, and is let go once the merge ends, or

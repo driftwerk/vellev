@@ -39,6 +39,7 @@ use crate::format::{
     SegmentMeta, DEFAULT_MAX_FORMAT, FORMAT_VERSION, SUMMED_AT_ONCE,
 };
 use crate::freed::{off_the_async_threads, FreedOff};
+use crate::group::Kept;
 use crate::merge_builds::{
     FlushShare, HeldAt, MergeBuild, MergeBuilds, OnPool, Probe, Reservation, UnlessDeleted,
     Uploading, ASKS_EVERY, MERGE_BUILDS,
@@ -63,6 +64,15 @@ const COMMIT_ATTEMPTS: u32 = 3;
 const INDEX_REPAIR_AGAIN: Duration = Duration::from_secs(60);
 /// And at the most, however many have failed in a row.
 const INDEX_REPAIR_AGAIN_AT_MOST: Duration = Duration::from_secs(60 * 60);
+/// The longest after the first try to put a head file that another is begun,
+/// half the lease if that is shorter (DW-1170). It is under the time a node
+/// waits for another it forwarded a write to, and under the time a stop
+/// leaves the requests it admitted.
+const PUT_AGAIN_WITHIN: Duration = Duration::from_secs(15);
+/// The wait before the second try to put a head file, doubled before each
+/// try after it, up to [`PUT_AGAIN_MOST`].
+const PUT_AGAIN_FIRST: Duration = Duration::from_millis(500);
+const PUT_AGAIN_MOST: Duration = Duration::from_secs(4);
 /// How many rows a flush copies from memory while commits wait.
 const COPIED_AT_ONCE: usize = 4_096;
 /// How many segments a restore from another store is copying at once.
@@ -95,6 +105,30 @@ const CLEANING_AT_ONCE: usize = 16;
 /// from a store that answers as stores do, and no longer than anything
 /// that waits for it can well wait.
 const CLEANING_WITHIN: Duration = Duration::from_secs(60);
+/// How many files a clean's walk reads ahead in one window, at the most.
+const WALKED_AHEAD: usize = 4_096;
+/// How many bytes of logs a clean reads at once, by their listed sizes: a
+/// larger one is read alone, as is a checkpoint, which holds every answer
+/// remembered when it was made (DW-1052).
+const WALKED_AT_ONCE_BYTES: u64 = 4 << 20;
+/// The most that all the writers of a process keep of their chains from one
+/// clean to the next, between them, as reckoned here: the node's memory
+/// budget does not count it.
+const WALKED_KEPT_AT_MOST: usize = 16 << 20;
+/// The most the one writer with the turn keeps besides, as reckoned here.
+const WALKED_TURN_AT_MOST: usize = 64 << 20;
+/// The turn ends once its holder has not called for this long, and a writer
+/// waiting for it leaves the queue once it has not asked for as long.
+const WALK_TURN_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
+/// The turn ends this long after it began, if another writer waits for it.
+const WALK_TURN_AT_MOST: Duration = Duration::from_secs(6 * 60 * 60);
+/// What a kept link is reckoned at beside the names of the files it says.
+const WALKED_LINK_BYTES: usize = 256;
+/// What a listed file's name is reckoned at beside its own length.
+const WALKED_NAME_BYTES: usize = 96;
+/// What a log passed in a kept run is reckoned at: its hash, and the room a
+/// growing list leaves.
+const WALKED_PASSED_BYTES: usize = 16;
 
 /// How many times nodes with as much memory may die building lots of one
 /// backlog before it is replayed with none (DW-1052).
@@ -256,6 +290,9 @@ pub struct Partition {
     /// What a test has run as logs are replayed into this copy.
     #[cfg(test)]
     replaying: std::sync::Mutex<Option<Hook>>,
+    /// Run by each decode of a walk back, as a test asks.
+    #[cfg(test)]
+    decoding: std::sync::Mutex<Option<Hook>>,
     /// Where the partition's commits are recorded, if known: so that the
     /// logs a load replays can be fetched together, named by the commits'
     /// rows, rather than one after another, each named by the next.
@@ -340,6 +377,150 @@ async fn hear(
 ) {
     if let Some((key, Some(size))) = answers.recv().await {
         sizes.insert(key, usize::try_from(size).unwrap_or(usize::MAX));
+    }
+}
+
+/// A log fetched ahead: its key, what the walk back kept of it, and if that
+/// is nothing what it is stored as. The partition it was fetched through is
+/// last, so that one nobody takes lets the log go before the partition, and
+/// with it what a state is freed with (DW-1214): a tuple drops in order.
+type Fetched = Result<(String, Option<LogSegment>, Option<Bytes>, Arc<Partition>)>;
+
+/// What a walk back from the head left to apply to an empty partition, a run
+/// of logs at a time (DW-1052, DW-1214): see [`Partition::parts`].
+struct InParts {
+    partition: Arc<Partition>,
+    threads: Arc<account::Threads>,
+    rest: std::iter::Peekable<std::vec::IntoIter<(String, Option<LogSegment>)>>,
+    fetching: futures::stream::FuturesOrdered<Spawned<Fetched>>,
+    sizes: HashMap<String, usize>,
+    answers: tokio::sync::mpsc::UnboundedReceiver<(String, Option<u64>)>,
+    _asking: Spawned<()>,
+    costs: VecDeque<usize>,
+    queued: usize,
+    heard: usize,
+    taken: usize,
+    run: Vec<(String, LogSegment)>,
+    bytes: usize,
+    applied: usize,
+    checkpointed: usize,
+    total: usize,
+    ahead: usize,
+    rewind: Option<LogPosition>,
+    reached: Option<(String, LogPosition)>,
+    together: state::Together,
+}
+
+impl InParts {
+    /// Whether any log is left to apply.
+    fn more(&self) -> bool {
+        self.applied < self.total
+    }
+
+    /// Fetch and apply the next run of logs; `false` when none is left.
+    async fn apply_next(&mut self) -> Result<bool> {
+        let ahead = self.ahead;
+        loop {
+            while let Some((key, held)) = self.rest.peek() {
+                if self.taken < self.checkpointed && self.heard == self.taken {
+                    hear(&mut self.answers, &mut self.sizes).await;
+                    self.heard += 1;
+                }
+                let cost = match held {
+                    Some(_) => 0,
+                    None => self.sizes.get(key).copied().unwrap_or(ahead + 1),
+                };
+                let full = self.queued.saturating_add(cost) > ahead
+                    || self.fetching.len() == REPLAY_FETCHED_AHEAD;
+                if full && !self.fetching.is_empty() {
+                    break;
+                }
+                let Some((key, held)) = self.rest.next() else {
+                    break;
+                };
+                self.taken += 1;
+                self.queued += cost;
+                self.costs.push_back(cost);
+                // On a task of its own, so that it goes on while what the
+                // caller does between runs goes on.
+                let from = self.partition.clone();
+                self.fetching.push_back(Spawned::new(async move {
+                    let bytes = match held {
+                        Some(_) => None,
+                        None => Some(from.fetch(&key).await?),
+                    };
+                    Ok::<_, StorageError>((key, held, bytes, from))
+                }));
+            }
+            let Some(next) = self.fetching.next().await else {
+                return Ok(false);
+            };
+            self.queued -= self.costs.pop_front().unwrap_or(0);
+            let (key, held, stored, _) = next??;
+            // One the walk kept counts what it is stored as too.
+            let length = match &stored {
+                Some(bytes) => bytes.len(),
+                None => self.sizes.get(&key).copied().unwrap_or(0),
+            };
+            let (key, log) = match (held, stored) {
+                (Some(log), _) => (key, log),
+                (None, Some(stored)) => {
+                    let whole = self.partition.state.whole();
+                    let (decoded, _whole) = blocking_held(whole, move || {
+                        let log: Result<LogSegment> = decode(&key, Kind::Log, &stored);
+                        log.map(|log| (key, log))
+                    })
+                    .await?;
+                    decoded?
+                }
+                (None, None) => {
+                    return Err(StorageError::corrupt(&key, "a log to replay was not read"));
+                }
+            };
+            if let Some(after) = self.rewind.take() {
+                let head = log.prev.clone();
+                self.partition.changing(|now| now.rewound(after, head));
+            }
+            self.run.push((key, log));
+            self.bytes += length;
+            self.applied += 1;
+            let ends_checkpoint = self.applied == self.checkpointed;
+            if !(ends_checkpoint
+                || self.applied == self.total
+                || self.run.len() == REPLAYED_TOGETHER
+                || self.bytes >= ahead)
+            {
+                continue;
+            }
+            let published = self.partition.state.clone();
+            let logs = std::mem::take(&mut self.run);
+            let threads = self.threads.clone();
+            #[cfg(test)]
+            let replaying = self.partition.replaying.lock().expect("hook lock").clone();
+            let whole = published.whole();
+            let (most, _whole) = blocking_held(whole, move || {
+                let most = replay_runs(&published, &logs, &threads, || {
+                    #[cfg(test)]
+                    if let Some(Hook(then)) = &replaying {
+                        then();
+                    }
+                });
+                drop(logs);
+                most
+            })
+            .await?;
+            let most = most?;
+            account::holding(self.partition.read(State::unflushed_bytes));
+            self.together.tokenized_on = self.together.tokenized_on.max(most.tokenized_on);
+            self.together.coded_on = self.together.coded_on.max(most.coded_on);
+            self.bytes = 0;
+            if ends_checkpoint {
+                if let Some((key, position)) = self.reached.take() {
+                    self.partition.changing(|now| now.reached(&key, position))?;
+                }
+            }
+            return Ok(true);
+        }
     }
 }
 
@@ -564,6 +745,9 @@ struct Ahead {
     floor: Option<u64>,
     /// What may be held of the logs, if the walk is bounded.
     lean: Option<Arc<Lean>>,
+    /// Held by each of the walk's decodes under way, and let go after what
+    /// it made: see [`blocking_held`].
+    whole: Option<crate::freed::Whole>,
 }
 
 impl Ahead {
@@ -575,6 +759,7 @@ impl Ahead {
             incarnation: committed.incarnation,
             floor: None,
             lean: None,
+            whole: None,
         }
     }
 
@@ -643,6 +828,7 @@ impl Ahead {
             .filter(|key| !self.fetched.contains_key(key))
             .collect();
         let (lean, one) = (&self.lean, &tokio::sync::Mutex::new(()));
+        let whole = &self.whole;
         let budget = lean.as_ref().map(|lean| lean.budget());
         let budget = &budget;
         // One file by itself is fetched beside nothing, whatever its size.
@@ -686,15 +872,24 @@ impl Ahead {
                         };
                         let decoding = key.clone();
                         let lean = lean.clone();
-                        tokio::task::spawn_blocking(account::carried(move || {
+                        let whole = whole.clone();
+                        #[cfg(test)]
+                        let held = partition.decoding.lock().expect("hook lock").clone();
+                        let (head, _whole) = tokio::task::spawn_blocking(account::carried(move || {
+                            #[cfg(test)]
+                            if let Some(Hook(then)) = held {
+                                then();
+                            }
                             let mut head = decode_head(&decoding, &bytes);
                             if let (Some(lean), Ok(head)) = (&lean, &mut head) {
                                 lean.trim(&decoding, head);
                             }
-                            head
+                            // In this order: what was decoded goes first.
+                            (head, whole)
                         }))
                         .await
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()));
+                        head
                     }
                     Err(error) => Err(error),
                 };
@@ -706,6 +901,673 @@ impl Ahead {
             .await;
         self.fetched.extend(fetched);
         self.fetched.remove(key)
+    }
+}
+
+/// What a clean keeps of the chain below one of its files. Files are never
+/// written over, so what one said it says for good.
+enum Link {
+    /// A log, or a run of them walked already: `to` is the next file below,
+    /// and `passed` the hashes of the names of the run's other logs, by
+    /// which one that has gone missing since is noticed.
+    Logs {
+        to: Option<String>,
+        passed: Vec<u64>,
+    },
+    Checkpoint {
+        prev: Option<String>,
+        position: LogPosition,
+    },
+}
+
+impl Link {
+    fn bytes(&self, key: &str) -> usize {
+        let (next, passed) = match self {
+            Link::Logs { to, passed } => (to, passed.len()),
+            Link::Checkpoint { prev, .. } => (prev, 0),
+        };
+        let next = next.as_ref().map_or(0, String::len);
+        WALKED_LINK_BYTES + key.len() + next + passed * WALKED_PASSED_BYTES
+    }
+}
+
+/// The hash of a file's name that a kept run holds of each log it passed.
+fn hashed(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Link::Logs { passed, .. } => write!(f, "Logs({} passed)", passed.len()),
+            Link::Checkpoint { position, .. } => write!(f, "Checkpoint({position:?})"),
+        }
+    }
+}
+
+/// Room for what writers keep of their chains from one clean to the next:
+/// one limit for all that share it, as every writer of a process does, and
+/// one turn, whose holder keeps what there is no room for.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct WalkRoom {
+    most: usize,
+    taken: AtomicUsize,
+    turn_most: usize,
+    turns: std::sync::Mutex<Turns>,
+}
+
+/// Who has the turn, and who waits for it, first come first.
+#[derive(Debug, Default)]
+struct Turns {
+    holder: Option<TurnHeld>,
+    /// Each with when it last asked.
+    waiting: VecDeque<(u64, Instant)>,
+}
+
+#[derive(Debug)]
+struct TurnHeld {
+    writer: u64,
+    tenant: String,
+    /// What the holder keeps between calls. A call takes it out and puts it
+    /// back, and it is emptied here only between calls.
+    slot: Arc<std::sync::Mutex<Links>>,
+    /// Whether a call of the holder's is under way.
+    calling: bool,
+    since: Instant,
+    called: Instant,
+    /// How many links its walk had read at the end of its last call.
+    read: usize,
+}
+
+impl Turns {
+    fn purge(&mut self) {
+        self.waiting
+            .retain(|(_, asked)| asked.elapsed() < WALK_TURN_IDLE);
+    }
+
+    /// End the turn, saying why if the walk it was for has not finished.
+    fn end(&mut self, why: Option<&str>) {
+        let Some(held) = self.holder.take() else {
+            return;
+        };
+        *lock(&held.slot) = Links::default();
+        if let Some(why) = why {
+            tracing::warn!(
+                tenant = %held.tenant,
+                links_read = held.read,
+                why,
+                "a clean's long walk lost its turn before it ended"
+            );
+        }
+    }
+}
+
+impl WalkRoom {
+    pub fn of(most: usize) -> Arc<Self> {
+        Arc::new(Self {
+            most,
+            taken: AtomicUsize::new(0),
+            turn_most: WALKED_TURN_AT_MOST,
+            turns: std::sync::Mutex::default(),
+        })
+    }
+
+    /// How much of it is taken.
+    pub fn taken(&self) -> usize {
+        self.taken.load(Ordering::SeqCst)
+    }
+
+    fn shared() -> Arc<Self> {
+        static SHARED: std::sync::OnceLock<Arc<WalkRoom>> = std::sync::OnceLock::new();
+        SHARED.get_or_init(|| Self::of(WALKED_KEPT_AT_MOST)).clone()
+    }
+
+    fn take(&self, bytes: usize) -> bool {
+        let more = |taken: usize| taken.checked_add(bytes).filter(|after| *after <= self.most);
+        self.taken
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, more)
+            .is_ok()
+    }
+
+    fn give(&self, bytes: usize) {
+        self.taken.fetch_sub(bytes, Ordering::SeqCst);
+    }
+
+    /// As a call begins: what `writer` keeps under the turn, if it has it.
+    fn enter(&self, writer: u64) -> Option<Links> {
+        let mut turns = lock(&self.turns);
+        turns.purge();
+        let others = !turns.waiting.is_empty();
+        let held = turns.holder.as_mut().filter(|held| held.writer == writer)?;
+        if others && held.since.elapsed() >= WALK_TURN_AT_MOST {
+            turns.end(Some("it had had it for 6 h and another waits"));
+            return None;
+        }
+        held.calling = true;
+        held.called = Instant::now();
+        let links = std::mem::take(&mut *lock(&held.slot));
+        Some(links)
+    }
+
+    /// For `writer`, refused room part way through a call: whether the turn
+    /// is its own now. If not, it waits in the queue.
+    fn ask(&self, writer: u64, tenant: &str, slot: &Arc<std::sync::Mutex<Links>>) -> bool {
+        let mut turns = lock(&self.turns);
+        turns.purge();
+        let lapsed = turns.holder.as_ref().and_then(|held| {
+            if held.writer == writer || held.calling {
+                None
+            } else if held.called.elapsed() >= WALK_TURN_IDLE {
+                Some("it did not call for 2 h")
+            } else if held.since.elapsed() >= WALK_TURN_AT_MOST {
+                Some("it had had it for 6 h and another waits")
+            } else {
+                None
+            }
+        });
+        if lapsed.is_some() {
+            turns.end(lapsed);
+        }
+        if let Some(held) = &turns.holder {
+            if held.writer == writer {
+                return true;
+            }
+        }
+        let first = turns
+            .waiting
+            .front()
+            .is_none_or(|(next, _)| *next == writer);
+        if turns.holder.is_none() && first {
+            turns.waiting.retain(|(waiting, _)| *waiting != writer);
+            turns.holder = Some(TurnHeld {
+                writer,
+                tenant: tenant.to_string(),
+                slot: slot.clone(),
+                calling: true,
+                since: Instant::now(),
+                called: Instant::now(),
+                read: 0,
+            });
+            return true;
+        }
+        match turns.waiting.iter_mut().find(|(next, _)| *next == writer) {
+            Some((_, asked)) => *asked = Instant::now(),
+            None => turns.waiting.push_back((writer, Instant::now())),
+        }
+        false
+    }
+
+    /// As a call of the holder's ends, however it does.
+    fn leave(&self, writer: u64, links: Links, read: usize) {
+        let mut turns = lock(&self.turns);
+        if let Some(held) = turns.holder.as_mut().filter(|held| held.writer == writer) {
+            *lock(&held.slot) = links;
+            held.calling = false;
+            held.called = Instant::now();
+            held.read = read;
+        }
+    }
+
+    /// `writer` waits for no turn: its walk has ended, or is getting nowhere.
+    fn unqueue(&self, writer: u64) {
+        lock(&self.turns)
+            .waiting
+            .retain(|(waiting, _)| *waiting != writer);
+    }
+
+    /// End `writer`'s turn, if it has it.
+    fn end(&self, writer: u64, read: usize, why: Option<&str>) {
+        let mut turns = lock(&self.turns);
+        if let Some(held) = turns.holder.as_mut().filter(|held| held.writer == writer) {
+            held.read = read;
+            turns.end(why);
+        }
+    }
+
+    fn holds(&self, writer: u64) -> bool {
+        let turns = lock(&self.turns);
+        turns
+            .holder
+            .as_ref()
+            .is_some_and(|held| held.writer == writer)
+    }
+
+    /// `writer` is gone.
+    fn quit(&self, writer: u64) {
+        let mut turns = lock(&self.turns);
+        turns.waiting.retain(|(waiting, _)| *waiting != writer);
+        if turns
+            .holder
+            .as_ref()
+            .is_some_and(|held| held.writer == writer)
+        {
+            turns.end(Some("its writer was closed"));
+        }
+    }
+}
+
+/// Links of a chain, and the files its checkpoints list.
+#[derive(Default)]
+struct Links {
+    links: BTreeMap<String, Link>,
+    /// Each file a checkpoint read lists, once, with the position of the
+    /// newest that lists it: a clean that deletes below a position keeps the
+    /// files listed at or above it.
+    names: HashMap<String, LogPosition>,
+    /// What both are reckoned at.
+    bytes: usize,
+}
+
+impl std::fmt::Debug for Links {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Links")
+            .field("links", &self.links.len())
+            .field("names", &self.names.len())
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl Links {
+    /// What adding `link` under `key`, listing `listed`, would add.
+    fn cost(&self, key: &str, link: &Link, listed: &[String]) -> usize {
+        let names = listed
+            .iter()
+            .filter(|name| !self.names.contains_key(name.as_str()))
+            .map(|name| WALKED_NAME_BYTES + name.len());
+        link.bytes(key) + names.sum::<usize>()
+    }
+
+    fn insert(&mut self, key: String, link: Link, listed: Vec<String>) {
+        if let Link::Checkpoint { position, .. } = &link {
+            for name in listed {
+                match self.names.get_mut(&name) {
+                    Some(at) => *at = (*at).max(*position),
+                    None => {
+                        self.bytes += WALKED_NAME_BYTES + name.len();
+                        self.names.insert(name, *position);
+                    }
+                }
+            }
+        }
+        self.remove(&key);
+        self.bytes += link.bytes(&key);
+        self.links.insert(key, link);
+    }
+
+    fn remove(&mut self, key: &str) -> Option<Link> {
+        let link = self.links.remove(key)?;
+        self.bytes -= link.bytes(key);
+        Some(link)
+    }
+
+    /// Keep the links `wanted`. The names stay, which keeps no fewer files.
+    fn retain(&mut self, wanted: impl Fn(&str, &Link) -> bool) {
+        let bytes = &mut self.bytes;
+        self.links.retain(|key, link| {
+            let keep = wanted(key, link);
+            if !keep {
+                *bytes -= link.bytes(key);
+            }
+            keep
+        });
+    }
+
+    /// Forget the files listed only below `base`.
+    fn forget_below(&mut self, base: LogPosition) {
+        let bytes = &mut self.bytes;
+        self.names.retain(|name, at| {
+            let keep = *at >= base;
+            if !keep {
+                *bytes -= WALKED_NAME_BYTES + name.len();
+            }
+            keep
+        });
+        self.names.shrink_to_fit();
+    }
+
+    /// Join the run of logs at `key`, which is next below that at `first`,
+    /// to it.
+    fn absorb(&mut self, first: &str, key: &str) -> bool {
+        if !self.links.contains_key(first) {
+            return false;
+        }
+        let Some(Link::Logs { to, passed }) = self.remove(key) else {
+            return false;
+        };
+        let Some(Link::Logs {
+            to: below,
+            passed: run,
+        }) = self.links.get_mut(first)
+        else {
+            return false;
+        };
+        let before = below.as_ref().map_or(0, String::len) + run.len() * WALKED_PASSED_BYTES;
+        run.push(hashed(key));
+        run.extend(passed);
+        *below = to;
+        let after = below.as_ref().map_or(0, String::len) + run.len() * WALKED_PASSED_BYTES;
+        self.bytes = self.bytes + after - before;
+        true
+    }
+}
+
+/// What a writer's cleans have read of its partition's chain, kept from one
+/// call to the next so that a walk longer than one call is given ends
+/// after several.
+struct Walked {
+    /// This writer's name in the queue for the turn.
+    id: u64,
+    kept: Links,
+    /// What `kept` takes its room from, and gives it back to.
+    room: Arc<WalkRoom>,
+    /// How much of the room it has taken.
+    held: usize,
+    /// Where the turn keeps this writer's links between calls.
+    slot: Arc<std::sync::Mutex<Links>>,
+    /// How many links have been read since a walk last ended.
+    read: usize,
+    /// How many this call has read and kept for the next.
+    added: usize,
+    /// Whether this call got as far as asking for the turn.
+    asked: bool,
+}
+
+impl Walked {
+    fn within(room: Arc<WalkRoom>) -> Self {
+        static WRITERS: AtomicU64 = AtomicU64::new(0);
+        Self {
+            id: WRITERS.fetch_add(1, Ordering::Relaxed),
+            kept: Links::default(),
+            room,
+            held: 0,
+            slot: Arc::default(),
+            read: 0,
+            added: 0,
+            asked: false,
+        }
+    }
+
+    fn take(&mut self, bytes: usize) -> bool {
+        let taken = self.room.take(bytes);
+        if taken {
+            self.held += bytes;
+        }
+        taken
+    }
+
+    /// Give back the room that `kept` no longer fills.
+    fn settle(&mut self) {
+        let spare = self.held.saturating_sub(self.kept.bytes);
+        self.room.give(spare);
+        self.held -= spare;
+    }
+}
+
+impl Default for Walked {
+    fn default() -> Self {
+        Self::within(WalkRoom::shared())
+    }
+}
+
+impl Drop for Walked {
+    fn drop(&mut self) {
+        self.room.give(self.held);
+        self.room.quit(self.id);
+    }
+}
+
+impl std::fmt::Debug for Walked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Walked")
+            .field("kept", &self.kept)
+            .field("read", &self.read)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What is taken of a head as soon as it is decoded, and the rest of it let
+/// go: a checkpoint holds every answer remembered when it was made, and a
+/// log every row written (DW-1052).
+enum HeadRead {
+    Log(Option<String>),
+    Checkpoint(Option<String>, LogPosition, Vec<String>),
+}
+
+/// Where a walk goes from a link.
+enum Step {
+    Logs(Option<String>),
+    Checkpoint(Option<String>, LogPosition),
+}
+
+/// One call's walk. A link is in one of three places: kept by the writer in
+/// the room; kept under the turn, by the writer that has it; or else held
+/// for this call alone, and let go once walked.
+struct Walk<'a> {
+    walked: &'a mut Walked,
+    tenant: &'a str,
+    turn: Option<Links>,
+    passing: Links,
+    /// Whether this call has asked for the turn, and said it is full.
+    asked: bool,
+    said_full: bool,
+}
+
+impl Drop for Walk<'_> {
+    fn drop(&mut self) {
+        if let Some(links) = self.turn.take() {
+            self.walked
+                .room
+                .leave(self.walked.id, links, self.walked.read);
+        }
+    }
+}
+
+impl Walk<'_> {
+    fn all(&self) -> impl Iterator<Item = &Links> {
+        [
+            Some(&self.walked.kept),
+            self.turn.as_ref(),
+            Some(&self.passing),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.all().any(|links| links.links.contains_key(key))
+    }
+
+    /// Whether the link under `key` stays once this call ends.
+    fn keeps(&self, key: &str) -> bool {
+        self.walked.kept.links.contains_key(key)
+            || self
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.links.contains_key(key))
+    }
+
+    fn step(&self, key: &str) -> Option<Step> {
+        let link = self.all().find_map(|links| links.links.get(key))?;
+        Some(match link {
+            Link::Logs { to, .. } => Step::Logs(to.clone()),
+            Link::Checkpoint { prev, position } => Step::Checkpoint(prev.clone(), *position),
+        })
+    }
+
+    /// The walk has gone by `key`: let it go if nothing keeps it. The files
+    /// it listed stay named.
+    fn walked_past(&mut self, key: &str) {
+        self.passing.remove(key);
+    }
+
+    /// Take in what the file under `key` says.
+    fn keep(&mut self, key: String, head: HeadRead) {
+        let (link, listed) = match head {
+            HeadRead::Log(to) => {
+                let passed = Vec::new();
+                (Link::Logs { to, passed }, Vec::new())
+            }
+            HeadRead::Checkpoint(prev, position, listed) => {
+                (Link::Checkpoint { prev, position }, listed)
+            }
+        };
+        self.walked.read += 1;
+        let cost = self.walked.kept.cost(&key, &link, &listed);
+        if self.walked.take(cost) {
+            self.walked.kept.insert(key, link, listed);
+            self.walked.settle();
+            self.walked.added += 1;
+            return;
+        }
+        // Asked before anything read is let go for want of the turn.
+        if self.turn.is_none() && !self.asked {
+            self.asked = true;
+            self.walked.asked = true;
+            let walked = &self.walked;
+            if walked.room.ask(walked.id, self.tenant, &walked.slot) {
+                self.turn = Some(Links::default());
+            }
+        }
+        if let Some(turn) = self.turn.as_mut() {
+            if turn.bytes + turn.cost(&key, &link, &listed) <= self.walked.room.turn_most {
+                turn.insert(key, link, listed);
+                self.walked.added += 1;
+                return;
+            }
+            if !self.said_full {
+                self.said_full = true;
+                tracing::warn!(
+                    tenant = %self.tenant,
+                    links_read = self.walked.read,
+                    why = "the chain is longer than what can be kept of it",
+                    "a clean's long walk cannot keep all it reads: it ends only if the rest \
+                     can be read in one call"
+                );
+            }
+        }
+        self.passing.insert(key, link, listed);
+    }
+
+    fn absorb(&mut self, first: &str, key: &str) -> bool {
+        if self.walked.kept.links.contains_key(first) {
+            let joined = self.walked.kept.absorb(first, key);
+            self.walked.settle();
+            return joined;
+        }
+        self.turn
+            .as_mut()
+            .is_some_and(|turn| turn.absorb(first, key))
+    }
+
+    /// Whether a checkpoint at or above `base` lists `name`.
+    fn listed_above(&self, name: &str, base: LogPosition) -> bool {
+        self.all()
+            .any(|links| links.names.get(name).is_some_and(|at| *at >= base))
+    }
+}
+
+/// Fetch the head under `key` and take what a clean keeps of it.
+async fn read_head(partition: &Partition, key: &str) -> Result<HeadRead> {
+    let frame = partition.fetch(key).await?;
+    let decoding = key.to_string();
+    tokio::task::spawn_blocking(account::carried(move || {
+        Ok::<_, StorageError>(match decode_head(&decoding, &frame)? {
+            Head::Log(log) => HeadRead::Log(log.prev),
+            Head::Manifest(manifest) => {
+                let listed = listed_by(&manifest).map(str::to_string).collect();
+                HeadRead::Checkpoint(manifest.prev, manifest.position, listed)
+            }
+        })
+    }))
+    .await
+    .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()))
+}
+
+/// What a clean reads ahead of its walk from: the logs and checkpoints it
+/// listed, in order of position.
+struct Listing<'a> {
+    chain: Vec<(&'a Listed, LogPosition)>,
+    /// How many files the next window takes.
+    window: usize,
+}
+
+impl Listing<'_> {
+    /// Read ahead of a walk that has reached `key`: what is listed from
+    /// there down, newest first, a window of it, each taken in as soon as it
+    /// is read, so that a call given up keeps it. A log names the file
+    /// before it, so from a log it takes logs down to the next checkpoint.
+    /// A checkpoint names the checkpoint before it, never a log, so from one
+    /// it takes checkpoints down to the newest at or below `floor`. What
+    /// cannot be read is left for the walk to fetch alone, and to fail on.
+    async fn read_ahead(
+        &mut self,
+        partition: &Partition,
+        walk: &mut Walk<'_>,
+        key: &str,
+        floor: LogPosition,
+    ) {
+        let Some(at) = Layout(&partition.key).position(key) else {
+            return;
+        };
+        let upto = self.chain.partition_point(|(_, position)| *position <= at);
+        let from_checkpoint = crate::blobs::named_as_checkpoint(key);
+        let mut next: Vec<(String, u64)> = Vec::new();
+        for (file, position) in self.chain[..upto].iter().rev() {
+            let checkpoint = crate::blobs::named_as_checkpoint(&file.key);
+            if from_checkpoint && !checkpoint {
+                continue;
+            }
+            if !walk.contains(&file.key) {
+                next.push((file.key.clone(), file.size));
+            }
+            let last = checkpoint && (!from_checkpoint || *position <= floor);
+            if last || next.len() >= self.window {
+                break;
+            }
+        }
+        self.window = (self.window * 2).min(WALKED_AHEAD);
+        let mut next = next.into_iter().peekable();
+        let mut under_way = futures::stream::FuturesUnordered::new();
+        let mut bytes = 0;
+        // Whether what is under way is a checkpoint, which is read alone.
+        let mut alone = false;
+        loop {
+            while !alone {
+                let Some((key, size)) = next.peek() else {
+                    break;
+                };
+                let checkpoint = crate::blobs::named_as_checkpoint(key);
+                let room = under_way.is_empty()
+                    || (!checkpoint
+                        && under_way.len() < FETCHED_AT_ONCE
+                        && bytes + size <= WALKED_AT_ONCE_BYTES);
+                if !room {
+                    break;
+                }
+                let Some((key, size)) = next.next() else {
+                    break;
+                };
+                alone = checkpoint;
+                bytes += size;
+                under_way.push(async move {
+                    let read = read_head(partition, &key).await;
+                    (key, size, read)
+                });
+            }
+            let Some((key, size, read)) = under_way.next().await else {
+                break;
+            };
+            bytes -= size;
+            alone = false;
+            if let Ok(head) = read {
+                walk.keep(key, head);
+            }
+        }
     }
 }
 
@@ -952,6 +1814,136 @@ impl Partition {
         Ok(partition)
     }
 
+    /// As [`Self::advance_reusing`] for the first load of an empty
+    /// partition: the walk back keeps at most about `part_bytes` of logs,
+    /// decoded; a backlog larger than that may be read twice in full, the
+    /// second time from the disk cache where it has room. Of the logs not
+    /// kept, about a quarter of `part_bytes`, as stored, is held ahead of the
+    /// one applied. No log is kept once applied (DW-1214).
+    async fn load_in_parts(
+        self: &Arc<Self>,
+        committed: &Committed,
+        part_bytes: usize,
+    ) -> Result<()> {
+        // Nothing committed, so nothing to hold in parts.
+        if committed.manifest.is_none() {
+            self.advance_reusing(committed, Loading::default()).await?;
+            return Ok(());
+        }
+        let lean = Arc::new(Lean::new(part_bytes));
+        let start = LogPosition::default();
+        let tail = self
+            .tail(committed, start, None, |_| {}, Some(lean.clone()))
+            .await?
+            .ok_or_else(|| {
+                StorageError::corrupt(
+                    &Layout(&self.key).prefix(),
+                    "its history does not reach the start of the log",
+                )
+            })?;
+        *self.seen.lock().await = committed.generation;
+        let mut parts = self.parts(tail, &lean, part_bytes).await?;
+        while parts.apply_next().await? {}
+        self.with_epoch(committed.epoch);
+        self.replayed_together(parts.together);
+        // Only now does the load hold no more than the copy does.
+        drop(parts);
+        if let Some(holds) = account::net() {
+            self.changing(|state| state.charge_memtable(holds));
+        }
+        Ok(())
+    }
+
+    /// What applies `tail`, walked back under `lean`, to this empty
+    /// partition a run of logs at a time. The checkpoint, if the walk
+    /// reached one, is loaded here.
+    async fn parts(
+        self: &Arc<Self>,
+        tail: Tail,
+        lean: &Lean,
+        part_bytes: usize,
+    ) -> Result<InParts> {
+        let threads = account::Threads::of_the_current_account(Decodes::shared().slots());
+        let threads = Arc::new(threads.map_err(StorageError::Background)?);
+        let stripped = std::mem::take(&mut *lean.stripped.lock().expect("stripped lock"));
+        let newer = tail.logs.into_iter().map(|(key, log)| {
+            let log = (!stripped.contains(&key)).then_some(log);
+            (key, log)
+        });
+        // The checkpoint's own logs to replay come first, applied to the
+        // state its segments hold, which then stands at the checkpoint.
+        let mut replay = Vec::new();
+        let mut reached = None;
+        let mut rewind = None;
+        if let Some((key, mut manifest)) = tail.checkpoint {
+            replay = std::mem::take(&mut manifest.replay);
+            let (position, after) = (manifest.position, manifest.replay_after);
+            let state = self.restore(&key, manifest, HashMap::new(), None).await?;
+            self.changing(|now| *now = state);
+            if !replay.is_empty() {
+                (rewind, reached) = (Some(after), Some((key, position)));
+            }
+        }
+        let checkpointed = replay.len();
+        let logs: Vec<(String, Option<LogSegment>)> = replay
+            .into_iter()
+            .map(|key| (key, None))
+            .chain(newer)
+            .collect();
+        let total = logs.len();
+        // Fetched ahead of the one applied only as far as their stored
+        // bytes keep within a part of a lot, and only decoded as each is
+        // applied. The next is always fetched, however large. The walk back
+        // read the sizes of the logs it passed; the store is asked for those
+        // of the logs a checkpoint replays, and one it cannot say is taken
+        // to fill the part alone.
+        let ahead = part_bytes / 4;
+        let sizes = std::mem::take(&mut *lean.sizes.lock().expect("sizes lock"));
+        // The sizes of those a checkpoint replays are asked on a task of
+        // their own, in the order they are read, while the reads go on.
+        let listed: Vec<String> = logs[..checkpointed]
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect();
+        let (answer, answers) = tokio::sync::mpsc::unbounded_channel();
+        let asked = self.clone();
+        let asking = Spawned::new(async move {
+            let mut sizes = futures::stream::iter(listed)
+                .map(|key| {
+                    let asked = asked.clone();
+                    async move { (asked.size_of(&key).await, key) }
+                })
+                .buffered(SIZES_ASKED_AT_ONCE);
+            while let Some((size, key)) = sizes.next().await {
+                if answer.send((key, size)).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(InParts {
+            partition: self.clone(),
+            threads,
+            rest: logs.into_iter().peekable(),
+            fetching: Default::default(),
+            sizes,
+            answers,
+            _asking: asking,
+            costs: VecDeque::new(),
+            queued: 0,
+            heard: 0,
+            taken: 0,
+            run: Vec::new(),
+            bytes: 0,
+            applied: 0,
+            checkpointed,
+            total,
+            ahead,
+            rewind,
+            reached,
+            together: state::Together::default(),
+        })
+    }
+
     /// Load the partition as committed, taking the segments `loading`
     /// holds as loaded already rather than reading them again.
     async fn load_reusing(
@@ -975,6 +1967,8 @@ impl Partition {
             seen: Arc::new(Mutex::new(Generation(0))),
             #[cfg(test)]
             replaying: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            decoding: std::sync::Mutex::new(None),
             commits: None,
             replayed: std::sync::Mutex::default(),
         }
@@ -1215,7 +2209,10 @@ impl Partition {
             // and not failed as a damaged file.
             kept @ (None | Some(Mapped::Gone)) => {
                 let (name, bytes) = (key.to_string(), self.blobs.get(key).await?);
-                let column = blocking(move || Column::decode(&name, &bytes)).await??;
+                let whole = self.state.whole();
+                let (column, _whole) =
+                    blocking_held(whole, move || Column::decode(&name, &bytes)).await?;
+                let column = column?;
                 // None is a store that keeps no copy to vanish.
                 if kept.is_some() {
                     CacheCounts::process().vector_held();
@@ -1449,13 +2446,30 @@ impl Partition {
         committed: &Committed,
         loading: Loading<'_>,
     ) -> Result<LogPosition> {
+        match self.advance_judging(committed, loading).await? {
+            CaughtUp::To(position) => Ok(position),
+            CaughtUp::Behind(stood) => Ok(stood.position),
+        }
+    }
+
+    /// As [`Self::advance_reusing`], saying which it found: this copy
+    /// brought up to a position, or the reading older than the copy.
+    async fn advance_judging(
+        &self,
+        committed: &Committed,
+        loading: Loading<'_>,
+    ) -> Result<CaughtUp> {
         let mut seen = self.seen.clone().lock_owned().await;
         let (position, head) = self.read(State::at);
         let target = committed.manifest.as_ref().map(|head| head.0.as_str());
         let stale = committed.generation < *seen
             || (committed.generation == *seen && committed.log_position < position);
         if stale {
-            return Ok(position);
+            // Taken under the lock that judged it: where the copy was then.
+            return Ok(CaughtUp::Behind(Stood {
+                generation: *seen,
+                position,
+            }));
         }
         if committed.incarnation != self.incarnation {
             return Err(StorageError::Diverged { head });
@@ -1473,7 +2487,7 @@ impl Partition {
         if committed.log_position == position && target == head.as_deref() {
             *seen = committed.generation;
             self.with_epoch(committed.epoch);
-            return Ok(position);
+            return Ok(CaughtUp::To(position));
         }
         if committed.log_position <= position {
             return Err(lost());
@@ -1509,16 +2523,23 @@ impl Partition {
                         let replaying = self.replaying.lock().expect("hook lock").clone();
                         // The turn to catch up is held until what is replayed is
                         // published, or this is given up and the replay ends.
-                        let (state, together, _seen) = blocking(move || {
+                        let whole = self.state.whole();
+                        let (replayed, _whole) = blocking_held(whole, move || {
                             #[cfg(test)]
                             if let Some(Hook(then)) = replaying {
                                 then();
                             }
-                            let together = threads.replay(|| state.apply_together(&logs))?;
-                            Ok::<_, StorageError>((state, together, seen))
+                            let together = threads.replay(|| state.apply_together(&logs));
+                            drop(logs);
+                            Ok::<_, StorageError>((state, together?, seen))
                         })
-                        .await??;
+                        .await?;
+                        let (state, together, _seen) = replayed?;
                         self.replayed_together(together);
+                        let mut state = state;
+                        if let Some(holds) = account::net() {
+                            state.charge_memtable(holds);
+                        }
                         let replaced = self.changing(|now| std::mem::replace(now, state));
                         // What is replaced was not this load's to hold, and its
                         // going is not booked to it.
@@ -1544,26 +2565,35 @@ impl Partition {
                 // it ends: given up or not, no other replay runs beside it.
                 let (published, logs) = (self.state.clone(), tail.logs);
                 let epoch = committed.epoch;
+                // A first load's alone: a copy following along charges
+                // nothing for the logs it applies.
+                let first = ours && position == LogPosition::default();
                 #[cfg(test)]
                 let replaying = self.replaying.lock().expect("hook lock").clone();
-                let together = blocking(move || {
+                let whole = published.whole();
+                let (together, _whole) = blocking_held(whole, move || {
                     let _seen = seen;
                     let most = replay_runs(&published, &logs, &threads, || {
                         #[cfg(test)]
                         if let Some(Hook(then)) = &replaying {
                             then();
                         }
-                    })?;
+                    });
+                    drop(logs);
+                    let most = most?;
                     if published.read(State::epoch) != epoch {
                         published.applying(|state| state.set_epoch(epoch));
                     }
                     Ok::<_, StorageError>(most)
                 })
-                .await??;
-                self.replayed_together(together);
+                .await?;
+                self.replayed_together(together?);
+                if let Some(holds) = account::net().filter(|_| first) {
+                    self.changing(|state| state.charge_memtable(holds));
+                }
             }
         }
-        Ok(committed.log_position)
+        Ok(CaughtUp::To(committed.log_position))
     }
 
     /// Walk back from the committed head until reaching the head this copy
@@ -1583,6 +2613,7 @@ impl Partition {
         let mut expected = committed.log_position;
         let mut ahead = Ahead::new(committed);
         ahead.lean = lean.clone();
+        ahead.whole = self.state.whole();
         let checkpoint = loop {
             let key = match cursor {
                 reached if reached.as_deref() == known && expected == position => break None,
@@ -1664,6 +2695,58 @@ impl Partition {
         let threads = account::Threads::of_the_current_account(decodes.slots());
         let threads = Arc::new(threads.map_err(StorageError::Background)?);
         let open = decodes.open();
+        // Segments held whose indexes a collection brought back is missing
+        // from are indexed again before any segment is read, one at a time,
+        // so that what each takes is told apart.
+        let mut held = held;
+        let mut again = 0;
+        // Which lack an index is looked at in one piece of work, not one for
+        // each segment held.
+        let mut lacking = HashSet::new();
+        if !held.is_empty() {
+            let asked = catalog.clone();
+            let wanted: HashSet<_> = manifest.segments.iter().map(|m| m.key.clone()).collect();
+            // What is held is part of what the state is freed with, also where
+            // this is given up (DW-1214).
+            let whole = self.state.whole();
+            let (looked, _whole) = blocking_held(whole, move || {
+                let lacking = held
+                    .iter()
+                    .filter(|(key, loaded)| wanted.contains(*key) && loaded.to_index_again(&asked))
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                (held, lacking)
+            })
+            .await?;
+            (held, lacking) = looked;
+        }
+        for meta in &manifest.segments {
+            if !lacking.contains(&meta.key) {
+                continue;
+            }
+            let Some(loaded) = held.remove(&meta.key) else {
+                continue;
+            };
+            let slot = decodes
+                .slot(open)
+                .await
+                .ok_or_else(|| StorageError::Background("no slot to decode in".to_string()))?;
+            let (key, catalog) = (meta.key.clone(), catalog.clone());
+            let (threads, working) = (threads.clone(), decodes.clone());
+            let whole = self.state.whole();
+            let (indexed, _whole) = blocking_held(whole, move || {
+                let _slot = slot;
+                working.held_here();
+                threads.run(move || loaded.indexed_again(&key, &catalog))
+            })
+            .await?;
+            let (indexed, took) = indexed?;
+            again += took;
+            held.insert(meta.key.clone(), indexed);
+        }
+        // What the load holds before it reads a segment: the manifest and
+        // the log tails, which are not the segments' to be charged with.
+        let before = account::net();
         let own = tokio::sync::Semaphore::new(FETCHED_AHEAD);
         let segment =
             |meta: &SegmentMeta| {
@@ -1720,7 +2803,10 @@ impl Partition {
                         StorageError::Background("no slot to decode in".to_string())
                     })?;
                     let working = decodes.clone();
-                    let loaded = blocking(move || {
+                    // What is decoded is part of what the state is freed with,
+                    // also where the load ends first (DW-1214).
+                    let whole = self.state.whole();
+                    let (loaded, _whole) = blocking_held(whole, move || {
                         // Held until the work ends, whoever stops waiting for it.
                         let _slot = slot;
                         working.held_here();
@@ -1746,6 +2832,7 @@ impl Partition {
                     .await?
             }
         };
+        let took = before.zip(account::net()).map(|(before, now)| now - before);
         let tokenized_on = segments
             .iter()
             .map(|loaded: &Loaded| loaded.tokenized_on)
@@ -1766,15 +2853,28 @@ impl Partition {
             Ok::<_, StorageError>((key.clone(), log))
         }))
         .await?;
+        // With the manifest's replay logs, which are not part of what is
+        // built next.
+        let read = account::net();
         let key = key.to_string();
-        let (state, together) = blocking(move || {
+        let whole = self.state.whole();
+        let (replayed, _whole) = blocking_held(whole, move || {
             let (position, after) = (manifest.position, manifest.replay_after);
             threads.replay(move || {
-                State::from_manifest(&key, manifest, segments)?
-                    .replayed(&key, position, after, &replay)
+                let state = State::from_manifest(&key, manifest, segments)?;
+                // What the state holds of the segments' rows, before any log
+                // is replayed.
+                let built = read.zip(account::net()).map(|(read, now)| now - read);
+                let (state, together) = state.replayed(&key, position, after, &replay)?;
+                Ok::<_, StorageError>((state, together, built))
             })
         })
-        .await??;
+        .await?;
+        let (state, together, built) = replayed?;
+        let mut state = state;
+        if let (Some(took), Some(built)) = (took, built) {
+            state.charge_segments(took, built, again);
+        }
         self.replayed_together(together);
         Ok(state)
     }
@@ -1794,7 +2894,11 @@ impl Partition {
         match self.read_index(index, segment).await {
             Ok(stored) => {
                 let (catalog, key, held) = (catalog.clone(), index.to_string(), loaded.clone());
-                let taken = blocking(move || held.with_index(&stored, key, &catalog)).await?;
+                // What is taken up is part of what the state is freed with,
+                // also where this is given up (DW-1214).
+                let whole = self.state.whole();
+                let (taken, _whole) =
+                    blocking_held(whole, move || held.with_index(&stored, key, &catalog)).await?;
                 match taken {
                     Some(taken) => return Ok(taken),
                     None => tracing::warn!(key = %index, "a segment's index file does not fit it"),
@@ -1898,6 +3002,16 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     .await
 }
 
+/// As [`blocking`], for work that makes part of what a state is freed with:
+/// `whole` is let go after what `work` made is, also where nobody waits for
+/// it any more (DW-1214). A tuple drops in order.
+async fn blocking_held<T: Send + 'static>(
+    whole: Option<crate::freed::Whole>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<(T, Option<crate::freed::Whole>)> {
+    blocking(move || (work(), whole)).await
+}
+
 /// Run `work` off the async threads without waiting for a turn: for what
 /// a commit does with its writer held, which must not wait behind
 /// whatever else is being loaded or built.
@@ -1936,6 +3050,28 @@ impl Mapped {
     }
 }
 
+/// Where a copy stood as it judged a committed state older than itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stood {
+    /// The newest generation the copy has applied.
+    pub generation: Generation,
+    /// The position the copy is at.
+    pub position: LogPosition,
+}
+
+/// What bringing a copy up to a committed state found (DW-1190).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaughtUp {
+    /// The copy is at this position, brought there or already there.
+    To(LogPosition),
+    /// The committed state read is older than the copy: its generation is
+    /// lower than one the copy applied, or the same with a lower position.
+    /// Nothing was changed. Whether the copy has been moved on by another
+    /// catch-up since that was read, or the database was restored to before
+    /// it, this does not say.
+    Behind(Stood),
+}
+
 /// A read-only copy of a partition that follows what the writer commits.
 #[derive(Debug, Clone)]
 pub struct Follower(Arc<Partition>);
@@ -1968,6 +3104,38 @@ impl Follower {
             .map(Self)
     }
 
+    /// A copy's first load (DW-1214). With `part_bytes`, the walk back keeps
+    /// at most about that of logs, decoded; a backlog larger than that may be
+    /// read twice in full, the second time from the disk cache where it has
+    /// room. Those not kept are read no further ahead than a quarter of
+    /// `part_bytes`, and no log is kept once applied, so that a long backlog
+    /// is not in memory twice over; with none, as [`Self::open_through`].
+    /// `gone` is kept from before anything is read (see
+    /// [`Partition::closing_once_freed`]), so that what a load that fails
+    /// part way holds is waited for too.
+    pub async fn open_closing(
+        key: PartitionKey,
+        blobs: Arc<dyn Blobs>,
+        commits: Arc<dyn Coordinator>,
+        committed: &Committed,
+        part_bytes: Option<usize>,
+        gone: &Arc<tokio::sync::watch::Sender<()>>,
+    ) -> Result<Self> {
+        let mut partition = Partition::empty(key, blobs, committed.incarnation);
+        partition.commits = Some(commits);
+        partition.closing_once_freed(gone.clone());
+        let partition = Arc::new(partition);
+        match part_bytes {
+            Some(part) => partition.load_in_parts(committed, part.max(1)).await?,
+            None => {
+                partition
+                    .advance_reusing(committed, Loading::default())
+                    .await?;
+            }
+        }
+        Ok(Self(partition))
+    }
+
     pub fn partition(&self) -> &Arc<Partition> {
         &self.0
     }
@@ -1977,6 +3145,16 @@ impl Follower {
     /// committed state older than one already applied is ignored.
     pub async fn catch_up(&self, committed: &Committed) -> Result<LogPosition> {
         self.0.advance(committed).await
+    }
+
+    /// As [`Self::catch_up`], saying which it found: the copy brought up to
+    /// a position, or the reading older than the copy, with the generation
+    /// and position the copy had when that was judged, taken under the lock
+    /// that judged it (DW-1190). A reading older than the copy is, by
+    /// itself, either a reading made before the copy moved on, or one of a
+    /// database restored to an earlier time: the caller reads again to tell.
+    pub async fn catch_up_judging(&self, committed: &Committed) -> Result<CaughtUp> {
+        self.0.advance_judging(committed, Loading::default()).await
     }
 
     /// Count in `loads` what this copy holds as it loads again.
@@ -2039,6 +3217,9 @@ pub struct Writer {
     writing: Mutex<()>,
     /// Set for good once an attempt fails or is given up part way.
     closed: AtomicBool,
+    /// Set while the group under way only asks who is current, and left set
+    /// if it is dropped there: see [`Self::only_asking`].
+    asking: AtomicBool,
     /// Held while a flush builds its segment without `writing`, and while
     /// a merge plans and while it commits, so that what replaces segments
     /// goes one at a time, and a flush never builds on a state a merge is
@@ -2065,6 +3246,14 @@ pub struct Writer {
     /// The files a merge under way has uploaded and not yet committed or
     /// dropped: [`Self::clean`] leaves them, however old.
     keeping: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// What [`Self::clean`] has read of the chain.
+    walked: Mutex<Walked>,
+    /// Whether the last clean ran out of time having got further.
+    clean_unfinished: AtomicBool,
+    /// How many wait for the building lock to do something but clean, and
+    /// what tells a clean that gives way of one.
+    building_wanted: AtomicUsize,
+    building_asked: tokio::sync::Notify,
     /// A gate a merge waits at between its build and its commit, if a test
     /// has set one: see [`Self::hold_merges_before_commit`].
     merge_gate: std::sync::Mutex<Option<Arc<MergeGate>>>,
@@ -2694,7 +3883,6 @@ impl Writer {
         lot_bytes: usize,
         attempts: &mut Attempts,
     ) -> Result<bool> {
-        use futures::stream::{FuturesOrdered, StreamExt};
         let partition = &self.partition;
         let lean = Arc::new(Lean::new(lot_bytes));
         let start = LogPosition::default();
@@ -2712,168 +3900,27 @@ impl Writer {
         let has_logs = !tail.logs.is_empty()
             || checkpoint.is_some_and(|(_, manifest)| !manifest.replay.is_empty());
         let lots_off = has_logs && attempts.off().await;
-        let threads = account::Threads::of_the_current_account(Decodes::shared().slots());
-        let threads = Arc::new(threads.map_err(StorageError::Background)?);
-        let stripped = std::mem::take(&mut *lean.stripped.lock().expect("stripped lock"));
-        let newer = tail.logs.into_iter().map(|(key, log)| {
-            let log = (!stripped.contains(&key)).then_some(log);
-            (key, log)
-        });
-        // The checkpoint's own logs to replay come first, applied to the
-        // state its segments hold, which then stands at the checkpoint.
-        let mut replay = Vec::new();
-        let mut reached = None;
-        let mut rewind = None;
-        if let Some((key, mut manifest)) = tail.checkpoint {
-            replay = std::mem::take(&mut manifest.replay);
-            let (position, after) = (manifest.position, manifest.replay_after);
-            let state = partition
-                .restore(&key, manifest, HashMap::new(), None)
-                .await?;
-            partition.changing(|now| *now = state);
-            if !replay.is_empty() {
-                (rewind, reached) = (Some(after), Some((key, position)));
-            }
-        }
-        let checkpointed = replay.len();
-        let logs: Vec<(String, Option<LogSegment>)> = replay
-            .into_iter()
-            .map(|key| (key, None))
-            .chain(newer)
-            .collect();
-        let total = logs.len();
-        // Fetched ahead of the one applied only as far as their stored
-        // bytes keep within a part of a lot, and only decoded as each is
-        // applied. The next is always fetched, however large. The walk back
-        // read the sizes of the logs it passed; the store is asked for those
-        // of the logs a checkpoint replays, and one it cannot say is taken
-        // to fill the part alone.
-        let ahead = lot_bytes / 4;
-        let mut sizes = std::mem::take(&mut *lean.sizes.lock().expect("sizes lock"));
-        // The sizes of those a checkpoint replays are asked on a task of
-        // their own, in the order they are read, while the reads go on.
-        let listed: Vec<String> = logs[..checkpointed]
-            .iter()
-            .map(|(key, _)| key.clone())
-            .collect();
-        let (answer, mut answers) = tokio::sync::mpsc::unbounded_channel();
-        let asked = self.partition.clone();
-        let _asking = Spawned::new(async move {
-            let mut sizes = futures::stream::iter(listed)
-                .map(|key| {
-                    let asked = asked.clone();
-                    async move { (asked.size_of(&key).await, key) }
-                })
-                .buffered(SIZES_ASKED_AT_ONCE);
-            while let Some((size, key)) = sizes.next().await {
-                if answer.send((key, size)).is_err() {
-                    break;
-                }
-            }
-        });
-        let (mut heard, mut taken) = (0, 0);
-        let mut rest = logs.into_iter().peekable();
-        let mut fetching = FuturesOrdered::new();
-        let (mut costs, mut queued) = (VecDeque::new(), 0usize);
-        let (mut run, mut bytes, mut applied) = (Vec::new(), 0, 0);
-        let mut together = state::Together::default();
+        let mut parts = partition.parts(tail, &lean, lot_bytes).await?;
         // The files of the segments built so far, which go again if this
         // ends before they are committed.
         let (mut lots, mut built) = (self.staging(), false);
-        loop {
-            while let Some((key, held)) = rest.peek() {
-                if taken < checkpointed && heard == taken {
-                    hear(&mut answers, &mut sizes).await;
-                    heard += 1;
-                }
-                let cost = match held {
-                    Some(_) => 0,
-                    None => sizes.get(key).copied().unwrap_or(ahead + 1),
-                };
-                let full =
-                    queued.saturating_add(cost) > ahead || fetching.len() == REPLAY_FETCHED_AHEAD;
-                if full && !fetching.is_empty() {
-                    break;
-                }
-                let Some((key, held)) = rest.next() else {
-                    break;
-                };
-                taken += 1;
-                queued += cost;
-                costs.push_back(cost);
-                // On a task of its own, so that it goes on while a lot is
-                // built and stored.
-                let from = partition.clone();
-                fetching.push_back(Spawned::new(async move {
-                    let bytes = match held {
-                        Some(_) => None,
-                        None => Some(from.fetch(&key).await?),
-                    };
-                    Ok::<_, StorageError>((key, held, bytes))
-                }));
-            }
-            let Some(next) = fetching.next().await else {
-                break;
-            };
-            queued -= costs.pop_front().unwrap_or(0);
-            let (key, held, stored) = next??;
-            // One the walk kept counts what it is stored as too.
-            let length = match &stored {
-                Some(bytes) => bytes.len(),
-                None => sizes.get(&key).copied().unwrap_or(0),
-            };
-            let (key, log) = match (held, stored) {
-                (Some(log), _) => (key, log),
-                (None, Some(stored)) => {
-                    blocking(move || {
-                        let log: Result<LogSegment> = decode(&key, Kind::Log, &stored);
-                        log.map(|log| (key, log))
-                    })
-                    .await??
-                }
-                (None, None) => {
-                    return Err(StorageError::corrupt(&key, "a log to replay was not read"));
-                }
-            };
-            if let Some(after) = rewind.take() {
-                let head = log.prev.clone();
-                partition.changing(|now| now.rewound(after, head));
-            }
-            run.push((key, log));
-            bytes += length;
-            applied += 1;
-            let ends_checkpoint = applied == checkpointed;
-            if !(ends_checkpoint
-                || applied == total
-                || run.len() == REPLAYED_TOGETHER
-                || bytes >= ahead)
-            {
-                continue;
-            }
-            let (published, logs) = (partition.state.clone(), std::mem::take(&mut run));
-            let threads = threads.clone();
-            let most = blocking(move || replay_runs(&published, &logs, &threads, || {})).await??;
-            account::holding(partition.read(State::unflushed_bytes));
-            together.tokenized_on = together.tokenized_on.max(most.tokenized_on);
-            together.coded_on = together.coded_on.max(most.coded_on);
-            bytes = 0;
-            if ends_checkpoint {
-                if let Some((key, position)) = reached.take() {
-                    partition.changing(|now| now.reached(&key, position))?;
-                }
-            }
+        while parts.apply_next().await? {
             // The last of the logs are left for the flush that commits.
-            if !lots_off && applied < total && partition.read(State::unflushed_bytes) >= lot_bytes {
+            if !lots_off && parts.more() && partition.read(State::unflushed_bytes) >= lot_bytes {
                 self.open_wanted()?;
                 attempts.note().await;
                 built |= self.lot(committed.log_position, &mut lots).await?;
                 account::holding(partition.read(State::unflushed_bytes));
             }
         }
-        drop(fetching);
         partition.with_epoch(committed.epoch);
-        partition.replayed_together(together);
+        partition.replayed_together(parts.together);
+        drop(parts);
         if !built {
+            // With no lot built, what was replayed is all in the memtable.
+            if let Some(holds) = account::net() {
+                partition.changing(|state| state.charge_memtable(holds));
+            }
             // What is replayed counts toward when a flush is due, as `set`
             // saw the partition while it was empty.
             self.lag.applied(partition.read(State::unflushed));
@@ -2980,6 +4027,7 @@ impl Writer {
             in_lots: AtomicBool::new(false),
             writing: Mutex::new(()),
             closed: AtomicBool::new(false),
+            asking: AtomicBool::new(false),
             building: Arc::new(Mutex::new(())),
             restoring: Arc::default(),
             held: Arc::default(),
@@ -2987,6 +4035,10 @@ impl Writer {
             epoch: Arc::default(),
             merge_build: Mutex::new(()),
             keeping: Arc::default(),
+            walked: Mutex::default(),
+            clean_unfinished: AtomicBool::new(false),
+            building_wanted: AtomicUsize::new(0),
+            building_asked: tokio::sync::Notify::new(),
             merge_gate: std::sync::Mutex::new(None),
             plan_gate: std::sync::Mutex::new(None),
             asked_gate: std::sync::Mutex::new(None),
@@ -3160,7 +4212,13 @@ impl Writer {
         if holder == Holder::Flush {
             self.flushes_asked.fetch_add(1, Ordering::SeqCst);
         }
+        let wanted = (holder != Holder::Clean).then(|| {
+            let wanted = Wanting::new(&self.building_wanted);
+            self.building_asked.notify_waiters();
+            wanted
+        });
         let guard = self.building.lock().await;
+        drop(wanted);
         self.timed(Timed::BuildingWait(holder), asked.elapsed());
         Building {
             _guard: Some(guard),
@@ -3201,7 +4259,9 @@ impl Writer {
 
     /// Whether the writer can write no more: an attempt to commit failed,
     /// or was given up part way, so its outcome is unknown or the lease is
-    /// lost. Anything else that fails leaves the writer as it was.
+    /// lost; or, asked who is current before it answered with no commit, the
+    /// coordinator said the partition is no longer its own (DW-1261).
+    /// Anything else that fails leaves the writer as it was.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
@@ -3347,7 +4407,12 @@ impl Writer {
     ///
     /// Whatever fails a batch without the writer trying to commit, a
     /// refusal, a vector not made or a restore under way, is that batch's
-    /// own result. An error for the whole group means the writer is closed:
+    /// own result. A group that changes nothing and records no request
+    /// makes no commit, so the coordinator is asked whether this writer is
+    /// still the partition's before any of it is answered (DW-1261): where
+    /// it is not, or the coordinator does not say, each such batch fails.
+    ///
+    /// An error for the whole group means the writer is closed:
     /// it was already, or the commit failed or was given up part way; or,
     /// with nothing tried, that the runtime is shutting down.
     ///
@@ -3363,8 +4428,25 @@ impl Writer {
         batches: Vec<Batch>,
         made: Embedded,
     ) -> Result<Vec<Result<Receipt>>> {
+        self.commit_batches_keeping(batches, made, Vec::new()).await
+    }
+
+    /// As [`Self::commit_batches`], keeping `kept` while this or any work it
+    /// sends off holds the batches, what they come to or the file. A store's
+    /// own work on the file, as its copy to local disk, can outlive the
+    /// commit and does not keep it.
+    pub(crate) async fn commit_batches_keeping(
+        &self,
+        batches: Vec<Batch>,
+        made: Embedded,
+        kept: Vec<Kept>,
+    ) -> Result<Vec<Result<Receipt>>> {
+        let kept = Arc::new(kept);
         self.not_lost()?;
         let turn = self.turn().await?;
+        // Only with the turn held: before it, another caller of this writer
+        // may yet be dropped while asking, and leave it set.
+        self.asking.store(false, Ordering::SeqCst);
         if self.restoring.load(Ordering::SeqCst) {
             return Ok(batches
                 .iter()
@@ -3426,7 +4508,10 @@ impl Writer {
                 })
                 .collect();
             let (partition, batches) = (self.partition.clone(), batches.clone());
+            let held = kept.clone();
             let resolved = turn.at_once(move || {
+                // Freed before what holds them is let go.
+                let (_held, batches) = (held, batches);
                 partition.read(|state| {
                     let mut draft = Draft::new(state, format);
                     let outcomes: Vec<_> = batches
@@ -3509,15 +4594,39 @@ impl Writer {
         // Nothing after this reads them: not held while the log is encoded
         // and applied, which each take a copy of their own.
         drop(batches);
+        // The batches answered from the state as it is here, not from a
+        // commit before this one. One failed for want of a vector is such
+        // where the failure is lasting, and it is not one to be tried again.
+        let drafted: Vec<bool> = unembedded
+            .iter()
+            .zip(&earlier)
+            .map(|(unembedded, earlier)| {
+                unembedded
+                    .as_ref()
+                    .is_none_or(|(_, why)| why.lasting.is_some())
+                    && matches!(earlier, Earlier::None)
+            })
+            .collect();
+        // Why they cannot be answered, where no commit is made to say.
+        let mut unsure = None;
         let position = if ops.is_empty() && answered.is_empty() {
+            // Answers already recorded are of commits made: a group of those
+            // alone asks nothing.
+            if drafted.contains(&true) {
+                self.asking.store(true, Ordering::SeqCst);
+                unsure = self.still_current(&turn).await.err();
+                self.asking.store(false, Ordering::SeqCst);
+            }
             position
         } else {
             self.attempt(async {
                 let position = following(position)?;
                 let key = Layout(&self.lease.key).log(position, &self.author);
                 let resolved = turn.taken.elapsed();
+                let held = kept.clone();
                 let (log, frame) = turn
                     .at_once(move || {
+                        let _held = held;
                         let log = LogSegment {
                             position,
                             prev,
@@ -3544,7 +4653,9 @@ impl Writer {
                 let wait = turn.lock_wait();
                 #[cfg(test)]
                 let hook = self.changing_hook.lock().expect("hook lock").clone();
+                let held = kept.clone();
                 turn.at_once(move || {
+                    let (_held, log) = (held, log);
                     // Coded first, while readers may still read; the apply
                     // under the lock then only stores the codes.
                     let prepared = partition.read(|state| state.prepared(&log));
@@ -3590,6 +4701,16 @@ impl Writer {
                 None => outcomes.map(|outcomes| receipt(position, outcomes)),
             })
             .collect();
+        if let Some(unsure) = unsure {
+            // Nothing was tried to be committed, so each batch has it for its
+            // own: a refusal drawn from that state is no surer than an OK.
+            let unsure = Arc::new(unsure);
+            for (result, drafted) in results.iter_mut().zip(drafted) {
+                if drafted {
+                    *result = Err(told_unsure(&unsure));
+                }
+            }
+        }
         for (at, earlier) in earlier.into_iter().enumerate() {
             results[at] = match earlier {
                 Earlier::None => continue,
@@ -4581,12 +5702,7 @@ impl Writer {
     /// which commits nothing, goes by (see [`Self::current`]).
     async fn abreast(&self) -> Result<()> {
         let (position, head) = self.partition.read(State::at);
-        let within = self.commit_within();
-        let asked = self.coordinator.committed(&self.lease.key);
-        let committed = tokio::time::timeout(within, asked).await.map_err(|_| {
-            let reason = format!("the coordinator did not say what is committed within {within:?}");
-            CoordinatorError::backend(std::io::Error::new(std::io::ErrorKind::TimedOut, reason))
-        })??;
+        let committed = self.asked_committed().await?;
         let here = committed.is_some_and(|committed| {
             let at = committed.manifest.as_ref().map(|head| head.0.as_str());
             committed.generation == self.lease.generation
@@ -4597,6 +5713,96 @@ impl Writer {
             true => Ok(()),
             false => Err(StorageError::Diverged { head }),
         }
+    }
+
+    /// What the coordinator says is committed, asked once and waited for as
+    /// long as one try to commit is.
+    async fn asked_committed(&self) -> Result<Option<Committed>> {
+        let within = self.commit_within();
+        let asked = self.coordinator.committed(&self.lease.key);
+        let committed = tokio::time::timeout(within, asked).await.map_err(|_| {
+            let reason = format!("the coordinator did not say what is committed within {within:?}");
+            CoordinatorError::backend(std::io::Error::new(std::io::ErrorKind::TimedOut, reason))
+        })??;
+        Ok(committed)
+    }
+
+    /// Whether the group under way, or the one last given up, was asking
+    /// who is current: such a group makes no commit (DW-1261).
+    pub(crate) fn only_asking(&self) -> bool {
+        self.asking.load(Ordering::SeqCst)
+    }
+
+    /// Ask whether this writer is still the partition's, for a caller about
+    /// to refuse a write for good from what the writer holds. The
+    /// wait for the turn and the asking share one limit, that of the asking:
+    /// past it the caller is told to try again, and the writer stays open.
+    pub async fn confirm_current(&self) -> Result<()> {
+        let waits = (1..COMMIT_ATTEMPTS)
+            .map(|tries| COMMIT_RETRY_DELAY * tries)
+            .sum::<Duration>();
+        let within = self.commit_within() * COMMIT_ATTEMPTS + waits;
+        let asking = async {
+            let turn = self.turn().await?;
+            self.still_current(&turn).await?;
+            Ok::<_, StorageError>(())
+        };
+        tokio::time::timeout(within, asking).await.map_err(|_| {
+            let reason =
+                format!("it was not learned within {within:?} whether this writer is current");
+            CoordinatorError::backend(std::io::Error::new(std::io::ErrorKind::TimedOut, reason))
+        })?
+    }
+
+    /// See that this writer is still the partition's before it answers from
+    /// its own state with no commit to be refused (DW-1261): nothing else
+    /// would tell it that it was overtaken. Asked as often, and waited for
+    /// as long, as a commit is.
+    ///
+    /// The turn is held, so that no commit of this writer's own lands
+    /// between what it holds and what the coordinator is asked.
+    ///
+    /// Told the writer is no longer the partition's, it is closed. Told
+    /// nothing, it stays open: nothing was tried.
+    async fn still_current(&self, turn: &Turn<'_>) -> Result<()> {
+        let waits = (1..COMMIT_ATTEMPTS)
+            .map(|tries| COMMIT_RETRY_DELAY * tries)
+            .sum::<Duration>();
+        turn.allow(self.commit_within() * COMMIT_ATTEMPTS + waits);
+        let mut tries = 1;
+        let committed = loop {
+            match self.asked_committed().await {
+                Err(StorageError::Coordinator(error))
+                    if error.is_retryable() && tries < COMMIT_ATTEMPTS =>
+                {
+                    tokio::time::sleep(COMMIT_RETRY_DELAY * tries).await;
+                    tries += 1;
+                }
+                asked => break asked?,
+            }
+        };
+        let (position, head) = self.partition.read(State::at);
+        let left_behind = match committed {
+            None => CoordinatorError::UnknownPartition(self.lease.key.clone()).into(),
+            Some(committed) if committed.generation != self.lease.generation => {
+                CoordinatorError::Fenced {
+                    key: self.lease.key.clone(),
+                    held: self.lease.generation,
+                    current: committed.generation,
+                }
+                .into()
+            }
+            Some(committed)
+                if committed.log_position != position
+                    || committed.manifest.as_ref().map(|head| head.0.as_str())
+                        != head.as_deref() =>
+            {
+                StorageError::Diverged { head }
+            }
+            Some(_) => return Ok(()),
+        };
+        self.closed.store(true, Ordering::SeqCst);
+        Err(left_behind)
     }
 
     /// Build and upload a segment of the rows taken out of `snapshot` and
@@ -4988,6 +6194,7 @@ impl Writer {
         let loaded = Loaded {
             index_key,
             not_taken: None,
+            charged: Some(0),
             file: Arc::new(file),
             vectors: Arc::new(vectors),
             indexes: Some(Arc::new(indexes)),
@@ -6426,6 +7633,9 @@ impl Writer {
         weighing: impl FnOnce() -> usize + Send + 'static,
     ) -> (Option<MutexGuard<'_, ()>>, Duration) {
         let asked = Instant::now();
+        // Counted, so that a clean that gives way does so to this too.
+        let _wanted = Wanting::new(&self.building_wanted);
+        self.building_asked.notify_waiters();
         let building = self.building.lock();
         tokio::pin!(building);
         if build.holds_turn() {
@@ -6917,6 +8127,13 @@ impl Writer {
         self.flushes_asked.load(Ordering::SeqCst)
     }
 
+    /// How many a clean that gives way would give way to are waiting for the
+    /// building lock. For tests.
+    #[doc(hidden)]
+    pub fn waiting_for_building(&self) -> usize {
+        self.building_wanted.load(Ordering::SeqCst)
+    }
+
     /// How many cleans have asked for the building lock since the writer
     /// opened, as [`Self::flushes_asked_for_building`] counts flushes.
     #[doc(hidden)]
@@ -7008,11 +8225,13 @@ impl Writer {
     /// a restore may wait behind a call of this, and the clocks may differ
     /// by, may delete files such a restore needs, and that is the caller's
     /// breach. The first of those is as long as a publish may take: the
-    /// head file's upload, one request to the store for a file of one part
-    /// and as many as its parts and three more for a larger one, plus its
-    /// copy to local disk, which is made once the store has it, plus three
-    /// tries to commit, each a quarter of the lease or as long as the
-    /// coordinator is given if that is less, and the waits between them.
+    /// time within which a failed put of the head file is tried again, 15
+    /// seconds or half the lease if that is shorter, then the upload, one
+    /// request to the store for a file of one part and as many as its parts
+    /// and three more for a larger one, plus its copy to local disk, which
+    /// is made once the store has it, plus three tries to commit, each a
+    /// quarter of the lease or as long as the coordinator is given if that
+    /// is less, and the waits between them.
     /// The second is the minute a call of this is given to find what to
     /// delete, in which it reads the clock: it may hold the building lock
     /// for longer, but deletes only what it found then. A reader of a
@@ -7108,7 +8327,12 @@ impl Writer {
     /// deletes at most [`Self::CLEANED_AT_ONCE`] files, several at a time,
     /// and stops asking for more after a minute; what is left goes with
     /// the next call, which finds it again. Finding what to delete is
-    /// given a minute too, and a call that takes longer fails.
+    /// given a minute too, and a call that takes longer fails. What it had
+    /// read of the chain by then is kept, as far as there is room
+    /// (`WALKED_KEPT_AT_MOST` for all the writers of a process, and
+    /// `WALKED_TURN_AT_MOST` more for the one with the turn), and the next
+    /// goes on from it. Nothing is deleted until one call has
+    /// the whole chain above the checkpoint it deletes below.
     pub async fn clean(&self, grace: Duration) -> Result<usize> {
         self.clean_giving_way(grace, &|| false).await
     }
@@ -7123,6 +8347,48 @@ impl Writer {
         grace: Duration,
         given_up: &(dyn Fn() -> bool + Sync),
     ) -> Result<usize> {
+        self.cleaning(grace, false, given_up).await
+    }
+
+    /// As [`Self::clean_giving_way`], and it also stops as soon as anything
+    /// else waits for the building lock: what it had read is kept, and it
+    /// returns what it had deleted. For a clean tried again between rounds.
+    #[doc(hidden)]
+    pub async fn clean_yielding(
+        &self,
+        grace: Duration,
+        given_up: &(dyn Fn() -> bool + Sync),
+    ) -> Result<usize> {
+        self.cleaning(grace, true, given_up).await
+    }
+
+    /// Whether the last clean stopped with work left that is worth trying
+    /// again soon: its walk ran out of time having got further, it gave
+    /// way, or it stopped part way through its deletions.
+    #[doc(hidden)]
+    pub fn clean_unfinished(&self) -> bool {
+        self.clean_unfinished.load(Ordering::SeqCst)
+    }
+
+    /// Until something but a clean waits for the building lock.
+    async fn another_waits(&self) {
+        loop {
+            let told = self.building_asked.notified();
+            tokio::pin!(told);
+            told.as_mut().enable();
+            if self.building_wanted.load(Ordering::SeqCst) > 0 {
+                return;
+            }
+            told.await;
+        }
+    }
+
+    async fn cleaning(
+        &self,
+        grace: Duration,
+        giving_way: bool,
+        given_up: &(dyn Fn() -> bool + Sync),
+    ) -> Result<usize> {
         let wanted = || match given_up() {
             true => Err(StorageError::Closed),
             false => Ok(()),
@@ -7133,16 +8399,95 @@ impl Writer {
             building.built_nothing();
             return Err(refused);
         }
+        // Before the minute begins: a call that runs out while still listing
+        // has read nothing, whatever the last one read.
+        {
+            let mut walked = self.walked.lock().await;
+            walked.added = 0;
+            walked.asked = false;
+        }
         let unneeded = tokio::time::timeout(CLEANING_WITHIN, self.unneeded(grace));
+        let found = tokio::select! {
+            biased;
+            () = self.another_waits(), if giving_way => {
+                self.clean_unfinished.store(true, Ordering::SeqCst);
+                return Ok(0);
+            }
+            found = unneeded => found,
+        };
+        let Ok(found) = found else {
+            self.walk_timed_out().await;
+            return Err(StorageError::Blob {
+                key: Layout(&self.lease.key).prefix(),
+                source: format!("what to clean up was not found within {CLEANING_WITHIN:?}").into(),
+            });
+        };
+        let deleted = match found.and_then(|found| wanted().map(|()| found)) {
+            Ok(found) => self.deleted(found, giving_way, given_up).await,
+            Err(error) => Err(error),
+        };
+        match deleted {
+            Ok(Deleted {
+                count,
+                cut_short,
+                full,
+            }) => {
+                self.clean_unfinished.store(cut_short, Ordering::SeqCst);
+                // The turn is kept until there is no more to delete, as a
+                // walk begun afresh would read the whole chain again.
+                if !cut_short && !full {
+                    let mut walked = self.walked.lock().await;
+                    walked.room.end(walked.id, walked.read, None);
+                    walked.read = 0;
+                }
+                Ok(count)
+            }
+            Err(error) => {
+                self.clean_unfinished.store(false, Ordering::SeqCst);
+                let walked = self.walked.lock().await;
+                walked
+                    .room
+                    .end(walked.id, walked.read, Some("the clean failed"));
+                // Nor does it hold back those behind it in the queue.
+                walked.room.unqueue(walked.id);
+                Err(error)
+            }
+        }
+    }
+
+    /// A walk ran out of time: worth trying again soon if it got further,
+    /// and the turn is another's if it did not.
+    async fn walk_timed_out(&self) {
+        let walked = self.walked.lock().await;
+        let further = walked.added > 0;
+        self.clean_unfinished.store(further, Ordering::SeqCst);
+        if !further {
+            walked.room.end(
+                walked.id,
+                walked.read,
+                Some("a call ran out of time having read nothing further"),
+            );
+        }
+        // A call that never came to ask for the turn leaves the queue for it:
+        // it found room, or got nowhere, and one left there would hold back
+        // those behind it. One that asked stays, though it kept nothing, as
+        // one waiting does however well it reads.
+        if !walked.asked {
+            walked.room.unqueue(walked.id);
+        }
+    }
+
+    async fn deleted(
+        &self,
+        found: Unneeded,
+        giving_way: bool,
+        given_up: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Deleted> {
         let Unneeded {
             orphans,
             notes,
             below,
-        } = unneeded.await.map_err(|_| StorageError::Blob {
-            key: Layout(&self.lease.key).prefix(),
-            source: format!("what to clean up was not found within {CLEANING_WITHIN:?}").into(),
-        })??;
-        wanted()?;
+        } = found;
         if let (Some(below), false) = (below, orphans.is_empty()) {
             self.recorded(below).await?;
         }
@@ -7158,16 +8503,25 @@ impl Writer {
             .chain(notes.chunks(CLEANING_AT_ONCE))
         {
             self.current().await?;
-            wanted()?;
+            if given_up() {
+                return Err(StorageError::Closed);
+            }
             let deleting = try_join_all(lot.iter().map(|key| blobs.delete(key)));
             tokio::select! {
                 biased;
                 () = &mut out_of_time => break,
                 done = deleting => done.map(|_| deleted += lot.len())?,
             }
+            if giving_way && self.building_wanted.load(Ordering::SeqCst) > 0 {
+                break;
+            }
         }
         tracing::debug!(partition = %self.lease.key, deleted, "cleaned");
-        Ok(deleted)
+        Ok(Deleted {
+            count: deleted,
+            cut_short: deleted < orphans.len() + notes.len(),
+            full: orphans.len() == Self::CLEANED_AT_ONCE,
+        })
     }
 
     /// Where the partition is, once the coordinator has said that it is
@@ -7307,63 +8661,155 @@ impl Writer {
             .map(|at| LogPosition(at.0.saturating_sub(1)))
             .chain(cap)
             .fold(position, std::cmp::min);
+        // Held in place, so that a call given up leaves what it has read.
+        let mut walked = self.walked.lock().await;
+        let mut turn = walked.room.enter(walked.id);
+        // What an earlier call read of files not all still there is not
+        // taken. The sets this takes are as large as the listing, and are
+        // made and dropped with nothing waited for between.
+        let under_turn = turn.as_ref().is_some_and(|turn| !turn.links.is_empty());
+        if !walked.kept.links.is_empty() || under_turn {
+            let there: HashSet<&str> = listed.iter().map(|file| file.key.as_str()).collect();
+            let runs = |links: &Links| {
+                links
+                    .links
+                    .values()
+                    .any(|link| matches!(link, Link::Logs { passed, .. } if !passed.is_empty()))
+            };
+            let hashes: HashSet<u64> = if runs(&walked.kept) || turn.as_ref().is_some_and(runs) {
+                there.iter().map(|key| hashed(key)).collect()
+            } else {
+                HashSet::new()
+            };
+            let all_there = |key: &str, link: &Link| {
+                let passed = match link {
+                    Link::Logs { passed, .. } => passed.iter().all(|log| hashes.contains(log)),
+                    Link::Checkpoint { .. } => true,
+                };
+                passed && there.contains(key)
+            };
+            walked.kept.retain(all_there);
+            walked.settle();
+            if let Some(turn) = turn.as_mut() {
+                turn.retain(all_there);
+            }
+        }
+        let tenant = self.lease.key.to_string();
+        let mut walk = Walk {
+            walked: &mut walked,
+            tenant: &tenant,
+            turn,
+            passing: Links::default(),
+            asked: false,
+            said_full: false,
+        };
+        let mut chain: Vec<(&Listed, LogPosition)> = files
+            .iter()
+            .filter(|(file, _)| {
+                file.key.ends_with(".log") || crate::blobs::named_as_checkpoint(&file.key)
+            })
+            .copied()
+            .collect();
+        chain.sort_unstable_by_key(|(_, at)| *at);
+        let mut listing = Listing {
+            chain,
+            window: FETCHED_FIRST as usize,
+        };
         let mut cursor = head;
-        // What is kept of the checkpoints walked: the files they list, and
-        // the oldest one's key and position. Not the checkpoints, each of
-        // which holds every answer remembered when it was made (DW-1052).
-        let mut kept: HashSet<String> = HashSet::new();
+        // The oldest checkpoint passed: its key and position.
         let mut oldest: Option<(String, LogPosition)> = None;
         // Whether the walk has passed the checkpoint a clean recorded it
         // deleted below: past it, and only there, a checkpoint missing is a
         // clean's work.
         let mut passed = false;
+        // The first file of the run of logs the walk is in, and the links
+        // it goes by, which are all that is kept once it has ended.
+        let mut run: Option<String> = None;
+        let mut visited: HashSet<String> = HashSet::new();
         let base = loop {
             let Some(key) = cursor else { break None };
-            let frame = match self.partition.fetch(&key).await {
-                Err(StorageError::Missing { .. }) if passed => {
-                    tracing::debug!(
-                        partition = %self.lease.key,
-                        missing = key,
-                        "a clean's walk ends where an earlier clean deleted"
-                    );
-                    break oldest;
+            if !walk.contains(&key) {
+                listing
+                    .read_ahead(&self.partition, &mut walk, &key, floor)
+                    .await;
+            }
+            if !walk.contains(&key) {
+                match read_head(&self.partition, &key).await {
+                    Err(StorageError::Missing { .. }) if passed => {
+                        tracing::debug!(
+                            partition = %self.lease.key,
+                            missing = key,
+                            "a clean's walk ends where an earlier clean deleted"
+                        );
+                        break oldest;
+                    }
+                    read => walk.keep(key.clone(), read?),
                 }
-                fetched => fetched?,
+            }
+            let Some(step) = walk.step(&key) else {
+                return Err(StorageError::corrupt(&key, "it was read and not taken in"));
             };
-            cursor = match decode_head(&key, &frame)? {
-                Head::Log(log) => log.prev,
-                Head::Manifest(manifest) if manifest.position <= floor => {
-                    kept.extend(listed_by(&manifest).map(str::to_string));
-                    break Some((key, manifest.position));
+            cursor = match step {
+                Step::Logs(to) => {
+                    let joined = run.as_ref().is_some_and(|first| walk.absorb(first, &key));
+                    if !joined {
+                        if walk.keeps(&key) {
+                            visited.insert(key.clone());
+                        }
+                        walk.walked_past(&key);
+                        run = Some(key);
+                    }
+                    to
                 }
-                Head::Manifest(manifest) => {
+                Step::Checkpoint(prev, position) => {
+                    run = None;
+                    if walk.keeps(&key) {
+                        visited.insert(key.clone());
+                    }
+                    walk.walked_past(&key);
+                    if position <= floor {
+                        break Some((key, position));
+                    }
                     passed |= recorded
                         .as_ref()
                         .is_some_and(|recorded| recorded.base.0 == key);
-                    kept.extend(listed_by(&manifest).map(str::to_string));
-                    oldest = Some((key, manifest.position));
-                    manifest.prev
+                    oldest = Some((key, position));
+                    prev
                 }
             };
         };
+        self.clean_unfinished.store(false, Ordering::SeqCst);
+        walk.walked.room.unqueue(walk.walked.id);
         let Some((base_key, base)) = base else {
+            walk.turn = None;
+            walk.walked.room.end(walk.walked.id, walk.walked.read, None);
+            walk.walked.read = 0;
             return Ok(Unneeded {
                 notes,
                 ..Unneeded::default()
             });
         };
+        // What is below the base is to be deleted, and is read again by a
+        // walk that must go there.
+        walk.walked.kept.retain(|key, _| visited.contains(key));
+        walk.walked.kept.forget_below(base);
+        walk.walked.settle();
+        if let Some(turn) = walk.turn.as_mut() {
+            turn.retain(|key, _| visited.contains(key));
+            turn.forget_below(base);
+        }
         let merging = self.keeping.lock().expect("keeping lock").clone();
         let orphans = files
             .iter()
             .filter(|(file, at)| {
                 *at < base
                     && file.modified < cutoff
-                    && !kept.contains(file.key.as_str())
+                    && !walk.listed_above(&file.key, base)
                     && !merging.contains(&file.key)
             })
             .map(|(file, _)| file.key.clone())
             .take(Self::CLEANED_AT_ONCE)
-            .collect();
+            .collect::<Vec<_>>();
         Ok(Unneeded {
             orphans,
             notes,
@@ -7374,6 +8820,27 @@ impl Writer {
                 passed,
             }),
         })
+    }
+
+    /// What is kept of the chain between cleans, as it is reckoned. For
+    /// tests.
+    #[doc(hidden)]
+    pub async fn walked_bytes(&self) -> usize {
+        self.walked.lock().await.kept.bytes
+    }
+
+    /// Whether this writer has the turn of its room. For tests.
+    #[doc(hidden)]
+    pub async fn holds_walk_turn(&self) -> bool {
+        let walked = self.walked.lock().await;
+        walked.room.holds(walked.id)
+    }
+
+    /// Keep what a clean reads of the chain within `room`, rather than
+    /// the process's. For tests.
+    #[doc(hidden)]
+    pub async fn keep_walked_in(&self, room: Arc<WalkRoom>) {
+        *self.walked.lock().await = Walked::within(room);
     }
 
     /// Whether something holds the writer now, as whatever commits does
@@ -7413,21 +8880,56 @@ impl Writer {
         self.lease.ttl / (COMMIT_ATTEMPTS + 1)
     }
 
-    /// The most a publish of a head file of `bytes` takes: its upload and
-    /// its copy to local disk, then every try to commit and the waits
-    /// between them.
+    /// How long after the first try to put a head file another may begin.
+    fn put_again_within(&self) -> Duration {
+        PUT_AGAIN_WITHIN.min(self.lease.ttl / 2)
+    }
+
+    /// Put the head file under `key`, again while the store fails it, so
+    /// that a store that throttles for some seconds costs a write time and
+    /// not the writer (DW-1170). Every try puts the same bytes under the
+    /// same key, which no other writer has, so one that landed and reported
+    /// an error is only written over by the next. No try begins later than
+    /// [`Self::put_again_within`] after the first, and the last one's error
+    /// is given back.
+    async fn put_head(&self, key: &str, frame: Bytes) -> Result<()> {
+        let began = Instant::now();
+        let mut step = PUT_AGAIN_FIRST;
+        loop {
+            let error = match self.partition.blobs.put(key, frame.clone()).await {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            let wait = jittered(step);
+            if !worth_another_put(&error) || began.elapsed() + wait > self.put_again_within() {
+                return Err(error);
+            }
+            tracing::warn!(
+                partition = %self.lease.key,
+                %error,
+                "a head file was not put; trying again"
+            );
+            tokio::time::sleep(wait).await;
+            step = (step * 2).min(PUT_AGAIN_MOST);
+        }
+    }
+
+    /// The most a publish of a head file of `bytes` takes: the tries to put
+    /// it, the last one's upload and its copy to local disk, then every try
+    /// to commit and the waits between them.
     fn publish_within(&self, bytes: usize) -> Duration {
         let waits = (1..COMMIT_ATTEMPTS)
             .map(|tries| COMMIT_RETRY_DELAY * tries)
             .sum();
         let head = self.transfers.upload_within(bytes) + Disk::shared().answers_within(bytes);
-        head + self.commit_within() * COMMIT_ATTEMPTS + waits
+        self.put_again_within() + head + self.commit_within() * COMMIT_ATTEMPTS + waits
     }
 
     /// Upload the head file under `key` and commit it at `position`, with
     /// the restore it makes if it makes one, and the lineage it is
-    /// `adopting` if it takes a backup up. The upload is given up as the
-    /// store says, and each try to commit after [`Self::commit_within`];
+    /// `adopting` if it takes a backup up. The upload is tried as
+    /// [`Self::put_head`] says, each try given up as the store says, and
+    /// each try to commit after [`Self::commit_within`];
     /// one given up is as unknown as one whose answer was lost. Once the
     /// commit is made the turn has only what it does in memory left to do,
     /// and is allowed no longer for the upload and the tries to commit
@@ -7446,7 +8948,7 @@ impl Writer {
             position,
         } = filed;
         turn.allow(self.publish_within(frame.len()));
-        self.partition.blobs.put(key, frame).await?;
+        self.put_head(key, frame).await?;
         // The state this was built on, which nothing has changed since: the
         // writer is held from before it was read until this is applied.
         let (was_at, head) = self.partition.read(State::at);
@@ -7489,12 +8991,62 @@ impl Writer {
     }
 }
 
+/// One counted as waiting for the building lock, until dropped.
+struct Wanting<'a>(&'a AtomicUsize);
+
+impl<'a> Wanting<'a> {
+    fn new(wanted: &'a AtomicUsize) -> Self {
+        wanted.fetch_add(1, Ordering::SeqCst);
+        Self(wanted)
+    }
+}
+
+impl Drop for Wanting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Whether a put that failed with `error` is worth making again: the store
+/// failed it, and not by refusing whoever asked. A failure that cannot be
+/// told apart from one that passes is taken for one.
+fn worth_another_put(error: &StorageError) -> bool {
+    let StorageError::Blob { source, .. } = error else {
+        return false;
+    };
+    !matches!(
+        source.downcast_ref::<object_store::Error>(),
+        Some(
+            object_store::Error::PermissionDenied { .. }
+                | object_store::Error::Unauthenticated { .. }
+        )
+    )
+}
+
+/// A wait drawn at random from the upper half of `step`, so that writers
+/// refused together do not all come back together.
+fn jittered(step: Duration) -> Duration {
+    let half = step / 2;
+    let drawn = (uuid::Uuid::new_v4().as_u128() % 1_000) as u32;
+    half + half * drawn / 1_000
+}
+
 /// A head file as it is committed: its kind, and where, and what it holds.
 struct Filed<'a> {
     kind: CommitKind,
     key: &'a str,
     frame: Bytes,
     position: LogPosition,
+}
+
+/// What a clean deleted of what it set out to.
+struct Deleted {
+    count: usize,
+    /// Whether it stopped, out of time or giving way, with some left.
+    cut_short: bool,
+    /// Whether it set out to delete as many as one call does, so that there
+    /// may be more.
+    full: bool,
 }
 
 /// What a clean is to delete, and the checkpoint it deletes below with
@@ -8003,6 +9555,26 @@ fn told_again(first: &mut Result<Receipt>) -> Result<Receipt> {
             StorageError::Shared(shared)
         }
     })
+}
+
+/// The failure of [`Writer::still_current`], for one of the batches it fails.
+/// Not [`StorageError::Shared`], which callers are told may have been made.
+fn told_unsure(unsure: &StorageError) -> StorageError {
+    match unsure {
+        StorageError::Coordinator(CoordinatorError::Fenced { key, held, current }) => {
+            CoordinatorError::Fenced {
+                key: key.clone(),
+                held: *held,
+                current: *current,
+            }
+            .into()
+        }
+        StorageError::Coordinator(CoordinatorError::UnknownPartition(key)) => {
+            CoordinatorError::UnknownPartition(key.clone()).into()
+        }
+        StorageError::Diverged { head } => StorageError::Diverged { head: head.clone() },
+        other => CoordinatorError::backend(std::io::Error::other(other.to_string())).into(),
+    }
 }
 
 /// Writes refused for as long as this lives.
@@ -9014,6 +10586,226 @@ mod tests {
         assert!(!encoded.load(Ordering::SeqCst), "encoded though stopped");
     }
 
+    /// How many logs have been read through it.
+    #[derive(Debug)]
+    struct LogsRead {
+        inner: Arc<dyn Blobs>,
+        logs: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Blobs for LogsRead {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> Result<Bytes> {
+            if key.contains("/log/") {
+                self.logs.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// DW-1214. A first load in parts keeps no log it has applied: each is
+    /// read by the walk back, dropped, and read again as it is applied, one
+    /// ahead at a time when a part is this small. It holds what a load made
+    /// whole holds.
+    #[tokio::test]
+    async fn a_load_in_parts_reads_each_log_again_as_it_applies_it() {
+        const LOGS: usize = 12;
+        let blobs = Arc::new(LogsRead {
+            inner: Arc::new(ObjectBlobs::new(Arc::new(InMemory::new()))),
+            logs: Default::default(),
+        });
+        let (writer, coordinator) = writer_on(blobs.clone()).await;
+        writer.commit(vec![create()]).await.unwrap();
+        for n in 1..LOGS {
+            writer.commit(vec![upsert(n as u8)]).await.unwrap();
+        }
+        let key = writer.lease.key.clone();
+        let committed = coordinator.committed(&key).await.unwrap().unwrap();
+        blobs.logs.store(0, Ordering::SeqCst);
+
+        let mut partition = Partition::empty(key, blobs.clone(), committed.incarnation);
+        partition.commits = Some(coordinator);
+        let at_apply: Arc<std::sync::Mutex<Vec<usize>>> = Arc::default();
+        let (seen, read) = (at_apply.clone(), blobs.clone());
+        *partition.replaying.lock().unwrap() = Some(Hook(Arc::new(move || {
+            seen.lock().unwrap().push(read.logs.load(Ordering::SeqCst));
+        })));
+        let partition = Arc::new(partition);
+        partition.load_in_parts(&committed, 1).await.unwrap();
+
+        assert_eq!(blobs.logs.load(Ordering::SeqCst), 2 * LOGS);
+        let at_apply = at_apply.lock().unwrap().clone();
+        assert_eq!(at_apply.len(), LOGS, "{at_apply:?}");
+        for (run, logs) in at_apply.iter().enumerate() {
+            assert!(*logs <= LOGS + run + 1, "{at_apply:?}");
+        }
+        let whole = writer.partition();
+        for figure in [State::unflushed, State::unflushed_bytes] {
+            assert_eq!(partition.read(figure), whole.read(figure));
+        }
+        assert_eq!(partition.read(State::position), committed.log_position);
+    }
+
+    /// DW-1214. What a copy's load holds is tracked from before it reads a
+    /// log, so that one that fails part way is waited for as a copy is.
+    #[tokio::test]
+    async fn a_copy_is_tracked_as_freed_from_before_its_load_reads_anything() {
+        let gone = Arc::new(tokio::sync::watch::Sender::new(()));
+        let blobs = Arc::new(HeldAtALog {
+            inner: Arc::new(ObjectBlobs::new(Arc::new(InMemory::new()))),
+            gone: std::sync::Mutex::new(None),
+            holders: Default::default(),
+        });
+        let (writer, coordinator) = writer_on(blobs.clone()).await;
+        writer.commit(vec![create()]).await.unwrap();
+        let key = writer.lease.key.clone();
+        let committed = coordinator.committed(&key).await.unwrap().unwrap();
+        *blobs.gone.lock().unwrap() = Some(Arc::downgrade(&gone));
+
+        for part in [Some(1), None] {
+            let (key, blobs_) = (key.clone(), blobs.clone());
+            let coordinator = coordinator.clone();
+            Follower::open_closing(key, blobs_, coordinator, &committed, part, &gone)
+                .await
+                .unwrap();
+            // The test's own, and the loading copy's.
+            assert!(blobs.holders.swap(0, Ordering::SeqCst) > 1, "{part:?}");
+        }
+    }
+
+    /// Lets the held decodes go, also where the test fails.
+    struct LetGo(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for LetGo {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// DW-1214. A load given up while the walk back decodes a log has not let
+    /// go of what it is to be freed with until that decode ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_load_given_up_is_not_freed_while_its_walk_decodes() {
+        let blobs: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+        let (writer, coordinator) = writer_on(blobs.clone()).await;
+        writer.commit(vec![create()]).await.unwrap();
+        let key = writer.lease.key.clone();
+        let committed = coordinator.committed(&key).await.unwrap().unwrap();
+
+        let gone = Arc::new(tokio::sync::watch::Sender::new(()));
+        let freed = gone.subscribe();
+        let mut partition = Partition::empty(key, blobs, committed.incarnation);
+        partition.commits = Some(coordinator);
+        partition.closing_once_freed(gone);
+        let begun = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let let_go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = LetGo(let_go.clone());
+        let (begins, goes) = (begun.clone(), let_go);
+        *partition.decoding.lock().unwrap() = Some(Hook(Arc::new(move || {
+            begins.store(true, Ordering::SeqCst);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !goes.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        })));
+        let partition = Arc::new(partition);
+        let load = tokio::spawn(async move { partition.load_in_parts(&committed, 1).await });
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(10));
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !begun.load(Ordering::SeqCst) {
+                pause().await;
+            }
+        })
+        .await
+        .expect("the walk decoded nothing");
+        load.abort();
+        assert!(load.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(freed.has_changed().is_ok(), "freed while the walk decoded");
+        drop(release);
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while freed.has_changed().is_ok() {
+                pause().await;
+            }
+        })
+        .await
+        .expect("never freed");
+    }
+
+    /// Says as it is dropped whether the tracker was still held.
+    struct Looks(
+        tokio::sync::watch::Receiver<()>,
+        std::sync::mpsc::Sender<bool>,
+    );
+
+    impl Drop for Looks {
+        fn drop(&mut self) {
+            let _ = self.1.send(self.0.has_changed().is_ok());
+        }
+    }
+
+    /// DW-1214. What held work made is dropped before the tracker is let go,
+    /// also where nobody waits for it any more.
+    #[tokio::test]
+    async fn what_held_work_made_is_dropped_before_the_tracker() {
+        let whole = Arc::new(tokio::sync::watch::Sender::new(()));
+        let looks = whole.subscribe();
+        let mut gone = whole.subscribe();
+        let (begin, begun) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (saw, seen) = std::sync::mpsc::channel();
+        let waiting = tokio::spawn(blocking_held(Some(whole), move || {
+            let _ = begin.send(());
+            let _ = released.recv();
+            Looks(looks, saw)
+        }));
+        begun.await.expect("the work began");
+        waiting.abort();
+        assert!(waiting.await.is_err_and(|ended| ended.is_cancelled()));
+        release.send(()).unwrap();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(30), gone.changed());
+        assert!(closed.await.expect("never freed").is_err());
+        assert_eq!(seen.try_recv(), Ok(true), "the tracker went first");
+    }
+
+    /// Notes who holds `gone` as a log is read.
+    #[derive(Debug)]
+    struct HeldAtALog {
+        inner: Arc<dyn Blobs>,
+        gone: std::sync::Mutex<Option<std::sync::Weak<tokio::sync::watch::Sender<()>>>>,
+        holders: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Blobs for HeldAtALog {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> Result<Bytes> {
+            let gone = self.gone.lock().unwrap().clone();
+            if let Some(gone) = gone.filter(|_| key.contains("/log/")) {
+                self.holders
+                    .fetch_max(gone.strong_count(), Ordering::SeqCst);
+            }
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key).await
+        }
+    }
+
     async fn writer() -> Writer {
         let blobs = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
         writer_on(blobs).await.0
@@ -9021,13 +10813,21 @@ mod tests {
 
     /// As [`writer`], over `blobs`, with its coordinator.
     async fn writer_on(blobs: Arc<dyn Blobs>) -> (Writer, Arc<MemoryCoordinator>) {
+        writer_leased(blobs, Duration::from_secs(30)).await
+    }
+
+    /// As [`writer_on`], under a lease of `ttl`.
+    async fn writer_leased(
+        blobs: Arc<dyn Blobs>,
+        ttl: Duration,
+    ) -> (Writer, Arc<MemoryCoordinator>) {
         let key = PartitionKey {
             tenant: TenantId::new("tenant-a").unwrap(),
             partition: vellev_core::Partition::DEFAULT,
         };
         let coordinator = Arc::new(MemoryCoordinator::default());
         coordinator.register(&key).await.unwrap();
-        let (holder, ttl) = (NodeId::generate("node"), Duration::from_secs(30));
+        let holder = NodeId::generate("node");
         let Acquired::Lease { lease, committed } =
             coordinator.acquire(&key, &holder, ttl).await.unwrap()
         else {
@@ -9035,6 +10835,134 @@ mod tests {
         };
         let writer = Writer::open(blobs, coordinator.clone(), lease, &committed).await;
         (writer.unwrap().merging_with(MERGING), coordinator)
+    }
+
+    /// Blobs that note when each put of a log file was asked for and, once
+    /// told to, fail it.
+    #[derive(Debug)]
+    struct FailingLogs {
+        inner: ObjectBlobs,
+        failing: AtomicBool,
+        asked: std::sync::Mutex<Vec<Instant>>,
+    }
+
+    impl FailingLogs {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: ObjectBlobs::new(Arc::new(InMemory::new())),
+                failing: AtomicBool::new(false),
+                asked: std::sync::Mutex::default(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Blobs for FailingLogs {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
+            if key.contains("/log/") {
+                self.asked.lock().unwrap().push(Instant::now());
+                if self.failing.load(Ordering::SeqCst) {
+                    return Err(StorageError::Blob {
+                        key: key.to_string(),
+                        source: "throttled".into(),
+                    });
+                }
+            }
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, key: &str) -> Result<Bytes> {
+            self.inner.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<Listed>> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key).await
+        }
+    }
+
+    /// DW-1170: no try to put a log begins later than 15 seconds after the
+    /// first, or half the lease if that is shorter, and the tries go on
+    /// until near then.
+    #[test]
+    fn no_put_of_a_log_begins_later_than_half_the_lease_or_fifteen_seconds() {
+        paused().block_on(async {
+            for (lease, within) in [(60, 15), (10, 5)] {
+                let (lease, within) = (Duration::from_secs(lease), Duration::from_secs(within));
+                let blobs = FailingLogs::new();
+                let (writer, _) = writer_leased(blobs.clone(), lease).await;
+                blobs.failing.store(true, Ordering::SeqCst);
+                assert!(writer.commit(vec![create()]).await.is_err());
+
+                let asked = blobs.asked.lock().unwrap();
+                assert!(asked.len() > 1, "{} tries under {lease:?}", asked.len());
+                let last = asked[asked.len() - 1] - asked[0];
+                // A timer may fire up to a millisecond late.
+                assert!(
+                    last <= within + Duration::from_millis(1),
+                    "a put began {last:?} after the first, under {lease:?}"
+                );
+                // The longest wait between two tries is 4 seconds.
+                assert!(
+                    last >= within - Duration::from_secs(4),
+                    "given up {last:?} after the first, under {lease:?}"
+                );
+            }
+        });
+    }
+
+    /// DW-1170: a put refused for who asks is not tried again, and one that
+    /// failed in a way that cannot be told is.
+    #[test]
+    fn a_put_refused_for_who_asks_is_not_worth_another_and_an_unknown_failure_is() {
+        let failed = |source| StorageError::Blob {
+            key: "a.log".into(),
+            source,
+        };
+        let path = || "a.log".to_string();
+        let denied = object_store::Error::PermissionDenied {
+            path: path(),
+            source: "denied".into(),
+        };
+        let unsigned = object_store::Error::Unauthenticated {
+            path: path(),
+            source: "unsigned".into(),
+        };
+        assert!(!worth_another_put(&failed(Box::new(denied))));
+        assert!(!worth_another_put(&failed(Box::new(unsigned))));
+
+        let unclassified = object_store::Error::Generic {
+            store: "S3",
+            source: "slow down".into(),
+        };
+        assert!(worth_another_put(&failed(Box::new(unclassified))));
+        assert!(worth_another_put(&failed("no answer".into())));
+    }
+
+    /// DW-1170: a commit dropped while it waits to try its put again makes no
+    /// further try and commits nothing, and its writer is closed.
+    #[test]
+    fn a_commit_dropped_between_two_tries_commits_nothing_and_closes_the_writer() {
+        paused().block_on(async {
+            let blobs = FailingLogs::new();
+            let (writer, coordinator) = writer_on(blobs.clone()).await;
+            let before = coordinator.committed(&writer.lease.key).await.unwrap();
+            blobs.failing.store(true, Ordering::SeqCst);
+            // The first wait is at least a quarter of a second.
+            let early = Duration::from_millis(100);
+            let dropped = tokio::time::timeout(early, writer.commit(vec![create()])).await;
+            assert!(dropped.is_err(), "ended before it was dropped: {dropped:?}");
+            assert_eq!(blobs.asked.lock().unwrap().len(), 1);
+
+            blobs.failing.store(false, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(blobs.asked.lock().unwrap().len(), 1, "tried once dropped");
+            let after = coordinator.committed(&writer.lease.key).await.unwrap();
+            assert_eq!(after, before);
+            assert!(writer.is_closed());
+            let next = writer.commit(vec![create()]).await.unwrap_err();
+            assert!(matches!(next.root(), StorageError::Closed), "{next}");
+        });
     }
 
     #[tokio::test]
@@ -9059,6 +10987,35 @@ mod tests {
                 assert_eq!(named.nonce, Some(nonce), "{name}");
             }
         }
+    }
+
+    /// With the turn held by something else, asking whether the
+    /// writer is current is given up within the asking's own limit, and the
+    /// writer stays open.
+    #[tokio::test(start_paused = true)]
+    async fn asking_who_is_current_waits_no_longer_for_a_turn_than_the_asking_may_take() {
+        let writer = writer().await;
+        let turn = writer.turn().await.unwrap();
+        let waits = (1..COMMIT_ATTEMPTS)
+            .map(|tries| COMMIT_RETRY_DELAY * tries)
+            .sum::<Duration>();
+        let limit = writer.commit_within() * COMMIT_ATTEMPTS + waits;
+
+        let began = tokio::time::Instant::now();
+        let asked = tokio::time::timeout(limit * 2, writer.confirm_current())
+            .await
+            .expect("it is given up");
+        assert!(
+            matches!(&asked, Err(StorageError::Coordinator(error)) if error.is_retryable()),
+            "{asked:?}"
+        );
+        let waited = began.elapsed();
+        assert!(waited >= limit, "{waited:?}");
+        assert!(waited < limit + Duration::from_secs(1), "{waited:?}");
+        assert!(!writer.is_closed());
+
+        drop(turn);
+        writer.confirm_current().await.unwrap();
     }
 
     #[test]
@@ -9219,6 +11176,103 @@ mod tests {
             .max_blocking_threads(1)
             .build()
             .unwrap()
+    }
+
+    /// VEL-203: what a commit keeps is let go when it is stopped where it
+    /// is, once its work has ended, and when it panics.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_commit_keeps_is_let_go_when_it_is_stopped_or_panics() {
+        for panics in [false, true] {
+            let (writer, _) = writer_on(Gated::keeping("/none/")).await;
+            let writer = Arc::new(writer);
+            let (let_go, blocked) = std::sync::mpsc::channel::<()>();
+            let blocked = std::sync::Mutex::new(blocked);
+            let (hung, has_hung) = std::sync::mpsc::channel::<()>();
+            *writer.changing_hook.lock().unwrap() = Some(Hook(Arc::new(move || {
+                hung.send(()).unwrap();
+                if panics {
+                    panic!("a panic in the commit");
+                }
+                let _ = blocked.lock().unwrap().recv();
+            })));
+            let kept: Kept = Arc::new(());
+            let held = Arc::downgrade(&kept);
+            let committer = crate::group::GroupCommitter::spawn(writer, 1, 4);
+            let submitting = tokio::spawn({
+                let committer = committer.clone();
+                async move {
+                    let batch = Batch::from(vec![create()]);
+                    let made = Default::default();
+                    committer
+                        .submit_keeping(batch, made, None, Some(kept))
+                        .await
+                }
+            });
+            let by = std::time::Instant::now() + Duration::from_secs(30);
+            while has_hung.try_recv().is_err() {
+                assert!(std::time::Instant::now() < by, "never applied");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if !panics {
+                committer.stop();
+            }
+            assert!(submitting.await.unwrap().is_err(), "panics: {panics}");
+            if !panics {
+                // The work under way holds it until it ends.
+                assert!(held.upgrade().is_some());
+                let_go.send(()).unwrap();
+            }
+            while held.upgrade().is_some() {
+                assert!(std::time::Instant::now() < by, "kept still: {panics}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    /// VEL-203: a caller that goes while it waits for room in the queue
+    /// lets go of what it gave with its batch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_caller_gone_before_its_batch_is_queued_lets_go_of_what_it_gave() {
+        let (writer, _) = writer_on(Gated::keeping("/none/")).await;
+        let (let_go, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        let (hung, has_hung) = std::sync::mpsc::channel::<()>();
+        *writer.changing_hook.lock().unwrap() = Some(Hook(Arc::new(move || {
+            let _ = hung.send(());
+            let _ = blocked.lock().unwrap().recv();
+        })));
+        let committer = crate::group::GroupCommitter::spawn(Arc::new(writer), 1, 1);
+        let submit = |kept: Option<Kept>| {
+            let committer = committer.clone();
+            tokio::spawn(async move {
+                let batch = Batch::from(vec![create()]);
+                let made = Default::default();
+                committer.submit_keeping(batch, made, None, kept).await
+            })
+        };
+        // One is committing and held there, and one fills the queue.
+        let committing = submit(None);
+        let by = std::time::Instant::now() + Duration::from_secs(30);
+        while has_hung.try_recv().is_err() {
+            assert!(std::time::Instant::now() < by, "never applied");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let queued = submit(None);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let kept: Kept = Arc::new(());
+        let held = Arc::downgrade(&kept);
+        let sending = submit(Some(kept));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(held.upgrade().is_some());
+        sending.abort();
+        assert!(sending.await.unwrap_err().is_cancelled());
+        assert!(held.upgrade().is_none(), "kept after its caller went");
+        for _ in 0..3 {
+            let _ = let_go.send(());
+        }
+        drop(let_go);
+        let _ = committing.await.unwrap();
+        let _ = queued.await.unwrap();
     }
 
     /// DW-1173: once a commit is uploaded and made, a hang within its apply
@@ -10566,6 +12620,9 @@ mod tests {
             async fn held(&self) -> Result<bool> {
                 Ok(true)
             }
+            async fn confirmed(&self) -> Result<bool> {
+                Ok(true)
+            }
             fn still(&self) -> bool {
                 true
             }
@@ -10621,6 +12678,9 @@ mod tests {
     #[async_trait::async_trait]
     impl crate::backups::Held for Always {
         async fn held(&self) -> Result<bool> {
+            Ok(true)
+        }
+        async fn confirmed(&self) -> Result<bool> {
             Ok(true)
         }
         fn still(&self) -> bool {

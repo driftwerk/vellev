@@ -2088,9 +2088,10 @@ async fn a_publish_slow_but_within_its_bounds_is_not_taken_for_stuck() {
 /// never done with, and see the writer taken for stuck just when all it
 /// was allowed has passed: five seconds for what any turn does in memory,
 /// however little; `group` for what a commit of so much does there; the
-/// log's upload, one request, and its copy to local disk, with the wait
-/// for a thread to make it on; and every try to commit, with the waits
-/// between.
+/// time within which a failed put of the log is tried again, 15 seconds or
+/// half the lease if that is shorter; the log's upload, one request, and
+/// its copy to local disk, with the wait for a thread to make it on; and
+/// every try to commit, with the waits between.
 async fn stuck_only_past_its_bounds(mutations: Vec<Mutation>, group: Duration) {
     let mut cluster = Cluster::new().await;
     let (paused, mut seen) = Paused::new(&mut cluster, ".log");
@@ -2110,9 +2111,10 @@ async fn stuck_only_past_its_bounds(mutations: Vec<Mutation>, group: Duration) {
     let bytes = cluster.blobs.get(newest).await.unwrap().len();
     assert!(bytes <= WHOLE.part_bytes, "one request");
     let in_memory = Duration::from_secs(5) + group;
+    let again = Duration::from_secs(15).min(TTL / 2);
     let log = WHOLE.request_within + Disk::shared().answers_within(bytes);
     let commits = TTL / 4 * 3 + Duration::from_millis(50 + 100);
-    tokio::time::sleep_until(started + in_memory + log + commits).await;
+    tokio::time::sleep_until(started + in_memory + again + log + commits).await;
     assert!(!writer.stalled(), "not past its bounds yet");
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert!(writer.stalled());
@@ -2986,6 +2988,9 @@ struct Kept;
 #[async_trait]
 impl Held for Kept {
     async fn held(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
         Ok(true)
     }
     fn still(&self) -> bool {

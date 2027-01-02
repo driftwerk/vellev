@@ -296,6 +296,41 @@ async fn no_copy_is_held_while_a_writer_replays() {
     assert!(within("the open", writer).await.unwrap());
 }
 
+/// DW-1214. Reads waiting together on a copy's load that fails all get its
+/// error after that one load, rather than each load in turn; one asking
+/// afterwards loads again.
+#[tokio::test]
+async fn reads_waiting_on_a_copy_load_that_fails_all_get_its_error() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    shared.store.held.send_replace(Some("acme"));
+    let asked = || {
+        let node = node.clone();
+        tokio::spawn(async move {
+            let read = node.reader(&tenant("acme"), Freshness::Eventual).await;
+            read.map(|_| ()).map_err(|error| error.to_string())
+        })
+    };
+    let reads = [asked(), asked(), asked()];
+    held_at(&shared, 1).await;
+    a_while().await;
+    // Fail that get, and hold what a second load would read.
+    *shared.store.fails.lock().unwrap() = Some(Some("acme"));
+    shared.store.held.send_replace(None);
+    for read in reads {
+        let error = within("a waiting read", read).await.unwrap().unwrap_err();
+        assert!(error.contains("connection reset"), "{error}");
+    }
+    assert_eq!(
+        shared.store.waiting.load(Ordering::SeqCst),
+        1,
+        "loaded again"
+    );
+    shared.store.held.send_replace(None);
+    within("a later read", asked()).await.unwrap().unwrap();
+}
+
 /// Until the store has `gets` of them waiting.
 async fn held_at(shared: &Shared, gets: usize) {
     within("the store was never read", async {
@@ -1216,6 +1251,31 @@ async fn a_read_taking_its_reader_again_waits_no_second_time() {
     assert!(within("the open", writer).await.unwrap());
 }
 
+/// DW-1214. A copy's load that failed before it loaded anything holds nothing,
+/// and a writer that comes after it does not wait.
+#[tokio::test]
+async fn a_writer_does_not_wait_for_a_load_that_failed_before_loading() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    // Short, so that a writer that did wait would give up, and not get in.
+    let node = shared.node_with(|told| told.copy_let_go_within = Duration::from_secs(1));
+    shared.store.held.send_replace(Some("acme"));
+    let read = tokio::spawn({
+        let node = node.clone();
+        async move {
+            node.reader(&tenant("acme"), Freshness::Eventual)
+                .await
+                .is_ok()
+        }
+    });
+    held_at(&shared, 1).await;
+    *shared.store.fails.lock().unwrap() = Some(None);
+    shared.store.held.send_replace(None);
+    assert!(!within("the read", read).await.unwrap(), "it loaded");
+    assert!(within("the open", opening(&node, "acme")).await.unwrap());
+    assert_eq!(node.opens_given_up_for_a_copy(), 0);
+}
+
 /// What a call for `name` on `node` fails with, on a task.
 fn failing(node: &Node, name: &'static str) -> tokio::task::JoinHandle<NodeError> {
     let node = node.clone();
@@ -1246,6 +1306,175 @@ async fn an_opening_that_fails_is_tried_once_for_all_who_asked() {
         .await
         .unwrap());
     assert_eq!(node.leases().acquired, 2);
+}
+
+/// DW-1058. An opening that failed for all who shared it was tried once,
+/// and the writer the next to ask opens is one the node lists.
+#[tokio::test]
+async fn the_writer_opened_after_a_shared_failure_is_listed() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    shared.store.held.send_replace(Some("acme"));
+    let callers: Vec<_> = (0..4).map(|_| failing(&node, "acme")).collect();
+    a_while().await;
+    shared.store.failing.store(true, Ordering::SeqCst);
+    shared.store.held.send_replace(None);
+    for caller in callers {
+        within("a caller", caller).await.unwrap();
+    }
+    assert_eq!(node.leases().acquired, 1, "a second try was made");
+
+    shared.store.failing.store(false, Ordering::SeqCst);
+    let writer = node.tenant(&tenant("acme")).await.unwrap();
+    assert!(node.writes_for(&tenant("acme")), "the writer is not listed");
+    let again = node.tenant(&tenant("acme")).await.unwrap();
+    assert!(Arc::ptr_eq(&writer, &again), "a second writer was opened");
+    assert_eq!(node.leases().acquired, 2);
+}
+
+/// Drop `acme` on `node`, have it purged, and make it again.
+async fn made_again(shared: &Shared, node: &Node) {
+    let acme = tenant("acme");
+    assert!(node.drop_tenant(&acme).await.unwrap());
+    let kept = Duration::from_secs(60);
+    let purge = shared.coordinator.claim_purge(&acme, Duration::ZERO, kept);
+    let purge = purge.await.unwrap().expect("the tenant is to be purged");
+    let purged = shared.coordinator.purged(&acme, purge.id, kept);
+    purged.await.unwrap();
+    node.create_tenant(&acme).await.unwrap();
+}
+
+/// Two callers of one opening of `acme` on `node`, its lease taken, its
+/// backlog sized and its load held at a read of the store.
+async fn two_at_a_held_load(
+    shared: &Shared,
+    node: &Node,
+) -> [tokio::task::JoinHandle<NodeError>; 2] {
+    shared.store.only_once_marked(node);
+    shared.store.held.send_replace(Some("acme"));
+    let callers = [failing(node, "acme"), failing(node, "acme")];
+    within("the load", async {
+        while shared.store.waiting.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(node.replay_marks(), 1, "held before its replay");
+    a_while().await;
+    callers
+}
+
+async fn told_to_ask_again(callers: [tokio::task::JoinHandle<NodeError>; 2]) {
+    for caller in callers {
+        let told = within("a caller", caller).await.unwrap();
+        assert!(matches!(told, NodeError::Lost(_)), "{told:?}");
+    }
+}
+
+/// `acme`, made again, has no holder, and the next to ask opens a writer the
+/// node lists.
+async fn opens_listed(shared: &Shared, node: &Node) {
+    let acme = tenant("acme");
+    let key = PartitionKey {
+        tenant: acme.clone(),
+        partition: Partition::DEFAULT,
+    };
+    assert_eq!(shared.coordinator.holder(&key).await.unwrap(), None);
+    node.tenant(&acme).await.unwrap();
+    assert!(node.writes_for(&acme), "the writer is not listed");
+}
+
+/// DW-1058. A tenant dropped and made again before its opening begins takes
+/// no lease for the entry dropped, and all who asked are told to ask again.
+#[tokio::test]
+async fn an_open_not_begun_as_its_tenant_is_dropped_and_made_again_takes_no_lease() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    node.hold_openings(OpeningHeld::Waiting);
+    let callers = [failing(&node, "acme"), failing(&node, "acme")];
+    a_while().await;
+    made_again(&shared, &node).await;
+    node.hold_openings(OpeningHeld::Not);
+
+    told_to_ask_again(callers).await;
+    assert!(!node.writes_for(&tenant("acme")), "listed");
+    assert_eq!(node.leases().acquired, 0);
+    opens_listed(&shared, &node).await;
+}
+
+/// DW-1058. A tenant dropped while it loads: the writer opened is one the
+/// node would not list, so it is given up, its lease released, and all who
+/// asked are told to ask again, which finds no such tenant.
+#[tokio::test]
+async fn an_open_whose_tenant_is_dropped_as_it_loads_gives_its_writer_up() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    let callers = two_at_a_held_load(&shared, &node).await;
+    assert!(node.drop_tenant(&tenant("acme")).await.unwrap());
+    shared.store.held.send_replace(None);
+
+    told_to_ask_again(callers).await;
+    assert!(!node.writes_for(&tenant("acme")), "listed");
+    let leases = node.leases();
+    assert_eq!((leases.acquired, leases.released, leases.lost), (1, 1, 0));
+    let next = node.tenant(&tenant("acme")).await;
+    let next = next.expect_err("a dropped tenant opened");
+    assert!(matches!(next, NodeError::UnknownTenant(_)), "{next:?}");
+}
+
+/// DW-1058. The same, the tenant made again while the dropped one loads.
+#[tokio::test]
+async fn an_open_whose_tenant_is_made_again_as_it_loads_gives_its_writer_up() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node();
+    let callers = two_at_a_held_load(&shared, &node).await;
+    made_again(&shared, &node).await;
+    shared.store.held.send_replace(None);
+
+    told_to_ask_again(callers).await;
+    assert!(!node.writes_for(&tenant("acme")), "listed");
+    let leases = node.leases();
+    assert_eq!((leases.acquired, leases.released, leases.lost), (1, 1, 0));
+    opens_listed(&shared, &node).await;
+}
+
+/// DW-1058. A tenant dropped while its open waits for the node's copy of it
+/// to go: the writer then opened is given up, and no later read is held off.
+#[tokio::test]
+async fn an_open_whose_tenant_is_dropped_as_it_waits_for_the_copy_gives_its_writer_up() {
+    let shared = Shared::new();
+    shared.written(&["acme"]).await;
+    let node = shared.node_with(|told| told.copy_waited_for_from = Some(0));
+    let acme = tenant("acme");
+    let held = node.reader(&acme, Freshness::Eventual).await.unwrap();
+    let callers = [failing(&node, "acme"), failing(&node, "acme")];
+    within("the copy wait", async {
+        while node.replay_marks() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(node.replay_marks(), 1);
+    a_while().await;
+    assert!(node.drop_tenant(&acme).await.unwrap());
+    let waiting = callers.iter().all(|caller| !caller.is_finished());
+    assert!(waiting, "the open did not wait for the copy");
+    drop(held);
+
+    told_to_ask_again(callers).await;
+    assert!(!node.writes_for(&acme), "listed");
+    let leases = node.leases();
+    assert_eq!((leases.acquired, leases.released, leases.lost), (1, 1, 0));
+    let read = node.reader(&acme, Freshness::Eventual);
+    let refused = within("a later read", read).await.err();
+    assert!(
+        matches!(refused, Some(NodeError::UnknownTenant(_))),
+        "{refused:?}"
+    );
 }
 
 /// Callers still waiting are told how the one attempt failed.

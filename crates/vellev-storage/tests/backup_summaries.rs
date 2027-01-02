@@ -26,6 +26,9 @@ impl Held for Always {
     async fn held(&self) -> vellev_storage::Result<bool> {
         Ok(true)
     }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
+        Ok(true)
+    }
     fn still(&self) -> bool {
         true
     }
@@ -37,6 +40,9 @@ struct Limited(AtomicUsize);
 #[async_trait]
 impl Held for Limited {
     async fn held(&self) -> vellev_storage::Result<bool> {
+        Ok(self.0.load(Ordering::SeqCst) > 0)
+    }
+    async fn confirmed(&self) -> vellev_storage::Result<bool> {
         Ok(self.0.load(Ordering::SeqCst) > 0)
     }
     fn still(&self) -> bool {
@@ -376,7 +382,7 @@ impl Kept {
     }
 
     async fn prune(&self, backups: &Backups, keep: Duration) -> vellev_storage::Result<usize> {
-        backups.prune(&self.owner, keep, &Always).await
+        backups.prune(&cleaned(), &self.owner, keep, &Always).await
     }
 
     async fn records(&self) -> usize {
@@ -580,7 +586,7 @@ async fn a_pass_that_loses_its_claim_and_the_next_delete_only_what_none_lists() 
     }
     let lost = kept
         .backups
-        .prune(&kept.owner, LONG, &Limited(AtomicUsize::new(5)))
+        .prune(&cleaned(), &kept.owner, LONG, &Limited(AtomicUsize::new(5)))
         .await;
     assert!(matches!(lost, Err(StorageError::Unheld(_))), "{lost:?}");
     let left = kept.store.inner.list(&kept.data()).await.unwrap().len();
