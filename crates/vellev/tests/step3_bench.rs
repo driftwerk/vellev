@@ -1179,9 +1179,18 @@ impl Sampled {
 /// really is.
 fn memory_sample(node: &Node, at: f64, freeing_peak: usize) -> Value {
     let (mut writers_resident, mut writers) = (0, 0);
-    for (_, figures) in node.tenant_figures() {
+    // Whose charge it is: the rows as reckoned, and what its loads took
+    // beyond that.
+    let mut tenants = Vec::new();
+    for (tenant, figures) in node.tenant_figures() {
         writers_resident += figures.resident;
         writers += 1;
+        tenants.push(json!({
+            "tenant": tenant.to_string(),
+            "reckoned": figures.resident,
+            "charge": figures.charge,
+            "unflushed_bytes": figures.unflushed_bytes,
+        }));
     }
     let held = GLOBAL.held();
     let census = node.census().holding;
@@ -1200,6 +1209,7 @@ fn memory_sample(node: &Node, at: f64, freeing_peak: usize) -> Value {
         "census_copies": census.copies,
         "census_resident": census.resident,
         "census_largest": census.largest,
+        "tenants": tenants,
         // Neither of the two figures above counts what these three do.
         "loading": node.loading(),
         "flush_build_bytes": builds.flush_build_bytes(),
@@ -1219,6 +1229,46 @@ fn memory_sample(node: &Node, at: f64, freeing_peak: usize) -> Value {
         "kept_by_sweeps": node.tenants_kept_by_sweeps(),
         "stopped_for_budget": merges.stopped_for_budget,
     })
+}
+
+/// Each keep over the budget in `events`: its tenant, why the node says it
+/// kept it, when, and the phases of that tenant's merges that ran across it.
+/// The node says "held" for a tenant in use and for one kept for a planned
+/// merge alike: the phases tell of the second, and only of a phase that
+/// ended.
+fn kept_spells(events: &[Event], started: Instant) -> Value {
+    let span = |event: &Event| {
+        let to = event.at.saturating_duration_since(started).as_secs_f64();
+        (to - event.took.as_secs_f64(), to)
+    };
+    let mut spells = Vec::new();
+    for keep in events {
+        let Timed::Kept(why) = keep.timed else {
+            continue;
+        };
+        let (from, to) = span(keep);
+        let across: Vec<String> = events
+            .iter()
+            .filter(|event| event.partition == keep.partition)
+            .filter_map(|event| {
+                let (began, ended) = span(event);
+                if began >= to || ended <= from {
+                    return None;
+                }
+                match event.timed {
+                    Timed::Merge(phase) => Some(format!("{phase:?}")),
+                    Timed::MergeGivenUp(phase) => Some(format!("{phase:?} given up")),
+                    _ => None,
+                }
+            })
+            .collect();
+        spells.push(json!({
+            "partition": keep.partition, "why": why.name(),
+            "from_s": from, "to_s": to,
+            "merge_phases_across": across,
+        }));
+    }
+    Value::Array(spells)
 }
 
 /// How a read was answered.
@@ -3014,6 +3064,7 @@ fn reported(
         "machine": machine(),
         "merge_builds": { "top_level_cpu_s": at_end.top_level_cpu.saturating_sub(before.top_level_cpu).as_secs_f64() },
         "memory_series": sampled.memory,
+        "kept_spells": kept_spells(&events, started),
         "nice": { "checks": sampled.nice_checks, "wrong": sampled.nice_wrong },
     });
     (report, raw)
@@ -3466,7 +3517,9 @@ async fn arm(bench: Bench, running: Running) {
                         s.steal.push((at, stolen, all));
                     }
                     let freeing_peak = s.freeing_peak;
-                    s.memory.push(memory_sample(&node, at, freeing_peak));
+                    let sample = memory_sample(&node, at, freeing_peak);
+                    eprintln!("SAMPLE {sample}");
+                    s.memory.push(sample);
                 }
                 drop(s);
                 events.lock().unwrap().extend(node.timings().drain_events());
@@ -3557,6 +3610,10 @@ async fn arm(bench: Bench, running: Running) {
         "{}",
         serde_json::to_string_pretty(&report["marks"]).unwrap()
     );
+    eprintln!("PEAK {}", report["memory"]["allocated_peak_sample"]);
+    for spell in report["kept_spells"].as_array().into_iter().flatten() {
+        eprintln!("KEPT {spell}");
+    }
     eprintln!(
         "invalid: {}; written to {}",
         report["invalid"],

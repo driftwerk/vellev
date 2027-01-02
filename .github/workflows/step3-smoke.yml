@@ -52,7 +52,7 @@ jobs:
         run: |
           mkdir -p /tmp/step3-smoke/keep
           cd /tmp/step3-smoke/out 2> /dev/null || exit 0
-          for f in arm-b.json load-b.json arm-b.log load-b.log machine.txt summary.md verdict.json compare.log; do
+          for f in arm-b.json events-b.json load-b.json arm-b.log load-b.log machine.txt summary.md verdict.json compare.log; do
             if [ -f "$f" ]; then sudo cp "$f" ../keep/; fi
           done
           sudo chmod -R a+rX ../keep
