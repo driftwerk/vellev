@@ -62,6 +62,9 @@ pub fn note(n: u128) -> Mutation {
 pub struct HeldPuts {
     inner: Arc<dyn Blobs>,
     holds: Mutex<HashMap<String, Arc<Notify>>>,
+    /// The next put of an index file of each tenant named by
+    /// [`Self::hold_index`]: how many have come to it, and its release.
+    index_holds: Mutex<HashMap<String, (Arc<AtomicU64>, Arc<Notify>)>>,
     /// How many listings have been asked for, as a clean asks.
     pub listings: AtomicU64,
 }
@@ -74,8 +77,20 @@ impl HeldPuts {
         Arc::new(Self {
             inner,
             holds: Mutex::default(),
+            index_holds: Mutex::default(),
             listings: AtomicU64::new(0),
         })
+    }
+
+    /// Hold `tenant`'s next put of an index file until the notify given back
+    /// is told, counting it, in what is given back, when it comes to be held.
+    pub fn hold_index(&self, tenant: &str) -> (Arc<AtomicU64>, Arc<Notify>) {
+        let held = (Arc::new(AtomicU64::new(0)), Arc::new(Notify::new()));
+        self.index_holds
+            .lock()
+            .unwrap()
+            .insert(tenant.into(), held.clone());
+        held
     }
 
     /// Hold `tenant`'s next put until the notify given back is told.
@@ -96,6 +111,13 @@ impl Blobs for HeldPuts {
         let held = self.holds.lock().unwrap().remove(tenant);
         if let Some(release) = held {
             release.notified().await;
+        }
+        if key.ends_with(".index") {
+            let index = self.index_holds.lock().unwrap().remove(tenant);
+            if let Some((reached, release)) = index {
+                reached.fetch_add(1, Ordering::SeqCst);
+                release.notified().await;
+            }
         }
         self.inner.put(key, bytes).await
     }

@@ -965,6 +965,7 @@ async fn a_repair_aborted_at_any_put_leaves_its_index_named_and_there_or_not_nam
     for nth in 1..=8 {
         let store = Flaky::new();
         let (lost, writer) = restored_without_index(store.clone(), false, clustered).await;
+        let damaged = largest(&lost).await.index;
         let writer = Arc::new(writer);
         store.puts_seen.store(0, Ordering::SeqCst);
         store.stall_nth.store(nth, Ordering::SeqCst);
@@ -995,7 +996,10 @@ async fn a_repair_aborted_at_any_put_leaves_its_index_named_and_there_or_not_nam
                 .unwrap_or_else(|error| panic!("put {nth}: {name} is named, not there: {error}"));
         }
         if !stalled {
-            assert!(named.is_some(), "a repair that ended named no index file");
+            assert!(
+                named.is_some() && named != damaged,
+                "a repair that ended did not name a new index file"
+            );
             completed = true;
             break;
         }
