@@ -2234,14 +2234,13 @@ impl Coordinator for PostgresCoordinator {
 
     /// Nothing at or above the floor shipping needs is forgotten: what the
     /// run shipped (its row is kept, DW-1350), else from its base, else
-    /// from its hold. The
-    /// floor is read by the delete, a statement of its own after the
-    /// shipping lock is taken, so it sees any hold, and any base, recorded
-    /// before it, both being recorded under the same lock; and one being
-    /// recorded waits for it, and then sees what it left. A base raised
-    /// over a run that has shipped lowers the floor, which is why it takes
-    /// the lock. The watermark is raised without it, and only rises, so a
-    /// read that misses one keeps more.
+    /// from its hold. The floor is read by the delete, a statement of its
+    /// own after the shipping lock is taken, so it sees any hold, and any
+    /// base, recorded before it, both being recorded under the same lock;
+    /// and one being recorded waits for it, and then sees what it left. A
+    /// base raised over a run that has shipped lowers the floor, which is
+    /// why it takes the lock. The watermark is raised without it, and only
+    /// rises, so a read that misses one keeps more.
     async fn forget_history(&self, key: &PartitionKey, window: Duration) -> Result<u64> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(SHIP_LOCK)

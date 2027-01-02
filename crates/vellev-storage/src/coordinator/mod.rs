@@ -1002,9 +1002,9 @@ pub trait Coordinator: fmt::Debug + Send + Sync {
     /// has shipped, else its base, else its hold. The row of that commit is
     /// kept, whatever the window (DW-1350): a checkpoint is linked on the
     /// link of it, and the shipper asks this database's row whether that is
-    /// its commit. With no hold, there is no floor. The floor is read under the lock a shipping hold is taken,
-    /// and a base recorded, under, so that neither made meanwhile is
-    /// missed.
+    /// its commit. With no hold, there is no floor. The floor is read under
+    /// the lock a shipping hold is taken, and a base recorded, under, so
+    /// that neither made meanwhile is missed.
     async fn forget_history(&self, key: &PartitionKey, window: Duration) -> Result<u64>;
 
     /// The restore of the partition, since it was last registered, that

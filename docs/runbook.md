@@ -990,8 +990,10 @@ link, break or log is answered so.
 
 - the run is stalled for another reason than `T8:`, `fork:`, `break:` or
   `lost:`, the `names no head of it` one among them;
-- the link and the commit at a fork name one head (damage), or the run
-  stalled at or below a position it says is shipped;
+- the link and the commit at a fork, or at a `lost:` position, do not name two
+  heads (damage), or a fork stalled at or below a position the run says is
+  shipped (a `lost:` stall is not refused for that: what is shipped is what
+  is wrong there);
 - no link is shipped, or the link at what is shipped is missing or damaged;
 - the commit rows needed are trimmed and what was shipped does not settle it:
   nothing is said to be shipped, the commit after it is a checkpoint, or that
