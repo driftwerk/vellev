@@ -1,0 +1,49 @@
+name: Lost link proof
+
+# Proof only, on a branch that is never merged and has no pull request: the
+# two shipper tests of the change, run as they are.
+on:
+  push:
+    branches: [lost-link-proof]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  shipper:
+    name: the two shipper tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: The test of a link of a lost history (must fail at its own words)
+        run: |
+          set +e
+          cargo test --locked -p vellev-storage --test shipper -- --exact a_checkpoint_is_not_linked_on_a_link_of_a_history_the_database_has_left 2>&1 | tee lost.log
+          echo "status=${PIPESTATUS[0]}" | tee -a lost.log
+          exit 0
+      - name: The test of a sound run (must pass)
+        run: |
+          set +e
+          cargo test --locked -p vellev-storage --test shipper -- --exact a_checkpoint_after_a_sound_run_is_linked_on_the_commit_before_it_skips_or_not 2>&1 | tee sound.log
+          echo "status=${PIPESTATUS[0]}" | tee -a sound.log
+          exit 0
+      - name: What each came to
+        run: |
+          grep -n "^status=\|panicked at\|no link is made\|the run stalls\|test result" lost.log sound.log || true
+          grep -q "status=101" lost.log || { echo "the lost-history test did not fail as a test"; exit 1; }
+          grep -q "no link is made at 6" lost.log || { echo "it failed, but not at its link made at 6"; exit 1; }
+          grep -q "status=0" sound.log || { echo "the sound-run test did not pass"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs
+          path: |
+            lost.log
+            sound.log
