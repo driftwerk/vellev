@@ -19,8 +19,9 @@ use vellev_core::{
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{
     BackupStage, ClaimClock, Freshness, Marked, Node, NodeError, OpeningHeld, Reader,
-    RequestBounds, Served, Settings, ShippedPoint, Tenant, WithoutOpening, LET_GO_FLUSH_WITHIN,
-    LOOKED_OVER_EVERY, RELEASES_AT_ONCE, RELEASE_WITHIN, REMEMBERED, WORST_BACKUPS,
+    RequestBounds, Served, Settings, ShippedPoint, ShippedRestored, Tenant, WithoutOpening,
+    LET_GO_FLUSH_WITHIN, LOOKED_OVER_EVERY, RELEASES_AT_ONCE, RELEASE_WITHIN, REMEMBERED,
+    WORST_BACKUPS,
 };
 use vellev_storage::backups::{Backup, Backups, DELETED_AT_ONCE};
 use vellev_storage::blobs::{Blobs, CachedBlobs, Listed, ObjectBlobs};
@@ -3984,6 +3985,9 @@ struct Unrenewing {
     acquires_waiting: AtomicUsize,
     /// Permits for acquires to go on, none to begin with.
     acquire_gate: tokio::sync::Semaphore,
+    /// Whether a lease's acquire panics, once it is let through the gate if
+    /// it waits there.
+    acquires_panic: AtomicBool,
     /// Whether asking what a request's restore came to waits for a permit
     /// from [`Self::restore_gate`]: a restore held before it takes any lock.
     restores_wait: AtomicBool,
@@ -4072,6 +4076,7 @@ impl Unrenewing {
             acquires_wait: AtomicBool::new(false),
             acquires_waiting: AtomicUsize::new(0),
             acquire_gate: tokio::sync::Semaphore::new(0),
+            acquires_panic: AtomicBool::new(false),
             restores_wait: AtomicBool::new(false),
             restores_waiting: AtomicUsize::new(0),
             restore_gate: tokio::sync::Semaphore::new(0),
@@ -4158,6 +4163,9 @@ impl Coordinator for Unrenewing {
             let permit = self.acquire_gate.acquire().await.expect("acquire gate");
             permit.forget();
             self.acquires_waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+        if self.acquires_panic.load(Ordering::SeqCst) {
+            panic!("the coordinator's acquire panicked");
         }
         self.inner.acquire(key, holder, ttl).await
     }
@@ -14202,6 +14210,112 @@ async fn a_restore_of_a_lost_tenant_whose_caller_went_away_lets_go_of_the_tenant
     let made = made.expect("the tenant was let go of").expect("restored");
     assert!(made.lost.is_some());
     assert!(node.tenant(&acme).await.is_ok());
+}
+
+/// A node over `coordinator` for the tenant "acme" of
+/// [`a_primary_lost_after_shipping`], which is put back from what `backup`
+/// holds of its shipped history.
+fn node_over_a_lost_primary(
+    cluster: &Cluster,
+    backup: &Arc<dyn Blobs>,
+    coordinator: &Arc<Unrenewing>,
+) -> Node {
+    Node::new(
+        coordinator.clone(),
+        cluster.store.clone(),
+        Arc::new(Embedders::new(EmbedSettings::default())),
+        Settings {
+            backups: Some(backup.clone()),
+            backups_scheduled: false,
+            shipping: true,
+            ..cluster.settings()
+        },
+    )
+}
+
+/// A restore of "acme" from what was shipped, on a task of its own, held
+/// where the opening that puts the tenant back asks for its lease. The first
+/// opening, which finds the files lost, is let through the gate; the second,
+/// which opens the tenant as lost, waits there, with the tenant marked as
+/// being put back and the restore yet to begin.
+async fn restore_held_at_the_opening_as_lost(
+    coordinator: &Unrenewing,
+    node: &Node,
+) -> tokio::task::JoinHandle<Result<ShippedRestored, NodeError>> {
+    coordinator.acquires_wait.store(true, Ordering::SeqCst);
+    coordinator.acquire_gate.add_permits(1);
+    let restoring = tokio::spawn({
+        let node = node.clone();
+        async move {
+            node.restore_shipped(&tenant("acme"), ShippedPoint::Latest, RequestId::generate())
+                .await
+        }
+    });
+    until("the opening as lost at its lease call", || {
+        node.leases().acquired == 1 && coordinator.acquires_waiting.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    restoring
+}
+
+/// What has to hold once an opening as lost has ended without going through,
+/// whatever ended it, with the lease calls let go on: the tenant is no longer
+/// marked as being put back, so that a second restore is accepted rather than
+/// told one runs, finishes, and leaves the tenant to open as any other with
+/// what was put back. Nothing is waited for: the mark is taken off as the
+/// opening ends.
+async fn a_second_restore_is_accepted(coordinator: &Unrenewing, node: &Node, ended: &str) {
+    coordinator.acquires_wait.store(false, Ordering::SeqCst);
+    coordinator.acquires_panic.store(false, Ordering::SeqCst);
+    let acme = tenant("acme");
+    let second = timely(
+        "the second restore",
+        node.restore_shipped(&acme, ShippedPoint::Latest, RequestId::generate()),
+    )
+    .await;
+    let made = second.unwrap_or_else(|error| {
+        panic!("{ended}: the second restore was not accepted, the tenant left marked as put back: {error:?}")
+    });
+    assert!(
+        made.lost.is_some(),
+        "{ended}: the files were not found lost"
+    );
+    let opened = timely("the open after", node.tenant(&acme)).await.unwrap();
+    assert!(opened.read(|state| state.get(&notes(), id(1)).is_some()));
+}
+
+/// The caller of a restore goes away, a client that hung up or a timeout,
+/// while the opening as lost asks for its lease: as the opening is dropped
+/// the tenant is let go of, and a second restore is accepted and finishes.
+/// [`a_restore_of_a_lost_tenant_whose_caller_went_away_lets_go_of_the_tenant`]
+/// stops a restore later, once the tenant is open.
+#[tokio::test]
+async fn a_restore_of_a_lost_tenant_stopped_at_its_lease_call_lets_go_of_the_tenant() {
+    let (cluster, backup) = a_primary_lost_after_shipping().await;
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let node = node_over_a_lost_primary(&cluster, &backup, &coordinator);
+    let restoring = restore_held_at_the_opening_as_lost(&coordinator, &node).await;
+    restoring.abort();
+    assert!(restoring.await.unwrap_err().is_cancelled());
+    a_second_restore_is_accepted(&coordinator, &node, "the caller went away").await;
+}
+
+/// The opening as lost panics, at its lease call: as it unwinds the tenant is
+/// let go of, and a second restore is accepted and finishes.
+#[tokio::test]
+async fn a_restore_of_a_lost_tenant_whose_opening_panics_lets_go_of_the_tenant() {
+    let (cluster, backup) = a_primary_lost_after_shipping().await;
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let node = node_over_a_lost_primary(&cluster, &backup, &coordinator);
+    let restoring = restore_held_at_the_opening_as_lost(&coordinator, &node).await;
+    coordinator.acquires_panic.store(true, Ordering::SeqCst);
+    coordinator.acquire_gate.add_permits(1);
+    let ended = timely("the restore", restoring).await;
+    assert!(
+        ended.is_err_and(|ended| ended.is_panic()),
+        "the opening did not panic"
+    );
+    a_second_restore_is_accepted(&coordinator, &node, "the opening panicked").await;
 }
 
 #[tokio::test]
