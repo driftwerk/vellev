@@ -707,7 +707,7 @@ pub(crate) struct Fit {
 enum Location {
     /// A row index in the memtable.
     Memtable(usize),
-    /// A segment's index in the state, and a row index in its file.
+    /// A segment's [`Segment::id`], and a row index in its file.
     Segment(usize, usize),
 }
 
@@ -717,6 +717,11 @@ struct Segment {
     /// its fields, so that a test that holds it here holds the free.
     #[cfg(test)]
     probe: Option<Arc<Probe>>,
+    /// What `live` knows the segment by, which does not move as segments
+    /// before it are merged. Ids rise along [`State::segments`], so one is
+    /// found by a binary search: a new segment takes one past the last, and
+    /// a merged segment the first of its run's.
+    id: usize,
     meta: SegmentMeta,
     file: Arc<SegmentFile>,
     vectors: Arc<Column>,
@@ -3086,9 +3091,24 @@ impl State {
     pub fn vector_may_read_disk(&self, collection: &CollectionName, id: ObjectId) -> bool {
         let found = self.catalog.get(collection);
         match found.and_then(|(collection, _)| self.live.get(&(collection, id))) {
-            Some(Location::Segment(segment, _)) => self.segments[*segment].vectors.may_read_disk(),
+            Some(Location::Segment(id, _)) => {
+                self.segments[self.place_of(*id)].vectors.may_read_disk()
+            }
             _ => false,
         }
+    }
+
+    /// Where along [`Self::segments`] the segment `id` is, which `live`
+    /// leads to: ids rise along them ([`Segment::id`]).
+    fn place_of(&self, id: usize) -> usize {
+        self.segments
+            .binary_search_by_key(&id, |segment| segment.id)
+            .expect("a live row is in a segment held")
+    }
+
+    /// The id of a segment added as the newest.
+    fn next_id(&self) -> usize {
+        self.segments.last().map_or(0, |segment| segment.id + 1)
     }
 
     pub(crate) fn row(&self, collection: CollectionId, id: ObjectId) -> Option<Live<'_>> {
@@ -3104,10 +3124,13 @@ impl State {
                 object: &self.memtable.rows[row].object,
                 vector: self.memtable.rows[row].object.vector.as_deref(),
             },
-            Location::Segment(segment, row) => Live {
-                object: &self.segments[segment].file.rows[row].object,
-                vector: self.segments[segment].vectors.get(row),
-            },
+            Location::Segment(id, row) => {
+                let segment = &self.segments[self.place_of(id)];
+                Live {
+                    object: &segment.file.rows[row].object,
+                    vector: segment.vectors.get(row),
+                }
+            }
         }
     }
 
@@ -3217,7 +3240,7 @@ impl State {
             .in_order(id, after)
             .filter(|(_, location)| match **location {
                 Location::Memtable(row) => passing[memtable].contains(row as u32),
-                Location::Segment(segment, row) => passing[segment].contains(row as u32),
+                Location::Segment(id, row) => passing[self.place_of(id)].contains(row as u32),
             })
             .take(limit);
         Ok(page.map(|(_, location)| self.located(*location)).collect())
@@ -3322,8 +3345,9 @@ impl State {
                 dead[row] = true;
                 (rows.as_slice(), &*indexes, row)
             }
-            Location::Segment(segment, row) => {
-                let segment = &mut self.segments[segment];
+            Location::Segment(id, row) => {
+                let place = self.place_of(id);
+                let segment = &mut self.segments[place];
                 if segment.dead.mark(row) {
                     let dying = &segment.file.rows[row];
                     segment
@@ -3441,7 +3465,7 @@ impl State {
         {
             return Err(corrupt("a key appears twice"));
         }
-        let index = self.segments.len();
+        let id = self.next_id();
         for key in &file.tombstones {
             self.forget_in(live_rows, *key);
         }
@@ -3452,7 +3476,7 @@ impl State {
             .map(|(row, Row { collection, object })| {
                 let live = self.catalog.contains(*collection);
                 if live {
-                    let location = Location::Segment(index, row);
+                    let location = Location::Segment(id, row);
                     if let Some(shadowed) = live_rows.put((*collection, object.id), location) {
                         self.mark_dead(shadowed);
                     }
@@ -3469,6 +3493,7 @@ impl State {
         self.segments.push(Segment {
             #[cfg(test)]
             probe: None,
+            id,
             resident: segment_bytes(&file.rows, &vectors)
                 + indexes_bytes(&indexes)
                 + parts.resident(),
@@ -4146,7 +4171,7 @@ impl State {
         if live != memtable.vectors {
             return false;
         }
-        self.segments.iter().enumerate().all(|(at, segment)| {
+        self.segments.iter().all(|segment| {
             let dead = &segment.dead;
             let marked = (0..dead.rows()).filter(|row| dead.is_dead(*row)).count();
             dead.rows() == segment.file.rows.len()
@@ -4158,7 +4183,7 @@ impl State {
                     .enumerate()
                     .all(|(row, Row { collection, object })| {
                         let led = self.live.get(&(*collection, object.id))
-                            == Some(&Location::Segment(at, row));
+                            == Some(&Location::Segment(segment.id, row));
                         dead.is_dead(row) != led
                     })
         })
@@ -4233,42 +4258,49 @@ impl State {
             parts,
         } = merged;
         let run = merge.run.clone();
-        let gone = run.len() - 1;
-        let at_row: HashMap<RowKey, usize> = file
-            .rows
+        // The merged segment takes the first id of the run, which keeps the
+        // ids rising: no other segment's rows are led to any other way, so
+        // only the run's are visited (DW-694 §2.9).
+        let replaced = &self.segments[run.clone()];
+        let ids = replaced[0].id..=replaced[replaced.len() - 1].id;
+        let id = *ids.start();
+        let alive: usize = replaced
             .iter()
-            .enumerate()
-            .map(|(row, Row { collection, object })| ((*collection, object.id), row))
-            .collect();
+            .map(|segment| segment.dead.rows() - segment.dead.count())
+            .sum();
+        let mut placed = 0;
+        // The merged file holds every row of the run that is live
+        // ([`Self::covers`]), so each is found here by its key.
         let dead: Vec<bool> = file
             .rows
             .iter()
-            .map(|Row { collection, object }| {
-                !matches!(
-                    self.live.get(&(*collection, object.id)),
-                    Some(Location::Segment(segment, _)) if run.contains(segment)
-                )
+            .enumerate()
+            .map(|(row, Row { collection, object })| {
+                #[cfg(test)]
+                {
+                    self.merge_visits += 1;
+                }
+                match self.live.get_mut(&(*collection, object.id)) {
+                    Some(location)
+                        if matches!(*location, Location::Segment(of, _) if ids.contains(&of)) =>
+                    {
+                        *location = Location::Segment(id, row);
+                        placed += 1;
+                        false
+                    }
+                    _ => true,
+                }
             })
             .collect();
-        for location in self.live.values_mut() {
-            #[cfg(test)]
-            {
-                self.merge_visits += 1;
-            }
-            if let Location::Segment(segment, row) = location {
-                if run.contains(segment) {
-                    let key = &self.segments[*segment].file.rows[*row];
-                    *location =
-                        Location::Segment(run.start, at_row[&(key.collection, key.object.id)]);
-                } else if *segment >= run.end {
-                    *location = Location::Segment(*segment - gone, *row);
-                }
-            }
-        }
+        assert_eq!(
+            placed, alive,
+            "a merged segment lacks a live row of its run"
+        );
         let dead = DeadRows::of(dead.into_iter());
         let merged = Segment {
             #[cfg(test)]
             probe: None,
+            id,
             resident: segment_bytes(&file.rows, &vectors)
                 + indexes_bytes(&indexes)
                 + parts.resident(),
@@ -4488,7 +4520,7 @@ impl State {
             parts,
         }) = segment
         {
-            let index = self.segments.len();
+            let id = self.next_id();
             let dead: Vec<bool> = file
                 .rows
                 .iter()
@@ -4498,7 +4530,7 @@ impl State {
                     let key = (*collection, object.id);
                     let still = self.live.get(&key) == Some(&Location::Memtable(*row));
                     if still {
-                        self.live.insert(key, Location::Segment(index, at));
+                        self.live.insert(key, Location::Segment(id, at));
                         self.memtable.dead[*row] = true;
                         self.memtable.deaths += 1;
                         self.memtable.dead_bytes += object_bytes(&self.memtable.rows[*row].object);
@@ -4511,6 +4543,7 @@ impl State {
             self.segments.push(Segment {
                 #[cfg(test)]
                 probe: None,
+                id,
                 resident: segment_bytes(&file.rows, &vectors)
                     + indexes_bytes(&indexes)
                     + parts.resident(),
@@ -7891,9 +7924,11 @@ mod tests {
                     state.memtable.rows.get(row),
                     state.memtable.dead.get(row) != Some(&false),
                 ),
-                Location::Segment(segment, row) => {
-                    let segment = &state.segments[segment];
-                    (segment.file.rows.get(row), segment.dead.is_dead(row))
+                Location::Segment(id, row) => {
+                    match state.segments.iter().find(|segment| segment.id == id) {
+                        Some(segment) => (segment.file.rows.get(row), segment.dead.is_dead(row)),
+                        None => (None, true),
+                    }
                 }
             };
             !dead && row.is_some_and(|row| (row.collection, row.object.id) == *key)
@@ -7904,7 +7939,8 @@ mod tests {
             .iter()
             .map(|segment| segment.dead.rows() - segment.dead.count())
             .sum();
-        led && state.live.len() == in_memory + in_segments
+        let rising = state.segments.windows(2).all(|two| two[0].id < two[1].id);
+        led && rising && state.live.len() == in_memory + in_segments
     }
 
     /// DW-694 §2.9: a flush holds the state's write lock for the rows it
