@@ -3340,9 +3340,9 @@ async fn a_checkpoint_is_not_linked_on_a_link_of_a_history_the_database_has_left
     let (cluster, backup, shipper, timeline) = a_run_at_5_and_a_checkpoint_at_6(true).await;
     let batch = ship(&shipper, &cluster, 100).await;
     let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
-    let links = links(&backup, &timeline).await;
+    let linked = links(&backup, &timeline).await;
     assert!(
-        !links.contains_key(&LogPosition(6)),
+        !linked.contains_key(&LogPosition(6)),
         "no link is made at 6, on the link at 5 of another history: {batch:?}"
     );
     assert!(
@@ -3367,10 +3367,10 @@ async fn a_checkpoint_after_a_sound_run_is_linked_on_the_commit_before_it_skips_
         },
         "the checkpoint at 6 is shipped"
     );
-    let links = links(&backup, &timeline).await;
-    let before = links[&LogPosition(6)].header.before.clone().unwrap();
+    let linked = links(&backup, &timeline).await;
+    let before = linked[&LogPosition(6)].header.before.clone().unwrap();
     assert_eq!(before.position, LogPosition(5));
-    assert_eq!(before.sum, links[&LogPosition(5)].header.sum);
+    assert_eq!(before.sum, linked[&LogPosition(5)].header.sum);
 
     // The same where the position before the checkpoint is skipped: the
     // commit at 5 is not in the rows, and the checkpoint is made on 4.
@@ -3392,9 +3392,9 @@ async fn a_checkpoint_after_a_sound_run_is_linked_on_the_commit_before_it_skips_
         "the checkpoint after a skipped position is shipped"
     );
     let now = cluster.committed().await.incarnation;
-    let links = links(&backup, &shipper.timeline(now)).await;
-    assert!(!links.contains_key(&LogPosition(5)));
-    let before = links[&LogPosition(6)].header.before.clone().unwrap();
+    let linked = links(&backup, &shipper.timeline(now)).await;
+    assert!(!linked.contains_key(&LogPosition(5)));
+    let before = linked[&LogPosition(6)].header.before.clone().unwrap();
     assert_eq!(before.position, LogPosition(4));
-    assert_eq!(before.sum, links[&LogPosition(4)].header.sum);
+    assert_eq!(before.sum, linked[&LogPosition(4)].header.sum);
 }
