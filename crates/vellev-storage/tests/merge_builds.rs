@@ -2741,6 +2741,26 @@ async fn the_rows_of_a_merge_whose_commit_fails_are_counted_as_lost() {
     assert_eq!(writer.timings().merge_rows_lost(), u64::from(2 * NOTES));
 }
 
+/// PR 12: a merge dropped once its commit landed wrote its rows: they are
+/// counted as written, not lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rows_of_a_merge_dropped_once_adopted_are_counted_as_written() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let gate = writer.hold_checkpoints_once_adopted();
+    let merging = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.merge().await }
+    });
+    within(60, "the merge was never adopted", gate.reached.notified()).await;
+    merging.abort();
+    let merged = within(60, "the merge never ended", merging).await;
+    assert!(merged.is_err_and(|error| error.is_cancelled()));
+    assert_eq!(writer.timings().merge_rows_written(), u64::from(2 * NOTES));
+    assert_eq!(writer.timings().merge_rows_lost(), 0);
+}
+
 /// PR 12, mark A1: a running build's plan is counted under way; once the
 /// merge is stopped it is counted draining, and never in both; once ended,
 /// in neither.
@@ -2787,6 +2807,7 @@ async fn a_build_stopped_while_it_commits_is_still_counted_under_way() {
     writer.stop_merges();
     assert_eq!(builds.planned_under_way(), planned);
     assert_eq!(builds.draining(), 0);
+    assert_eq!(builds.planned_and_draining(), (planned, 0));
     gate.release.notify_one();
     let merged = within(60, "the merge never ended", merging).await;
     assert!(merged.unwrap().unwrap().is_some());
