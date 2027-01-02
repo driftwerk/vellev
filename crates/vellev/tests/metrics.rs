@@ -2306,3 +2306,136 @@ async fn a_write_refused_while_others_wait_for_vectors_is_counted_apart() {
     }
     served.stop().await;
 }
+
+/// What the stand-in model does with what it is asked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Model {
+    Hold,
+    Answer,
+    Refuse,
+}
+
+/// An embedding endpoint that speaks as OpenAI does, and answers, or does
+/// not, as it is told.
+async fn held_model(told: tokio::sync::watch::Receiver<Model>) -> String {
+    let embed = move |axum::Json(body): axum::Json<Value>| {
+        let mut told = told.clone();
+        async move {
+            let now = *told.wait_for(|now| *now != Model::Hold).await.unwrap();
+            if now == Model::Refuse {
+                let refusal = json!({ "error": { "message": "refused" } });
+                return Err((StatusCode::BAD_REQUEST, axum::Json(refusal)));
+            }
+            let data: Vec<Value> = (0..body["input"].as_array().unwrap().len())
+                .map(|index| json!({ "index": index, "embedding": [1.0, 0.0] }))
+                .collect();
+            Ok(axum::Json(json!({ "data": data })))
+        }
+    };
+    let router = axum::Router::new().route("/v1/embeddings", axum::routing::post(embed));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+/// How many writes wait for their vectors, and for how long the oldest has,
+/// as /metrics says.
+fn waits(served: &Served) -> (f64, f64) {
+    let writes = told(served, "vellev_writes_waiting_for_vectors");
+    let oldest = told(served, "vellev_oldest_write_waiting_for_vectors_seconds");
+    (writes.unwrap(), oldest.unwrap())
+}
+
+/// Wait until /metrics says `writes` writes wait for their vectors.
+async fn until_waiting(served: &Served, writes: f64) {
+    let reached = async {
+        while waits(served).0 != writes {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), reached)
+        .await
+        .unwrap_or_else(|_| panic!("never {writes} waiting: {:?}", waits(served)));
+}
+
+/// VEL-322: the writes waiting for their vectors, and the age of the oldest,
+/// show on /metrics while they wait, and no longer once each is answered,
+/// fails, loses its client or has its task dropped.
+#[tokio::test]
+async fn writes_waiting_for_their_vectors_are_shown_while_they_wait() {
+    let (model, told_to) = tokio::sync::watch::channel(Model::Hold);
+    let url = held_model(told_to).await;
+    let served = Cluster::new()
+        .serve_embedding_keyed(&url, "sk-0123456789abcdef")
+        .await;
+    served
+        .with_notes(json!({
+            "provider": "http",
+            "api": "openai",
+            "url": url,
+            "model": "stand-in",
+            "dimensions": 2,
+            "properties": ["title"],
+        }))
+        .await;
+    let note = |title: &str| json!({ "properties": { "title": title } });
+    assert_eq!(waits(&served), (0.0, 0.0));
+
+    // Two that finish. The age is the first one's, not the later one's.
+    let first = object(1);
+    let second = object(2);
+    let later = async {
+        until_waiting(&served, 1.0).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        served.put(&second, note("a hen")).await
+    };
+    let read = async {
+        until_waiting(&served, 2.0).await;
+        let (_, oldest) = waits(&served);
+        assert!(oldest >= 0.5, "{oldest}");
+        model.send(Model::Answer).unwrap();
+    };
+    let (first, second, ()) = tokio::join!(served.put(&first, note("a fox")), later, read);
+    assert!(first.0.is_success(), "{first:?}");
+    assert!(second.0.is_success(), "{second:?}");
+    assert_eq!(waits(&served), (0.0, 0.0));
+
+    // One whose client goes away: its request is dropped, which closes the
+    // connection.
+    model.send(Model::Hold).unwrap();
+    let path = object(3);
+    tokio::select! {
+        answered = served.put(&path, note("an owl")) => panic!("not waiting: {answered:?}"),
+        () = until_waiting(&served, 1.0) => {}
+    }
+    until_waiting(&served, 0.0).await;
+    assert_eq!(waits(&served), (0.0, 0.0));
+
+    // One whose task is dropped.
+    let acme = TenantId::new("acme").unwrap();
+    let tenant = served.node.tenant(&acme).await.unwrap();
+    let row = vellev_storage::Mutation::Upsert {
+        collection: vellev_core::CollectionName::new("notes").unwrap(),
+        id: vellev_core::ObjectId(uuid::Uuid::from_u128(4)),
+        properties: json!({ "title": "a crow" }).as_object().unwrap().clone(),
+        vector: None,
+        only_if_version: None,
+    };
+    let task = tokio::spawn(async move { tenant.write(vec![row]).await });
+    until_waiting(&served, 1.0).await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(waits(&served), (0.0, 0.0));
+
+    // One the model refuses.
+    let path = object(5);
+    let refuse = async {
+        until_waiting(&served, 1.0).await;
+        model.send(Model::Refuse).unwrap();
+    };
+    let (answered, ()) = tokio::join!(served.put(&path, note("a wren")), refuse);
+    assert!(!answered.0.is_success(), "{answered:?}");
+    assert_eq!(waits(&served), (0.0, 0.0));
+    served.stop().await;
+}

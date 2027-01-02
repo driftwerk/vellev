@@ -1897,6 +1897,13 @@ port never serves metrics. Unset, no metrics are served.
   ask the model nothing, are not counted; a call that fails is, as slow as
   it was. A search's `embed` stage in `vellev_stage_seconds` is the whole
   wait, kept or not.
+- `vellev_writes_waiting_for_vectors` and
+  `vellev_oldest_write_waiting_for_vectors_seconds`: the writes waiting now
+  for their vectors to be made, before they are committed, and how long the
+  one longest waiting has waited, zero with none. `vellev_embed_seconds`
+  counts a call only once it ends; these show a wait as it goes on. Vectors
+  asked for as a write is committed (those that could not be made before,
+  or a text not foreseen) are not counted in either.
 - `vellev_lease_changes_total{change}`: the leases on tenants this node
   took (`acquired`), lost (`lost`: its renewal was refused or ran out, or
   its writer could write no more) and gave back (`released`: a tenant let
