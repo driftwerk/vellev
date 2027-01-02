@@ -2014,7 +2014,8 @@ mod stages {
         }
         apart(|| {
             let mut table = TABLE.lock().unwrap();
-            if let Some(slot) = table.live.iter_mut().find(|slot| slot.ptr == ptr as usize) {
+            let held = |slot: &&mut Slot| slot.ptr == ptr as usize && slot.size == size;
+            if let Some(slot) = table.live.iter_mut().find(held) {
                 *slot = EMPTY;
             }
         });
@@ -2102,7 +2103,17 @@ mod stages {
             .collect();
         match ours.is_empty() {
             false => ours.join(" < "),
-            true => names[..names.len().min(12)].join(" < "),
+            true => names
+                .iter()
+                .copied()
+                .filter(|name| {
+                    !["flush_memory::", "backtrace", "__rust", "alloc::"]
+                        .iter()
+                        .any(|ours| name.contains(ours))
+                })
+                .take(12)
+                .collect::<Vec<_>>()
+                .join(" < "),
         }
     }
 
@@ -2112,7 +2123,7 @@ mod stages {
         }
         apart(|| {
             let mut run = RUN.lock().unwrap().take().expect("armed");
-            end(&mut run, "the end".into());
+            end(&mut run, "committed and adopted".into());
             ARMED.store(false, Ordering::SeqCst);
             let scenario = SCENARIO.lock().unwrap().clone();
             let most = run
