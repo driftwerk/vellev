@@ -717,7 +717,10 @@ Three clocks matter, and nothing checks that they agree:
 - **The object store** dates every file as it is written.
 - **Each node's clock** decides, at clean-up, how old a file is: a file is
   old once the store's date for it is more than the window and the grace
-  behind the node's clock.
+  behind the node's clock. A restore without opening that cannot read every
+  commit also gives out collection ids from it: they are not used again only
+  if that node's clock is not behind the clock that gave out the last such
+  ids by more than the time between.
 
 What can go wrong, each in one direction only:
 
@@ -956,9 +959,69 @@ Above 0, find the panic in the log and see whether it began with a release. If
 it did, roll back. If it is one tenant's, its data is the suspect. A restore
 is let through while the tenant waits, and ends the wait if it succeeds, but
 it opens the tenant first. So it helps where a flush, maintenance or a commit
-panics: restore the tenant to before the trouble. It does not help where
-opening panics: there, roll back the release if it began with one, and
-otherwise tell the maintainers. Tell them the panic's message either way.
+panics: restore the tenant to before the trouble.
+
+Where opening panics, in this order:
+
+1. If it began with a release, roll back. Nothing is lost.
+2. Otherwise send the maintainers the panic's message: a release that reads
+   the log loses nothing either.
+3. Only where the tenant must be back before a fix, restore it without
+   opening it (below), knowing what that sets aside.
+
+Tell the maintainers the panic's message whatever the case.
+
+### Restoring without opening the tenant
+
+For a tenant whose log cannot be replayed, on a node with a backup store:
+
+    vellev backup restore --without-opening --shipped-position <n>
+
+or with `--backup <id>`, `--shipped-at` or `--shipped-latest`. Pick a point
+**before** the commit at fault: what is restored is loaded, and one that
+holds that commit fails as opening did. `--shipped-latest` usually holds it.
+Over the API it is `{"without_opening": {"from": {"backup": "..."}}}` or
+`{"without_opening": {"from": {"shipped": "latest"}}}` on
+`POST /v1/tenants/{tenant}/restore`, an admin's call like any restore.
+
+Everything committed after what is restored is **set aside**: every write
+acknowledged since leaves the tenant, sound ones with the one at fault. So
+the first try is refused as a conflict that names the positions, and changes
+nothing. Ask again with `--accepting <first> <last>` (`"accepting":
+{"first": n, "last": m}`). If more has been committed meanwhile, it is
+refused again with the new positions. A point from which nothing was
+committed since needs no `accepting`.
+
+The answer says `set_aside`, and the node logs `a restore set aside what was
+committed`. The restore deletes nothing, and shipping goes on over the
+set-aside commits, so once the fault is fixed a restore from the shipped log
+to one of those positions brings the writes back (and sets aside what was
+written in between). The node's cleaning removes them from the tenant's own
+store as it does other history, once it is older than the restore window.
+
+The restore reads the log, to keep collection ids unused again and requests
+already answered from being made twice. A commit it cannot read is passed
+over, and the answer counts them in `unread`. Their requests are then not
+remembered: a client that retries a write answered in one makes it again.
+
+`checkpoint_unreached` in the answer says more may not be kept than `unread`
+commits hold: neither a checkpoint nor the tenant's first commit was reached,
+so nothing from before what was read is kept. Requests answered there are
+forgotten, and collections left out of backups there are no longer noted.
+Collection ids are still not used again, provided the clocks agree (see
+"Clocks"). The restore's checkpoint then follows none, so cleaning removes
+none of the older history until that checkpoint is itself older than the
+restore window.
+
+If such a commit is missing and was not yet shipped, shipping stops when it
+meets it (`vellev_shipping_partitions_stalled`). Asking the same restore
+again, with the same `x-vellev-request`, bases it at the restore's
+checkpoint. Only the API can name a request, so where commits may be missing,
+restore over the API with that header.
+
+It is not a way past a checkpoint, segment or log of the chosen point that
+cannot be loaded from the backup store, nor past a fault in the code that
+loads them: the restore then fails before its commit and changes nothing.
 
 The limits: each node keeps its own count, so another may try the tenant once
 the lease runs out, and a restart forgets it. An open that ends in a panic is

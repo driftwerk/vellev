@@ -2046,6 +2046,9 @@ pub struct State {
     /// The latest checkpoint's key.
     checkpoint: Option<String>,
     catalog: Catalog,
+    /// The least id a restore's checkpoint may give out next: see
+    /// [`Self::carry`].
+    ids_from: u64,
     segments: Vec<Segment>,
     memtable: Memtable,
     /// Where the live row of each key lies, in key order: a collection's
@@ -3130,6 +3133,21 @@ impl State {
     pub(crate) fn lost_at(&mut self, position: LogPosition, head: Option<String>) {
         self.position = position;
         self.head = head;
+    }
+
+    /// Take what a restore keeps of a state that was not replayed, and the
+    /// least collection id it may give out, past those it may not know.
+    pub(crate) fn carry(
+        &mut self,
+        checkpoint: Option<String>,
+        catalog: Catalog,
+        answers: Answers,
+        ids_from: u64,
+    ) {
+        self.checkpoint = checkpoint;
+        self.catalog = catalog;
+        self.answers = answers;
+        self.ids_from = ids_from;
     }
 
     pub(crate) fn set_epoch(&mut self, epoch: Epoch) {
@@ -4844,7 +4862,9 @@ impl State {
     ) -> Manifest {
         Manifest {
             prev: self.checkpoint.clone(),
-            next_collection_id: self.catalog.next_id().max(target.catalog.next_id()),
+            next_collection_id: (self.catalog.next_id())
+                .max(target.catalog.next_id())
+                .max(self.ids_from),
             answered: self.answers.kept(),
             // The segments are the target's, and their rows with them; the
             // ids this state knows are never given out again.
