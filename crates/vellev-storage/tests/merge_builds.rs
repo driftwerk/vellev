@@ -2688,7 +2688,7 @@ async fn the_rows_of_a_committed_merge_are_counted_as_written() {
     let builds = MergeBuilds::new(1);
     let cluster = Cluster::new().await;
     let writer = flushed(&cluster, &builds, 4).await;
-    let dead = (0..25).map(|n| Mutation::Delete {
+    let dead = (0..25_u32).map(|n| Mutation::Delete {
         collection: name("notes"),
         id: ObjectId(uuid::Uuid::from_u128(u128::from(n) + 1_000_u128)),
         only_if_version: None,
@@ -2757,9 +2757,11 @@ async fn a_build_s_plan_is_under_way_until_stopped_and_then_draining() {
     let planned = builds.planned_under_way();
     assert!(planned > 0);
     assert_eq!(builds.draining(), 0);
+    assert_eq!(builds.planned_and_draining(), (planned, 0));
     assert!(writer.stop_merges());
     assert_eq!(builds.planned_under_way(), 0);
     assert!(builds.draining() > 0);
+    assert_eq!(builds.planned_and_draining(), (0, builds.draining()));
     builds.hold(None);
     let merged = within(60, "the merge never ended", merging).await;
     assert_eq!(merged.unwrap().unwrap(), None);
@@ -2813,6 +2815,18 @@ async fn a_flush_is_recorded_phase_by_phase() {
     assert!(sum <= whole, "{phases:?} over {whole:?}");
 }
 
+/// PR 12: an index repair and a curve commit build and upload as a flush
+/// does, and are not recorded as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_flush_is_recorded_as_one() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    writer.timings().keep_events(true);
+    assert!(writer.merge().await.unwrap().is_some());
+    assert_eq!(flush_phases(&writer.timings().drain_records()), []);
+}
+
 /// PR 12: a flush whose upload fails is recorded with no commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flush_whose_upload_fails_records_no_commit() {
@@ -2826,10 +2840,8 @@ async fn a_flush_whose_upload_fails_records_no_commit() {
     observed.fail_puts.store(true, Ordering::SeqCst);
     assert!(writer.flush().await.is_err());
     let phases = flush_phases(&writer.timings().drain_records());
-    assert!(
-        !phases.iter().any(|(phase, _)| *phase == FlushPhase::Commit),
-        "{phases:?}"
-    );
+    let named: Vec<FlushPhase> = phases.iter().map(|(phase, _)| *phase).collect();
+    assert_eq!(named, [FlushPhase::Copy, FlushPhase::Build]);
 }
 
 fn flush_phases(records: &[Record]) -> Vec<(FlushPhase, Duration)> {
@@ -2848,14 +2860,15 @@ fn flush_phases(records: &[Record]) -> Vec<(FlushPhase, Duration)> {
 #[test]
 fn an_open_has_one_start_and_one_end_however_it_ends() {
     let timings = Arc::new(Timings::default());
-    timings.opening("p", OpenKind::Writer, None).opened(1, 2);
+    let p = || "p".to_owned();
+    timings.opening(p, OpenKind::Writer, None).opened(1, 2);
     assert_eq!(timings.drain_records(), []);
     timings.keep_events(true);
-    timings.opening("p", OpenKind::Writer, None).opened(1, 2);
+    timings.opening(p, OpenKind::Writer, None).opened(1, 2);
     timings
-        .opening("p", OpenKind::Copy, Some(EntryState::Open))
+        .opening(p, OpenKind::Copy, Some(EntryState::Open))
         .failed();
-    drop(timings.opening("p", OpenKind::Copy, None));
+    drop(timings.opening(p, OpenKind::Copy, None));
     let records = timings.drain_records();
     let ends: Vec<OpenOutcome> = records
         .iter()

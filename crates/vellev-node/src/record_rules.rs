@@ -139,4 +139,21 @@ async fn a_let_go_is_recorded_with_no_merge_where_there_was_none() {
         ),
         "{let_go:?}"
     );
+    assert!(!node.0.opened().closing.has(&acme()), "still closing");
+}
+
+#[tokio::test]
+async fn nothing_is_recorded_while_no_bench_keeps_records() {
+    let node = node(|settings| Settings {
+        tenant_idle: Duration::ZERO,
+        ..settings
+    });
+    node.timings().keep_events(false);
+    node.create_tenant(&acme()).await.unwrap();
+    let written = node.tenant(&acme()).await.unwrap();
+    written.flush().await.unwrap();
+    drop(node.copy_of(&acme()).await.unwrap());
+    drop(written);
+    node.sweep_now().await;
+    assert_eq!(node.timings().drain_records(), []);
 }
