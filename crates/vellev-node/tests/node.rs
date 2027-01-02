@@ -2289,6 +2289,69 @@ async fn a_dropped_tenant_s_panics_are_forgotten() {
     assert_eq!(node.tenants_waiting_to_reopen(), 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_tenant_opening_or_open_is_never_refused_for_its_earlier_panics() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    waiting_the_longest(&node, &acme).await;
+    refused_for(&node, &acme).await;
+
+    // Only a restore begins an opening meanwhile, and one to a point there
+    // is not leaves the tenant open and its count standing.
+    node.hold_openings(OpeningHeld::Waiting);
+    let restoring = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        let never = Point::At(Utc.with_ymd_and_hms(2200, 1, 1, 0, 0, 0).unwrap());
+        async move { node.restore(&acme, never, RequestId::generate()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let asking = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        async move { node.tenant(&acme).await.map(drop) }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(!asking.is_finished(), "not left waiting for the opening");
+    node.hold_openings(OpeningHeld::Not);
+
+    let asked = timely("the request of an opening tenant", asking).await;
+    asked.unwrap().unwrap();
+    let restored = timely("the restore", restoring).await.unwrap();
+    assert!(
+        matches!(restored, Err(NodeError::NoRestorePoint(_))),
+        "{restored:?}"
+    );
+    assert_eq!(node.tenants_waiting_to_reopen(), 1);
+    timely("the request of an open tenant", node.tenant(&acme))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn restarting_shipping_waits_as_any_request_does() {
+    let (cluster, _, backup) = shipping_cluster();
+    let node = cluster.node_from(Settings {
+        shipping: true,
+        backups: Some(backup),
+        backups_scheduled: false,
+        ..cluster.settings()
+    });
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    waiting_the_longest(&node, &acme).await;
+    let before = node.leases().acquired;
+
+    let restart = node.restart_shipping(&acme, RequestId::generate());
+    let refused = timely("a restart of shipping", restart).await;
+
+    assert!(
+        matches!(refused, Err(NodeError::WaitingToReopen { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(node.leases().acquired, before, "a lease was taken");
+}
+
 /// A flush that lands during a lapse asks for a round, and a round is no more
 /// to be run on a hold that may be lost than a flush begun: it comes once
 /// the hold is back.

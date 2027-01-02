@@ -939,10 +939,12 @@ checked against breaks:** nothing is to switch it on until then.
 
 A node that has panicked on a tenant twice or more, opening it or in its
 flush or maintenance task, waits before it opens it again: 5 seconds after the
-second panic, twice as long after each one more, and 5 minutes at most. It
-forgets the count 30 minutes after the last panic. Meanwhile a write there is
-answered `503`, code `unavailable`, with `Retry-After`, or sent on if another
-node has taken the tenant; reads are answered from a read copy.
+second panic, twice as long after each one more, and 5 minutes at most. The
+count lasts until 30 minutes after the last panic, through openings that
+succeed, so a tenant that panics every 20 minutes waits longer each time.
+Meanwhile a write there is answered `503`, code `unavailable`, with
+`Retry-After`, or sent on if another node has taken the tenant; reads are
+answered from a read copy.
 
 `vellev_tenants_waiting_to_reopen` is how many tenants the node waits for now.
 The log names them: `a tenant's open panicked` and `a tenant's task panicked;
@@ -959,9 +961,11 @@ The limits: each node keeps its own count, so another may try the tenant once
 the lease runs out, and a restart forgets it. An open that ends in a panic is
 counted, whether the panic ends its task or comes back to it as an error, as
 one off the async threads does; no other failure is. Nor is a panic in the
-work a flush does off the async threads, which fails the flush, to be tried
-again with backoff and the tenant kept. If a tenant's data makes every load
-panic, each read still loads a copy and panics.
+work a flush or a commit does off the async threads. A flush that panics so
+fails, to be tried again with backoff and the tenant kept. A commit that
+panics so closes the writer, so a tenant whose commits keep panicking is still
+opened again on each write, without a wait. If a tenant's data makes every
+load panic, each read still loads a copy and panics.
 
 ## Collection identities, restores and the coordinator's database
 
