@@ -1779,7 +1779,7 @@ mod tests {
     /// A read that stops asking for an opening lets go of the one it asked
     /// for, and of no other: where another opening has since taken the place
     /// of the opening it asked for, as one let go and made again does, that
-    /// one is left alone, whoever else asks for it or not.
+    /// one is left alone.
     #[tokio::test]
     async fn a_read_leaving_an_opening_that_another_has_taken_the_place_of_leaves_the_other() {
         let store = Arc::new(FailsOnce {
@@ -1805,13 +1805,15 @@ mod tests {
         };
         leaving.asking.fetch_add(1, Ordering::Relaxed);
         // Another opening, not yet opened, takes its place among the
-        // node's copies, and one read asks for that.
+        // node's copies. One read asks for it, which the check under test
+        // does not look at: it goes by the opening the leaving read asked for.
         let kept = {
             let mut open = reading.0.opened();
             open.drop_copy(&tenant);
             open.followers.entry(tenant.clone()).or_default().clone()
         };
         kept.asking.fetch_add(1, Ordering::Relaxed);
+        // What the test stands on, not what it tests.
         assert!(!Arc::ptr_eq(&leaving, &kept));
 
         reading.0.asked(&tenant, &leaving);
