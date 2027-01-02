@@ -3532,7 +3532,7 @@ async fn a_change_an_earlier_try_may_have_made_is_not_told_as_without_effect() {
         assert_eq!(failed.code(), code, "{name}: the last answer is still told");
     }
 
-    // A change that is not named is no different.
+    // A backup is named too, and ended by the same last answer.
     let failed = client
         .tenant(&tenant("clash-backup"))
         .back_up()
@@ -3789,4 +3789,170 @@ async fn a_write_whose_writer_is_given_up_as_it_opens_gives_its_permit_back() {
     }
     assert_eq!(kept_of_acme(&cluster).await, before, "nothing was written");
     assert_eq!(node.node.ledger().unwrap().held(), (0, 0));
+}
+
+/// A node that answers the first `unavailable` tries of anything `503`,
+/// unavailable and with a `Retry-After` of nothing, saying to ask again
+/// under the request the try named, as a node does a backup asked for under
+/// a name while another is made, and then a backup. The names of the tries
+/// are what it notes.
+async fn busy_then_a_backup(unavailable: usize) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    busy_then_a_backup_saying(unavailable, true).await
+}
+
+/// As [`busy_then_a_backup`]; with `says_the_request` false, what it says
+/// of why is no word of the request's name.
+async fn busy_then_a_backup_saying(
+    unavailable: usize,
+    says_the_request: bool,
+) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let names = Arc::new(Mutex::new(Vec::new()));
+    let noted = names.clone();
+    let backup = serde_json::to_value(vellev_api::Backup::new(
+        uuid::Uuid::from_u128(7),
+        chrono::Utc::now(),
+        9,
+        1,
+    ))
+    .unwrap();
+    let router = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+        let nth = sent.fetch_add(1, Ordering::SeqCst);
+        let name = headers
+            .get(REQUEST)
+            .map(|value| value.to_str().unwrap().to_string());
+        noted.lock().unwrap().push(name.clone());
+        let backup = backup.clone();
+        async move {
+            let said = match (says_the_request, name) {
+                (true, Some(name)) => json!({ "error": {
+                    "code": "unavailable",
+                    "message": format!("being backed up already; ask again under request {name}"),
+                } }),
+                _ => failure("unavailable"),
+            };
+            match nth < unavailable {
+                true => (
+                    Answered::SERVICE_UNAVAILABLE,
+                    [("retry-after", "0")],
+                    axum::Json(said),
+                )
+                    .into_response(),
+                false => (Answered::CREATED, axum::Json(backup)).into_response(),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, names)
+}
+
+#[tokio::test]
+async fn a_backup_told_to_ask_again_goes_on_asking_under_one_name_past_its_tries() {
+    let (url, names) = busy_then_a_backup(6).await;
+    let options = quick(2).backup_wait(Duration::from_secs(30));
+    let client = Client::connect(&[&url], KEY, options).unwrap();
+    let backup = client
+        .tenant(&tenant("acme"))
+        .back_up()
+        .await
+        .expect("asked again past its tries");
+    assert_eq!(backup.id, uuid::Uuid::from_u128(7));
+
+    let names = names.lock().unwrap();
+    assert_eq!(names.len(), 7, "six told to ask again, then the backup");
+    let first = names[0].clone().expect("the call names its backup");
+    assert!(names.iter().all(|name| name.as_ref() == Some(&first)));
+    assert!(first.parse::<vellev_core::RequestId>().is_ok(), "{first}");
+}
+
+#[tokio::test]
+async fn each_call_of_back_up_names_its_own_backup() {
+    let (url, names) = busy_then_a_backup(0).await;
+    let client = Client::connect(&[&url], KEY, quick(2)).unwrap();
+    let acme = client.tenant(&tenant("acme"));
+    acme.back_up().await.unwrap();
+    acme.back_up_choosing(&vellev_api::BackupRequest::default())
+        .await
+        .unwrap();
+    let names = names.lock().unwrap();
+    assert_eq!(names.len(), 2);
+    assert!(
+        names.iter().all(Option::is_some),
+        "each call names its backup"
+    );
+    assert_ne!(names[0], names[1]);
+}
+
+#[tokio::test]
+async fn a_backup_asked_for_under_the_callers_name_sends_that_name() {
+    let (url, names) = busy_then_a_backup(2).await;
+    let options = quick(2).backup_wait(Duration::from_secs(30));
+    let client = Client::connect(&[&url], KEY, options).unwrap();
+    let acme = client.tenant(&tenant("acme"));
+    let name = vellev_core::RequestId::generate();
+    acme.back_up_as(name).await.unwrap();
+    acme.back_up_choosing_as(name, &vellev_api::BackupRequest::default())
+        .await
+        .unwrap();
+    let names = names.lock().unwrap();
+    assert_eq!(names.len(), 4);
+    assert!(names
+        .iter()
+        .all(|sent| sent.as_deref() == Some(&*name.to_string())));
+}
+
+#[tokio::test]
+async fn a_backup_not_allowed_to_wait_keeps_to_its_tries() {
+    let (url, names) = busy_then_a_backup(usize::MAX).await;
+    let options = quick(3).backup_wait(Duration::ZERO);
+    let client = Client::connect(&[&url], KEY, options).unwrap();
+    let failed = client.tenant(&tenant("acme")).back_up().await.unwrap_err();
+    assert_eq!(failed.code(), Some(Code::Unavailable), "{failed}");
+    assert_eq!(names.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_backup_still_told_to_ask_again_when_its_time_is_up_ends_with_that_answer() {
+    let (url, names) = busy_then_a_backup(usize::MAX).await;
+    let options = quick(2).backup_wait(Duration::from_millis(100));
+    let client = Client::connect(&[&url], KEY, options).unwrap();
+    let started = Instant::now();
+    let failed = client.tenant(&tenant("acme")).back_up().await.unwrap_err();
+    assert_eq!(failed.code(), Some(Code::Unavailable), "{failed}");
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    assert!(names.lock().unwrap().len() > 2, "more than its tries");
+}
+
+/// The time to ask again is a backup's: a write told the same keeps its
+/// tries, whatever the client would wait for a backup.
+#[tokio::test]
+async fn no_other_request_waits_as_a_backup_does() {
+    let (url, names) = busy_then_a_backup(usize::MAX).await;
+    let options = quick(3).backup_wait(Duration::from_secs(30));
+    let client = Client::connect(&[&url], KEY, options).unwrap();
+    let failed = client
+        .tenant(&tenant("acme"))
+        .apply(increment())
+        .await
+        .unwrap_err();
+    assert_eq!(failed.code(), Some(Code::Unavailable), "{failed}");
+    assert_eq!(names.lock().unwrap().len(), 3);
+}
+
+/// A node that is unavailable for another reason, and says to ask again, is
+/// not a backup to wait out: the backup keeps the tries of any request.
+#[tokio::test]
+async fn a_backup_told_to_ask_again_for_another_reason_keeps_its_tries() {
+    let (url, names) = busy_then_a_backup_saying(usize::MAX, false).await;
+    let options = quick(3).backup_wait(Duration::from_secs(30));
+    let client = Client::connect(&[&url], KEY, options).unwrap();
+    let failed = client.tenant(&tenant("acme")).back_up().await.unwrap_err();
+    assert_eq!(failed.code(), Some(Code::Unavailable), "{failed}");
+    assert_eq!(
+        names.lock().unwrap().len(),
+        3,
+        "another reason keeps the tries"
+    );
 }

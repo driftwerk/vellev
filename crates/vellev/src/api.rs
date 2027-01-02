@@ -719,10 +719,17 @@ fn shipped_point(shipped: Shipped) -> ShippedPoint {
 
 /// Back the tenant up now, whenever it was last backed up. A body may say,
 /// for this backup alone, which collections it holds or leaves out.
+///
+/// With a request name (`x-vellev-request`, a UUID), a backup asked for
+/// again under it is answered with the backup it made, for a day after it
+/// was taken, and is not made twice. Asked for while the first is made, it
+/// is refused as unavailable, with a wait, to be asked for again under the
+/// name. The same name with other settings is refused as unprocessable.
+/// With no name a backup is made each time.
 #[utoipa::path(
     post,
     path = "/v1/tenants/{tenant}/backups",
-    params(("tenant" = TenantId, Path,)),
+    params(WriteHeaders, ("tenant" = TenantId, Path,)),
     request_body = Option<BackupRequest>,
     responses((status = CREATED, body = Backup), (status = "4XX", body = Failure),
         (status = "5XX", body = Failure)
@@ -731,6 +738,7 @@ fn shipped_point(shipped: Shipped) -> ShippedPoint {
 pub async fn back_up(
     Shared(app): Shared<App>,
     Named(tenant): Named<TenantId>,
+    Requested(request): Requested,
     IfSent(asked): IfSent<BackupRequest>,
 ) -> Result<(StatusCode, Json<Backup>), ApiError> {
     let mut choices = std::collections::BTreeMap::new();
@@ -738,7 +746,11 @@ pub async fn back_up(
         let name = CollectionName::new(&name).map_err(|e| ApiError::invalid(e.to_string()))?;
         choices.insert(name, held);
     }
-    let backup = app.node()?.back_up_choosing(&tenant, choices).await?;
+    let node = app.node()?;
+    let backup = match request {
+        Some(request) => node.back_up_as(&tenant, choices, request).await?,
+        None => node.back_up_choosing(&tenant, choices).await?,
+    };
     Ok((StatusCode::CREATED, Json(kept(backup))))
 }
 
