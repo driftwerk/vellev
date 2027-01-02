@@ -75,6 +75,7 @@ impl Blocks {
     }
 
     /// Row `row`'s code, into `code`, `words` long.
+    #[cfg(test)]
     pub(crate) fn code(&self, row: usize, code: &mut [u64]) {
         let stride = self.words * 8 * BLOCK;
         let base = (row / BLOCK) * stride + row % BLOCK;
@@ -87,7 +88,20 @@ impl Blocks {
         }
     }
 
+    /// Every row's code in little-endian bytes, one after another, taken from
+    /// the blocks with no codes built first.
+    pub(crate) fn code_bytes(&self) -> Vec<u8> {
+        let (stride, width) = (self.words * 8 * BLOCK, self.words * 8);
+        let mut bytes = Vec::with_capacity(self.rows * width);
+        bytes.extend((0..self.rows).flat_map(|row| {
+            let base = (row / BLOCK) * stride + row % BLOCK;
+            (0..width).map(move |at| self.bytes[base + at * BLOCK])
+        }));
+        bytes
+    }
+
     /// Every row's code, one after another, as they were written.
+    #[cfg(test)]
     pub(crate) fn codes(&self) -> Vec<u64> {
         let mut codes = vec![0u64; self.rows * self.words];
         for (row, code) in codes
