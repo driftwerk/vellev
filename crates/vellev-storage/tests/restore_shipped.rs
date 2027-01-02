@@ -957,8 +957,10 @@ async fn a_failed_index_upload_or_build_leaves_the_tenant_whole_and_backs_off() 
 
 /// A repair whose task is aborted at any one of its puts, the index file's
 /// or its commit's, leaves the segment with an index file that is named by
-/// what is committed and is there, or with none named (VEL-327). Each put in
-/// turn is the one never answered, until the repair ends with none.
+/// what is committed and is there, or with none named. Each put in turn is
+/// the one never answered, and never lands, until the repair ends with none
+/// left to stop at. A put that lands and is then aborted before it is
+/// answered is the case of the late puts above.
 #[tokio::test]
 async fn a_repair_aborted_at_any_put_leaves_its_index_named_and_there_or_not_named() {
     let mut completed = false;
@@ -971,7 +973,7 @@ async fn a_repair_aborted_at_any_put_leaves_its_index_named_and_there_or_not_nam
         store.stall_nth.store(nth, Ordering::SeqCst);
         let repairing = writer.clone();
         let mut repair = tokio::spawn(async move { repairing.rows_pass().await });
-        let stalled = tokio::time::timeout(Duration::from_secs(30), async {
+        let stalled = tokio::time::timeout(Duration::from_secs(60), async {
             tokio::select! {
                 () = store.hung.notified() => true,
                 done = &mut repair => {

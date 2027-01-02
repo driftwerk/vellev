@@ -35,6 +35,9 @@ jobs:
           - name: stopped-repair-closes-merges
             mutation: stopped_repair_closes
             run: cargo test --locked -p vellev-node --test index_repair_outcomes -- a_repair_stopped_at_the_line_is_made_later
+          - name: stop-counted-not-obeyed
+            mutation: stop_counted_not_obeyed
+            run: cargo test --locked -p vellev-node --test index_repair_outcomes -- a_repair_stopped_at_the_line_is_made_later
           - name: drop-stops-nothing
             mutation: drop_stops_nothing
             run: cargo test --locked -p vellev-node --test index_repair_outcomes -- a_tenant_dropped
