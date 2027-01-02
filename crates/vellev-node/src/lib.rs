@@ -2979,8 +2979,7 @@ impl Drop for UnopenedEntry<'_> {
         // Counted before the entry leaves, so that whoever finds it gone
         // finds the panic counted.
         if std::thread::panicking() {
-            let Standing { panics, wait } = self.node.panicked.add(self.tenant);
-            tracing::error!(tenant = %self.tenant, panics, ?wait, "a tenant's open panicked");
+            self.node.open_panicked(self.tenant);
         }
         let mut open = self.node.opened();
         let unopened = open
@@ -4872,6 +4871,13 @@ impl Node {
             let opened = match opened.cloned() {
                 Ok(held) => node.listed_or_given_up(&id, &shared, held).await,
                 Err(error) => {
+                    // A panic off the async threads ends an open as an
+                    // error; counted, as one of the task, before the entry
+                    // leaves.
+                    let failure = error.storage().map(StorageError::root);
+                    if matches!(failure, Some(StorageError::Panicked(_))) {
+                        node.0.open_panicked(&id);
+                    }
                     let followed = {
                         let mut open = node.0.opened();
                         let unopened = open
@@ -5329,6 +5335,12 @@ impl Inner {
         let given = given_up.get(tenant)?;
         (given.at.elapsed() < GIVEN_UP_AGAIN_AFTER && self.embedders.lacking(embedding))
             .then(|| given.error.clone())
+    }
+
+    /// Count a panic that ended an open of `tenant`.
+    fn open_panicked(&self, tenant: &TenantId) {
+        let Standing { panics, wait } = self.panicked.add(tenant);
+        tracing::error!(tenant = %tenant, panics, ?wait, "a tenant's open panicked");
     }
 
     fn opened(&self) -> std::sync::MutexGuard<'_, Open> {

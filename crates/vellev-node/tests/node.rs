@@ -72,6 +72,9 @@ struct Store {
     /// and how.
     faulty: std::sync::Mutex<Option<(&'static str, Fault)>>,
     unreadable: AtomicBool,
+    /// Set for every read to fail as one does whose work off the async
+    /// threads panicked.
+    reads_panicked: AtomicBool,
     /// Set for the next read to fail, and no other.
     failing_once: AtomicBool,
     /// How long each read takes, when reads are to be slow.
@@ -237,6 +240,9 @@ impl Blobs for Store {
             self.segments_waited_for.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
         }
+        if self.reads_panicked.load(Ordering::SeqCst) {
+            return Err(StorageError::Panicked(format!("{key} panicked")));
+        }
         let once = self.failing_once.swap(false, Ordering::SeqCst);
         if self.unreadable.load(Ordering::SeqCst) || once {
             return Err(StorageError::Blob {
@@ -318,6 +324,7 @@ impl Cluster {
                 merged_panics: AtomicBool::new(false),
                 panicking_flushes: std::sync::Mutex::default(),
                 panicking_reads: std::sync::Mutex::default(),
+                reads_panicked: AtomicBool::new(false),
                 segments_written: AtomicUsize::new(0),
                 logs_written: AtomicUsize::new(0),
                 failing_once_landed: AtomicBool::new(false),
@@ -2237,6 +2244,49 @@ async fn an_open_that_fails_with_an_error_never_makes_a_tenant_wait() {
 
     cluster.store.unreadable.store(false, Ordering::SeqCst);
     timely("the open after", node.tenant(&acme)).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_given_a_panic_as_an_error_counts_it_once() {
+    let cluster = Cluster::new();
+    let first = cluster.node();
+    let acme = tenant("acme");
+    created_with_notes(&first, &acme).await;
+    written(&first, &acme, ten_notes(0)).await.unwrap();
+    timely("the first node's shutdown", first.shutdown()).await;
+    let node = cluster.node();
+    cluster.store.reads_panicked.store(true, Ordering::SeqCst);
+
+    // Counted twice an opening, the second would be refused.
+    for _ in 0..2 {
+        let failed = timely("a failing open", node.tenant(&acme)).await.map(drop);
+        assert!(
+            matches!(&failed, Err(NodeError::Storage(StorageError::Panicked(_)))),
+            "{failed:?}"
+        );
+    }
+
+    let left = refused_for(&node, &acme).await;
+    assert!(left <= Duration::from_secs(5), "{left:?}");
+    cluster.store.reads_panicked.store(false, Ordering::SeqCst);
+    tokio::time::sleep(left + Duration::from_millis(10)).await;
+    let opened = timely("the open after", node.tenant(&acme)).await.unwrap();
+    holds_every_row(&opened, &(0..10).collect::<Vec<_>>());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_tenant_s_panics_are_forgotten() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    open_panics(&node, &acme).await;
+    open_panics(&node, &acme).await;
+    assert_eq!(node.tenants_waiting_to_reopen(), 1);
+
+    assert!(node.drop_tenant(&acme).await.unwrap());
+
+    assert_eq!(node.tenants_waiting_to_reopen(), 0);
 }
 
 /// A flush that lands during a lapse asks for a round, and a round is no more

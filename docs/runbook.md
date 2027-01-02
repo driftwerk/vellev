@@ -956,11 +956,12 @@ to before the trouble, which is let through while it waits and ends the wait,
 and tell the maintainers with the panic's message.
 
 The limits: each node keeps its own count, so another may try the tenant once
-the lease runs out, and a restart forgets it. A failure that comes back as an
-error is not counted, and a panic in most of the work done off the async
-threads, as most of replaying a log and of building a segment is, comes back
-as one. If a tenant's data makes every load panic, each read still loads a
-copy and panics.
+the lease runs out, and a restart forgets it. An open that ends in a panic is
+counted, whether the panic ends its task or comes back to it as an error, as
+one off the async threads does; no other failure is. Nor is a panic in the
+work a flush does off the async threads, which fails the flush, to be tried
+again with backoff and the tenant kept. If a tenant's data makes every load
+panic, each read still loads a copy and panics.
 
 ## Collection identities, restores and the coordinator's database
 
