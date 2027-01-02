@@ -3876,7 +3876,7 @@ fn what_a_name_stands_for_is_a_frozen_digest_of_the_settings_asked() {
     let choices = |asked: &[(&str, bool)]| -> Choices {
         asked
             .iter()
-            .map(|(name, held)| (vellev_core::CollectionName::new(name).unwrap(), *held))
+            .map(|(name, held)| (vellev_core::CollectionName::new(*name).unwrap(), *held))
             .collect()
     };
     let digest = |asked: &[(&str, bool)]| Named::of(id, &choices(asked)).asked;
@@ -3979,8 +3979,7 @@ async fn of_two_backups_under_one_name_the_oldest_answers() {
 async fn a_backup_answers_to_its_name_for_a_day_from_when_it_was_taken() {
     let cluster = Cluster::new().await;
     let store = memory();
-    let written = written(&cluster).await;
-    drop(written);
+    written(&cluster).await;
     let backups = Backups::new(store.clone());
     let like = take(&backups, &cluster).await;
     let owner = owner(&cluster).await;
