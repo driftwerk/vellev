@@ -953,9 +953,12 @@ and `wait`, the wait that count brings (0 after the first). The panic itself
 is on stderr, just before.
 
 Above 0, find the panic in the log and see whether it began with a release. If
-it did, roll back. If it is one tenant's, its data is the suspect: restore it
-to before the trouble, which is let through while it waits and ends the wait,
-and tell the maintainers with the panic's message.
+it did, roll back. If it is one tenant's, its data is the suspect. A restore
+is let through while the tenant waits, and ends the wait if it succeeds, but
+it opens the tenant first. So it helps where a flush, maintenance or a commit
+panics: restore the tenant to before the trouble. It does not help where
+opening panics: there, roll back the release if it began with one, and
+otherwise tell the maintainers. Tell them the panic's message either way.
 
 The limits: each node keeps its own count, so another may try the tenant once
 the lease runs out, and a restart forgets it. An open that ends in a panic is
