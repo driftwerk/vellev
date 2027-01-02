@@ -15,8 +15,8 @@ use crate::{Result, StorageError};
 /// More collections than are made in a millisecond.
 const IDS_A_MILLISECOND: u64 = 1 << 20;
 
-/// Where ids are given out from when a commit could not be read: this many
-/// times the time in milliseconds, past every one made before, those an
+/// Where ids are given out from when not every commit made can be read: this
+/// many times the time in milliseconds, past every one made before, those an
 /// earlier such restore passed over to among them, whatever can still be
 /// read. It relies on the clock of the node that restores not being behind
 /// that of the one that gave out the last ids by more than the time between

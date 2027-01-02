@@ -4004,9 +4004,9 @@ impl Writer {
     /// them as the coordinator requires, and holds no data: every other
     /// write, flush, merge and clean is refused until a restore has been
     /// committed, after which it is a writer like any other. The restore's
-    /// checkpoint takes its requests answered from the target alone, so that
-    /// what was committed in the lost range is lost with it; its collection
-    /// ids are given out from past those made in that range, by `clock`.
+    /// checkpoint keeps no request answered, as this state knows none; its
+    /// collection ids are given out from past those made in the lost range,
+    /// by `clock`.
     pub async fn open_lost(
         blobs: Arc<dyn Blobs>,
         coordinator: Arc<dyn Coordinator>,
