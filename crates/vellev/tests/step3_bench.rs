@@ -3127,6 +3127,12 @@ mod reported_from_what_was_read {
             json!({ "t": 2.0 }),
             "{report}"
         );
+        // So that what a sample leaves over is not read as unexplained.
+        let left_out = report["memory"]["not_in_a_sample"].as_str();
+        assert!(
+            left_out.is_some_and(|said| said.contains("let-gos under way")),
+            "{report}"
+        );
     }
 
     /// PR 12: a sample says what the loads and the flushes under way hold,
