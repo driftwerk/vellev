@@ -88,6 +88,8 @@ struct Store {
     logs_panicked: AtomicBool,
     /// As `logs_panicked`, for every read of a checkpoint.
     checkpoints_panicked: AtomicBool,
+    /// As `logs_panicked`, for every read of the one file under this key.
+    panicked_file: std::sync::Mutex<Option<String>>,
     /// Set for the next read to fail, and no other.
     failing_once: AtomicBool,
     /// How long each read takes, when reads are to be slow.
@@ -272,7 +274,8 @@ impl Blobs for Store {
         let log = key.ends_with(".log") && self.logs_panicked.load(Ordering::SeqCst);
         let checkpoint =
             key.ends_with(".manifest") && self.checkpoints_panicked.load(Ordering::SeqCst);
-        if log || checkpoint || self.reads_panicked.load(Ordering::SeqCst) {
+        let named = self.panicked_file.lock().unwrap().as_deref() == Some(key);
+        if log || checkpoint || named || self.reads_panicked.load(Ordering::SeqCst) {
             return Err(StorageError::Panicked(format!("{key} panicked")));
         }
         let once = self.failing_once.swap(false, Ordering::SeqCst);
@@ -360,6 +363,7 @@ impl Cluster {
                 reads_panicked: AtomicBool::new(false),
                 logs_panicked: AtomicBool::new(false),
                 checkpoints_panicked: AtomicBool::new(false),
+                panicked_file: std::sync::Mutex::default(),
                 segments_written: AtomicUsize::new(0),
                 logs_written: AtomicUsize::new(0),
                 failing_once_landed: AtomicBool::new(false),
@@ -6497,6 +6501,39 @@ async fn a_restore_that_reaches_no_checkpoint_gives_out_no_id_made_after_what_it
         .store(false, Ordering::SeqCst);
     let manifest = committed_checkpoint(cluster).await;
     assert!(manifest.next_collection_id > taken);
+}
+
+#[tokio::test]
+async fn a_walk_back_to_the_first_commit_counts_as_whole_without_a_checkpoint() {
+    let (cluster, first, backup) = shipping_cluster();
+    let acme = tenant("acme");
+    created_with_notes(&first, &acme).await;
+    let kept = first.back_up(&acme).await.unwrap();
+    written(&first, &acme, vec![note(1, "fox", None)])
+        .await
+        .unwrap();
+    timely("the first node's shutdown", first.shutdown()).await;
+    let committed = cluster.coordinator.committed(&key("acme")).await;
+    let committed = committed.unwrap().unwrap();
+    let head = committed.manifest.unwrap().0;
+    assert!(head.ends_with(".log"), "{head}: never a checkpoint");
+    *cluster.store.panicked_file.lock().unwrap() = Some(head);
+    let node = cluster.node_from(Settings {
+        backups: Some(backup),
+        backups_scheduled: false,
+        ..cluster.settings()
+    });
+    let from = kept.partitions[0].position;
+    let aside = (LogPosition(from.0 + 1), committed.log_position);
+
+    let (_, without) = node
+        .restore_backup_without_opening(&acme, kept.id, RequestId::generate(), Some(aside))
+        .await
+        .unwrap();
+
+    let without = without.unwrap();
+    assert_eq!(without.unread, 1);
+    assert!(!without.checkpoint_unreached);
 }
 
 #[tokio::test]
