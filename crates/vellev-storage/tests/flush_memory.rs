@@ -1878,3 +1878,23 @@ async fn a_file_is_held_once_as_it_is_encoded() {
         encoded_once("an index", Kind::Index, &file);
     }
 }
+
+/// Scratch: what a flush and a merge of passages hold at their peak, and
+/// what each reckons it holds.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "a measurement, on a scratch branch"]
+async fn measure_peaks() {
+    let _alone = ALONE.lock().await;
+    for rows in [20_000, 100_000, 200_000] {
+        let (peak, reckoned) = flush_reckoned((rows, WIDE, Text::Passage, 1, So::Plain)).await;
+        println!("MEASURE flush {rows} {peak} {reckoned}");
+        for (what, gathered) in [
+            ("merge-in-memory", Gathered::InMemory),
+            ("merge-on-disk", Gathered::OnDisk),
+        ] {
+            let shape = Shape::of(rows, WIDE, Text::Passage);
+            let merged = merge_measured(shape, vellev_storage::TOKENIZED_AT_ONCE, gathered).await;
+            println!("MEASURE {what} {rows} {} {}", merged.peak, merged.reckoned);
+        }
+    }
+}
