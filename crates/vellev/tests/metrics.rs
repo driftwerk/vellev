@@ -555,6 +555,21 @@ async fn tenants_with_a_flush_or_merge_due_are_counted() {
     served.stop().await;
 }
 
+/// PR 12: what merges wrote and lost, in rows, is on /metrics; none yet on
+/// a node that has merged nothing.
+#[tokio::test]
+async fn the_rows_merges_wrote_and_lost_are_reported() {
+    let (served, _) = embedded().await;
+    let text = served.app.metrics().encoded();
+    for family in [
+        "vellev_merge_rows_written_total",
+        "vellev_merge_rows_lost_total",
+    ] {
+        assert_eq!(sample(&text, family, &[]), Some(0.0), "{text}");
+    }
+    served.stop().await;
+}
+
 /// The segments a node's tenants hold are reported by whether they are
 /// clustered, with their rows; three notes are in no segment yet.
 #[tokio::test]

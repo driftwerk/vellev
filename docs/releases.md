@@ -35,6 +35,11 @@ by hand from main instead publishes the crates but does not name the image.
 
 ## 0.2.0
 
+New counters: `vellev_merge_rows_written_total`, the rows of the segments
+merges committed, and `vellev_merge_rows_lost_total`, the rows of segments
+merges built and then did not commit, or whose commit was not known to have
+landed. A build that ended before its segment was whole is not counted.
+
 A backup asked for under a request name (`x-vellev-request`) is made once: the
 name is kept in the backup's record, and asked for again within a day it
 is answered with that backup, and nothing is copied. Asked for while the first

@@ -9,7 +9,10 @@ mod common;
 use common::*;
 use vellev_storage::backups::Held;
 use vellev_storage::coordinator::{Clock, Restore};
-use vellev_storage::timings::{Holder, MergeEnd, MergePhase, Timed};
+use vellev_storage::timings::{
+    EntryState, FlushPhase, Holder, MergeEnd, MergePhase, OpenKind, OpenOutcome, Record, Timed,
+    Timings,
+};
 use vellev_storage::{
     FlushFirst, Holding, MergeBuilds, MergeGate, MergeOutcome, MergeStage, MergesEnded, Merging,
     TURN_IDLE_AT_MOST,
@@ -1536,6 +1539,7 @@ async fn a_commit_behind_a_long_hold_gives_its_turn_back_and_stays_counted() {
         "{holding} of a peak of {peak}: it holds its peak no more"
     );
     assert_eq!(builds.draining(), 0, "a merge going on drains nothing");
+    assert_eq!(builds.planned_under_way(), 0, "its turn was given back");
     assert_eq!(builds.under_way(), 0, "counted among the turns held");
     // Too late to end it: it goes on to commit, and is counted as it was.
     assert!(first.stop_merges());
@@ -2676,4 +2680,232 @@ async fn a_clean_gives_way_to_a_merge_at_its_commit() {
     assert!(writer.clean_unfinished(), "the clean did not give way");
     let merged = within(60, "the merge never ended", merging).await;
     assert!(merged.unwrap().unwrap().is_some());
+}
+
+/// PR 12, mark A5: the rows a committed merge wrote are counted, its
+/// segment's and no dead row among them; none of them as lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rows_of_a_committed_merge_are_counted_as_written() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 4).await;
+    let dead = (0..25_u32).map(|n| Mutation::Delete {
+        collection: name("notes"),
+        id: ObjectId(uuid::Uuid::from_u128(u128::from(n) + 1_000_u128)),
+        only_if_version: None,
+    });
+    writer.commit(dead.collect()).await.unwrap();
+    assert_eq!(writer.timings().merge_rows_written(), 0);
+    assert!(writer.merge().await.unwrap().is_some());
+    let rows = rows_by_segment(&writer);
+    assert_eq!(writer.timings().merge_rows_written(), rows[0], "{rows:?}");
+    assert_eq!(rows[0], u64::from(4 * NOTES - 25));
+    assert_eq!(writer.timings().merge_rows_lost(), 0);
+}
+
+/// PR 12: rows a merge built and then lost, stopped before its commit, are
+/// counted apart, and not as written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rows_of_a_merge_stopped_after_it_built_are_counted_as_lost() {
+    let builds = MergeBuilds::new(1);
+    builds.hold(Some(Holding::BuiltUntilLetGo));
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let merging = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.merge().await }
+    });
+    until(60, "the merge was never built", || builds.held() == 1).await;
+    assert!(writer.stop_merges());
+    builds.hold(None);
+    let merged = within(60, "the merge never ended", merging).await;
+    assert_eq!(merged.unwrap().unwrap(), None);
+    assert_eq!(writer.timings().merge_rows_written(), 0);
+    assert_eq!(writer.timings().merge_rows_lost(), u64::from(2 * NOTES));
+}
+
+/// PR 12: a merge whose commit fails wrote no rows: its are lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rows_of_a_merge_whose_commit_fails_are_counted_as_lost() {
+    let builds = MergeBuilds::new(1);
+    let mut cluster = Cluster::new().await;
+    let observed = cluster.observed();
+    cluster.blobs = observed.clone();
+    let writer = flushed(&cluster, &builds, 2).await;
+    let (gate, merging) = at_its_gate(&writer).await;
+    observed.fail_puts.store(true, Ordering::SeqCst);
+    gate.release.notify_one();
+    let merged = within(60, "the merge never ended", merging).await;
+    assert!(merged.unwrap().is_err());
+    assert_eq!(writer.timings().merge_rows_written(), 0);
+    assert_eq!(writer.timings().merge_rows_lost(), u64::from(2 * NOTES));
+}
+
+/// PR 12: a merge dropped once its commit landed wrote its rows: they are
+/// counted as written, not lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rows_of_a_merge_dropped_once_adopted_are_counted_as_written() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let gate = writer.hold_checkpoints_once_adopted();
+    let merging = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.merge().await }
+    });
+    within(60, "the merge was never adopted", gate.reached.notified()).await;
+    merging.abort();
+    let merged = within(60, "the merge never ended", merging).await;
+    assert!(merged.is_err_and(|error| error.is_cancelled()));
+    assert_eq!(writer.timings().merge_rows_written(), u64::from(2 * NOTES));
+    assert_eq!(writer.timings().merge_rows_lost(), 0);
+}
+
+/// PR 12, mark A1: a running build's plan is counted under way; once the
+/// merge is stopped it is counted draining, and never in both; once ended,
+/// in neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_s_plan_is_under_way_until_stopped_and_then_draining() {
+    let builds = MergeBuilds::new(1);
+    builds.hold(Some(Holding::UntilLetGo));
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let merging = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.merge().await }
+    });
+    until(60, "the merge was never built", || builds.held() == 1).await;
+    let planned = builds.planned_under_way();
+    assert!(planned > 0);
+    assert_eq!(builds.draining(), 0);
+    assert_eq!(builds.planned_and_draining(), (planned, 0));
+    assert!(writer.stop_merges());
+    assert_eq!(builds.planned_under_way(), 0);
+    assert!(builds.draining() > 0);
+    assert_eq!(builds.planned_and_draining(), (0, builds.draining()));
+    builds.hold(None);
+    let merged = within(60, "the merge never ended", merging).await;
+    assert_eq!(merged.unwrap().unwrap(), None);
+    until(30, "the turn was never given back", || {
+        builds.under_way() == 0
+    })
+    .await;
+    assert_eq!((builds.planned_under_way(), builds.draining()), (0, 0));
+    assert_eq!(planned, builds.last_planned());
+}
+
+/// PR 12, mark A1: a build asked to stop once past where a stop ends it,
+/// still holding its turn, is under way and drains nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_stopped_while_it_commits_is_still_counted_under_way() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let (gate, merging) = at_its_gate(&writer).await;
+    let planned = builds.planned_under_way();
+    assert!(planned > 0);
+    writer.stop_merges();
+    assert_eq!(builds.planned_under_way(), planned);
+    assert_eq!(builds.draining(), 0);
+    assert_eq!(builds.planned_and_draining(), (planned, 0));
+    gate.release.notify_one();
+    let merged = within(60, "the merge never ended", merging).await;
+    assert!(merged.unwrap().unwrap().is_some());
+    until(30, "the turn was never given back", || {
+        builds.under_way() == 0
+    })
+    .await;
+    assert_eq!(builds.planned_under_way(), 0);
+}
+
+/// PR 12: a flush is recorded phase by phase, each once, their sum no more
+/// than the whole of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_is_recorded_phase_by_phase() {
+    let cluster = Cluster::new().await;
+    let writer = cluster.writer().await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+    more_notes(&writer, 0, 1_000).await;
+    writer.timings().keep_events(true);
+    let begun = std::time::Instant::now();
+    writer.flush().await.unwrap();
+    let whole = begun.elapsed();
+    let phases = flush_phases(&writer.timings().drain_records());
+    let named: Vec<FlushPhase> = phases.iter().map(|(phase, _)| *phase).collect();
+    assert_eq!(named, FlushPhase::ALL);
+    let sum: Duration = phases.iter().map(|(_, took)| *took).sum();
+    assert!(sum <= whole, "{phases:?} over {whole:?}");
+}
+
+/// PR 12: an index repair and a curve commit build and upload as a flush
+/// does, and are not recorded as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_flush_is_recorded_as_one() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    writer.timings().keep_events(true);
+    assert!(writer.merge().await.unwrap().is_some());
+    assert_eq!(flush_phases(&writer.timings().drain_records()), []);
+}
+
+/// PR 12: a flush whose upload fails is recorded with no commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flush_whose_upload_fails_records_no_commit() {
+    let mut cluster = Cluster::new().await;
+    let observed = cluster.observed();
+    cluster.blobs = observed.clone();
+    let writer = cluster.writer().await;
+    writer.commit(vec![create("notes")]).await.unwrap();
+    more_notes(&writer, 0, 100).await;
+    writer.timings().keep_events(true);
+    observed.fail_puts.store(true, Ordering::SeqCst);
+    assert!(writer.flush().await.is_err());
+    let phases = flush_phases(&writer.timings().drain_records());
+    let named: Vec<FlushPhase> = phases.iter().map(|(phase, _)| *phase).collect();
+    assert_eq!(named, [FlushPhase::Copy, FlushPhase::Build]);
+}
+
+fn flush_phases(records: &[Record]) -> Vec<(FlushPhase, Duration)> {
+    records
+        .iter()
+        .filter_map(|record| match record {
+            Record::FlushPhase { phase, took, .. } => Some((*phase, *took)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// PR 12: an open has one start and one end, however it ends: one dropped
+/// with nothing said was cancelled. Nothing is recorded while no bench
+/// keeps records.
+#[test]
+fn an_open_has_one_start_and_one_end_however_it_ends() {
+    let timings = Arc::new(Timings::default());
+    let p = || "p".to_owned();
+    timings.opening(p, OpenKind::Writer, None).opened(1, 2);
+    assert_eq!(timings.drain_records(), []);
+    timings.keep_events(true);
+    timings.opening(p, OpenKind::Writer, None).opened(1, 2);
+    timings
+        .opening(p, OpenKind::Copy, Some(EntryState::Open))
+        .failed();
+    drop(timings.opening(p, OpenKind::Copy, None));
+    let records = timings.drain_records();
+    let ends: Vec<OpenOutcome> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::OpenEnded { outcome, .. } => Some(*outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ends,
+        [
+            OpenOutcome::Opened,
+            OpenOutcome::Failed,
+            OpenOutcome::Cancelled
+        ]
+    );
+    assert_eq!(records.len(), 6, "{records:?}");
 }

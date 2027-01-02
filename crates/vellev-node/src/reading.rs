@@ -14,6 +14,7 @@ use vellev_embed::Embedders;
 use vellev_storage::account::Account;
 use vellev_storage::coordinator::{Committed, CoordinatorError, Incarnation, LogPosition};
 use vellev_storage::format::FORMAT_VERSION;
+use vellev_storage::timings::{EntryState, OpenKind};
 use vellev_storage::{
     CaughtUp, Figures, Follower, Mutation, Observer, Partition, State, Stood, StorageError,
 };
@@ -914,7 +915,7 @@ impl Node {
         tenant: &TenantId,
         warmed: Option<usize>,
     ) -> Result<(Arc<Followed>, bool)> {
-        let (following, joined, asking) = {
+        let (following, joined, asking, writer) = {
             let mut open = self.0.opened();
             if open.stopped {
                 return Err(NodeError::Stopped);
@@ -923,6 +924,12 @@ impl Node {
             if self.0.replays.marked(tenant) || open.no_copy_yet(tenant).is_some() {
                 return Err(still_opening(tenant));
             }
+            // The writer's entry as this asks, for what is recorded.
+            let writer = match open.tenants.get(tenant) {
+                Some(writer) if writer.get().is_some() => Some(EntryState::Open),
+                Some(_) => Some(EntryState::Opening),
+                None => open.closing.has(tenant).then_some(EntryState::Closing),
+            };
             let following = open.followers.entry(tenant.clone()).or_default().clone();
             following.asking.fetch_add(1, Ordering::Relaxed);
             // Beside the count, so that the read is counted as gone however
@@ -930,7 +937,7 @@ impl Node {
             let asking = Asking(self.0.clone(), tenant.clone(), following.clone());
             // What had failed before this read asked, and nothing after.
             let joined = following.failures();
-            (following, joined, asking)
+            (following, joined, asking, writer)
         };
         let opened = Arc::new(AtomicBool::new(false));
         let (inner, id, opening) = (self.0.clone(), tenant.clone(), opened.clone());
@@ -941,7 +948,17 @@ impl Node {
                     return Err(error);
                 }
                 opening.store(true, Ordering::Relaxed);
+                let partition = || key(&id).to_string();
+                let span = inner.timings.opening(partition, OpenKind::Copy, writer);
                 let opened = inner.following(&id, warmed, &following).await;
+                match &opened {
+                    Ok(copy) => {
+                        let figures = copy.figures();
+                        let rows = figures.clustered_rows + figures.plain_rows;
+                        span.opened(rows, figures.resident as u64);
+                    }
+                    Err(_) => span.failed(),
+                }
                 opened.map_err(|error| following.fails(error))
             };
             let opened = following.copy.get_or_try_init(open).await.cloned();

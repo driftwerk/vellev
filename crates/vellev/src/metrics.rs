@@ -842,6 +842,21 @@ fn background(encoder: &mut DescriptorEncoder, node: &Node) -> Result<(), std::f
         ConstCounter::new(timings.merges_ended(end))
             .encode(family.encode_family(&[("outcome", end.name())])?)?;
     }
+    for (name, help, rows) in [
+        (
+            "merge_rows_written",
+            "Rows of the segments merges committed",
+            timings.merge_rows_written(),
+        ),
+        (
+            "merge_rows_lost",
+            "Rows of segments merges built and then did not commit, or whose commit was not known to have landed; a build that ended before its segment was whole is not counted",
+            timings.merge_rows_lost(),
+        ),
+    ] {
+        let counter = ConstCounter::new(rows);
+        counter.encode(encoder.encode_descriptor(name, help, None, counter.metric_type())?)?;
+    }
     backups(encoder, node)?;
     shipping(encoder, node)?;
     log_plan(encoder, node)?;

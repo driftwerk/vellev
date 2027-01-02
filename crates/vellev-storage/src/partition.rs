@@ -52,7 +52,8 @@ use crate::state::{
 };
 use crate::stopping::{MergeStage, Stopping};
 use crate::timings::{
-    CommitKind, Holder, Lag, MergeEnd, MergePhase, OpenWaits, Taking, Timed, Timings,
+    CommitKind, FlushPhase, Holder, Lag, MergeAt, MergeEnd, MergePhase, MergeRows, OpenWaits,
+    Record, Taking, Timed, Timings,
 };
 use crate::{Refusal, Result, StorageError};
 use vellev_index::stop::Stop;
@@ -4952,6 +4953,7 @@ impl Writer {
             return Ok(self.partition.read(State::position));
         };
         let mut staged = self.staging();
+        staged.recorded = true;
         let at = Some(HeldAt::Flush);
         let (snapshot, segment) = self.flushing(snapshot, &mut staged, stopping, at).await?;
         // Not committed, as when giving way below, it is freed off the
@@ -5017,6 +5019,7 @@ impl Writer {
         adopt: impl FnOnce(&mut State) -> Discarded,
     ) -> Result<()> {
         let position = filed.position;
+        let committing = (filed.kind == CommitKind::Flush).then(Instant::now);
         let discarded = self
             .attempt(async {
                 self.publish(&turn, filed, None, None).await?;
@@ -5056,6 +5059,9 @@ impl Writer {
                 Ok(adopted)
             })
             .await?;
+        if let Some(committing) = committing {
+            self.record_flush_phase(FlushPhase::Commit, committing);
+        }
         #[cfg(test)]
         let mut discarded = discarded;
         #[cfg(test)]
@@ -5100,12 +5106,14 @@ impl Writer {
             .partition
             .read(|state| state.flush_reckoning(&snapshot, self.merging.clustered_above));
         snapshot.share = Some(FlushShare::new(&self.merge_builds, reckoned));
+        let copying = Instant::now();
         while self
             .partition
             .read(|state| state.copy_rows(&mut snapshot, COPIED_AT_ONCE))
         {
             tokio::task::yield_now().await;
         }
+        self.flush_phase(staged, FlushPhase::Copy, copying);
         let named_at = snapshot.position;
         let uploaded = self.uploaded(&mut snapshot, named_at, staged, stopping, held_at);
         let segment = match uploaded.await? {
@@ -5882,6 +5890,7 @@ impl Writer {
             rows(stopping, build, on)
                 .map(|made| made.map(|(file, vectors, ())| (file, vectors, share)))
         };
+        let building = Instant::now();
         let built = self.built_stopping(rows, catalog, stopping, None, held_at);
         let built = built.await?;
         let Some((built, _share)) = built else {
@@ -5893,7 +5902,9 @@ impl Writer {
             return Err(stopped());
         };
         let prepared = prepared.into_inner();
+        self.flush_phase(staged, FlushPhase::Build, building);
         staged.flushing = snapshot.share.clone();
+        let uploading = Instant::now();
         let uploaded = self
             .upload_stopping(&prepared, staged, stopping, None)
             .await;
@@ -5903,6 +5914,7 @@ impl Writer {
         if !uploaded? {
             return Err(stopped());
         }
+        self.flush_phase(staged, FlushPhase::Upload, uploading);
         Ok(Some(prepared))
     }
 
@@ -5915,6 +5927,7 @@ impl Writer {
             putting: Vec::new(),
             carrying: None,
             flushing: None,
+            recorded: false,
             again_if_cut_short: false,
             cut_short: false,
         }
@@ -7300,6 +7313,37 @@ impl Writer {
         lock(&self.merge_place).take();
     }
 
+    /// How far the merge under way has come, if one is. For a bench.
+    #[doc(hidden)]
+    pub fn merge_at(&self) -> Option<MergeAt> {
+        let under_way = lock(&self.merge_stop);
+        under_way.as_ref()?;
+        Some(if self.merge_past_loading.load(Ordering::SeqCst) {
+            MergeAt::PastLoading
+        } else if self.merge_planned_mark.load(Ordering::SeqCst) {
+            MergeAt::Building
+        } else {
+            MergeAt::Unplanned
+        })
+    }
+
+    /// Record `phase` of making `staged` as ending now, begun at `begun`,
+    /// if it is a flush.
+    fn flush_phase(&self, staged: &Staged, phase: FlushPhase, begun: Instant) {
+        if staged.recorded {
+            self.record_flush_phase(phase, begun);
+        }
+    }
+
+    fn record_flush_phase(&self, phase: FlushPhase, begun: Instant) {
+        let took = begun.elapsed();
+        self.timings.note(|| Record::FlushPhase {
+            partition: self.lease.key.to_string(),
+            phase,
+            took,
+        });
+    }
+
     /// How many merges have been refused as the tenant was spared.
     #[doc(hidden)]
     pub fn merges_refused(&self) -> u64 {
@@ -7470,6 +7514,7 @@ impl Writer {
         let Some((built, shape)) = built else {
             return Ok(self.given_up(planned));
         };
+        let written = MergeRows::built(&self.timings, built.file.rows.len());
         // Both segments, however large, are uploaded without the writer,
         // under names of their own at the position each was built from;
         // `clean` leaves the merge's while it is under way.
@@ -7618,6 +7663,9 @@ impl Writer {
             position,
         };
         self.checkpoint(filed, turn, Some(taking), |state| {
+            // Run as soon as the commit is known to have landed, with no
+            // await between: a merge dropped later has written its rows.
+            written.committed();
             let replaced = state.compacted(&merge, merged.into_inner());
             let segment = segment.into_inner();
             let flushed = state.flushed(&key, position, snapshot, segment, Some(kept));
@@ -9495,6 +9543,8 @@ struct Staged {
     /// A flush's, which each of its uploads keeps until it ends, awaited or
     /// not.
     flushing: Option<Arc<FlushShare>>,
+    /// Whether the phases of making these are recorded as a flush's.
+    recorded: bool,
     /// Delete the files a second time, should an upload fail or be aborted,
     /// once a write it had sent can no longer land
     /// ([`Blobs::lands_within`]). Only for files whose names no other
