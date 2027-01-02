@@ -112,6 +112,14 @@ impl Decodes {
         .await
     }
 
+    /// Every spare leave to fetch, held until dropped: an open then has its
+    /// own alone. Nothing but a test calls it.
+    #[doc(hidden)]
+    pub async fn hold_spare_fetches(&self) -> Option<SemaphorePermit<'_>> {
+        let all = u32::try_from(self.lock().slots).unwrap_or(u32::MAX);
+        self.spare.acquire_many(all).await.ok()
+    }
+
     /// A number for an open, by which its slots are counted.
     pub(crate) fn open(&self) -> u64 {
         self.opens.fetch_add(1, Ordering::Relaxed)
