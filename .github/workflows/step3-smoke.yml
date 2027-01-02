@@ -1,0 +1,66 @@
+name: Step 3 bench smoke
+
+# Whether a standard runner can hold the step 3 bench: arm b alone with a
+# short soak, first at a tenth of the preload and then, if that passes, at
+# the whole of it. A smoke: none of the bench's marks is judged. A scratch
+# workflow, not for main.
+on:
+  push:
+    branches: [scratch/step3-bench-smoke]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  tenth:
+    name: Arm b, scale 0.1
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Fetch the fixture and check it
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/step3-bench/smoke-fixture.sh /tmp/step3-smoke/fixture
+      - name: Smoke
+        timeout-minutes: 70
+        run: scripts/step3-bench/smoke.sh 0.1
+      - name: Keep what the run wrote
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: step3-smoke-scale-0.1
+          path: /tmp/step3-smoke/keep
+          if-no-files-found: warn
+
+  whole:
+    name: Arm b, scale 1
+    needs: tenth
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Fetch the fixture and check it
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/step3-bench/smoke-fixture.sh /tmp/step3-smoke/fixture
+      - name: Smoke
+        timeout-minutes: 205
+        run: scripts/step3-bench/smoke.sh 1
+      - name: Keep what the run wrote
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: step3-smoke-scale-1
+          path: /tmp/step3-smoke/keep
+          if-no-files-found: warn
