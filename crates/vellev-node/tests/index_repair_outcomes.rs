@@ -226,10 +226,11 @@ async fn made_again(held: &Tenant, mut from: u64) -> u64 {
 async fn a_repair_stopped_at_the_line_is_made_later_and_its_tenant_keeps_every_row() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let cluster = Cluster::new();
-    cluster.damaged(&["acme"]).await;
+    cluster.damaged(&["acme", "beta"]).await;
     let measure = Arc::new(Measure::default());
     let node = cluster.lined(&measure, 100);
     let held = node.tenant(&tenant("acme")).await.unwrap();
+    let beta = node.tenant(&tenant("beta")).await.unwrap();
     assert_eq!(lacking(&held), 1);
 
     let put = uploading(&cluster);
@@ -247,7 +248,11 @@ async fn a_repair_stopped_at_the_line_is_made_later_and_its_tenant_keeps_every_r
 
     measure.says(0);
     put.release.notify_one();
-    // A repair that was stopped committed nothing.
+    // The node makes one repair at a time: once another tenant's repair is
+    // made, the stopped one has ended, and a repair that was stopped
+    // committed nothing.
+    written(&beta, 5_000..5_100).await;
+    repaired("the other tenant's repair", || lacking(&beta) == 0).await;
     assert_eq!(lacking(&held), 1, "a repair stopped made its file");
     assert_eq!(rows(&held), ROWS as usize + 100);
 
