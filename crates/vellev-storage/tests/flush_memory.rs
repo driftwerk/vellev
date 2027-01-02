@@ -1893,3 +1893,79 @@ async fn measure_peaks() {
         }
     }
 }
+
+/// Scratch: the most skewed index a build can make, every row of one
+/// vector, so that one cluster holds them all: what encoding it holds, and
+/// what a merge into it holds, each against what is reckoned.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "a measurement, on a scratch branch"]
+async fn measure_skewed() {
+    use vellev_core::Distance;
+    use vellev_index::clustered::ClusteredIndex;
+    let _alone = ALONE.lock().await;
+    let mut random = Random(11);
+    let one = random.vector(WIDE);
+    for rows in [20_000, 100_000] {
+        let of: Vec<(u32, &[f32])> = (0..rows as u32).map(|n| (n, one.as_slice())).collect();
+        let file = SegmentIndex {
+            segment: "k".into(),
+            vectors: vec![(
+                CollectionId(0),
+                Arc::new(ClusteredIndex::build(Distance::Cosine, &of).unwrap()),
+            )],
+        };
+        COUNTING.reset_peak();
+        let before = COUNTING.now();
+        let frame = format::encode_as(Kind::Index, format::FORMAT_VERSION, &file).unwrap();
+        let held = COUNTING.peak() - before;
+        let longest = rmp_serde::from_slice::<Longest>(&frame[19..]).unwrap().0;
+        let reckoned = (frame.len() as f64 * vellev_storage::ENCODED_AT_PEAK) as usize;
+        println!(
+            "SKEW encode {rows} {held} {reckoned} {} {longest}",
+            frame.len()
+        );
+        drop((frame, file));
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_cluster, writer) = on_disk(dir.path()).await;
+        let builds = vellev_storage::MergeBuilds::new(1);
+        let writer = writer
+            .merging_with(vellev_storage::Merging {
+                clustered_above: 1_000,
+                ..vellev_storage::Merging::default()
+            })
+            .merging_among(builds.clone());
+        writer.commit(vec![collection(0, WIDE)]).await.unwrap();
+        for segment in 0..4 {
+            for batch in (0..rows / 4).collect::<Vec<_>>().chunks(500) {
+                let commit = batch.iter().map(|at| {
+                    let n = segment * rows + at;
+                    Mutation::Upsert {
+                        collection: docs(0),
+                        id: ObjectId(uuid::Uuid::from_u128(n as u128)),
+                        properties: Text::Short.properties(n, n, &mut random),
+                        vector: Some(one.clone()),
+                        only_if_version: None,
+                    }
+                });
+                writer.commit(commit.collect()).await.unwrap();
+            }
+            writer.flush().await.unwrap();
+        }
+        count_settled().await;
+        COUNTING.reset_peak();
+        let before = COUNTING.now();
+        let merged = within(MERGED_WITHIN, "the merge ended", writer.merge()).await;
+        merged.unwrap().expect("the segments merge");
+        let held = COUNTING.peak() - before;
+        let indexes = std::fs::read_dir(dir.path().join("tenant-a/0/index"))
+            .unwrap()
+            .map(|file| file.unwrap().metadata().unwrap().len())
+            .max()
+            .unwrap();
+        println!(
+            "SKEW merge {rows} {held} {} {indexes} 0",
+            builds.last_reckoned()
+        );
+    }
+}

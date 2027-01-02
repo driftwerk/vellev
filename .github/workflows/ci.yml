@@ -49,7 +49,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --release --locked -p vellev-storage --test flush_memory -- \
-            --ignored --nocapture --skip measure_peaks | tee reckoning.log
+            --ignored --nocapture --skip measure_ | tee reckoning.log
       - name: The rules written first, without the change
         if: ${{ !cancelled() }}
         run: |
@@ -81,7 +81,7 @@ jobs:
           for arm in old new control; do
             case $arm in new) tree=$PWD ;; *) tree=$PWD/../old ;; esac
             (cd "$tree" && cargo test --release --locked -p vellev-storage --test flush_memory -- \
-              --ignored --nocapture --exact measure_peaks) | tee "$RUNNER_TEMP/results/$arm-1.log"
+              --ignored --nocapture --exact measure_peaks measure_skewed) | tee "$RUNNER_TEMP/results/$arm-1.log"
           done
       - run: python3 -I .github/measure/verdict.py memory "$RUNNER_TEMP/results"
 

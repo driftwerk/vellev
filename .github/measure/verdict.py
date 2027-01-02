@@ -50,6 +50,27 @@ def memory():
             verdict(f"falls 5%: {what} {rows}", new / old, control, 0.05, new <= 0.95 * old)
 
 
+def skewed():
+    measured = {}
+    for arm in ("old", "new"):
+        pattern = r"SKEW (\S+) (\d+) (\d+) (\d+) (\d+) (\d+)"
+        for what, rows, held, reckoned, file, longest in said(arm, pattern):
+            measured[arm, what, int(rows)] = int(held), int(reckoned), int(file), int(longest)
+    if len(measured) != 8:
+        sys.exit(f"{len(measured)} skewed figures of 8")
+    print("skewed | arm | file | longest column | peak | reckoned | reckoned/peak - 1")
+    for (arm, what, rows), (held, reckoned, file, longest) in sorted(measured.items()):
+        print(f"{what} {rows} | {arm} | {file} | {longest} | {held} | {reckoned} | {reckoned / held - 1:+.2f}")
+    for (arm, what, rows), (held, reckoned, file, _) in sorted(measured.items()):
+        if arm != "new":
+            continue
+        off = reckoned / held - 1
+        passes = abs(off) <= 0.3 and file > 0
+        print(f"{'PASS' if passes else 'FAIL'}: reckoned within 30%: skewed {what} {rows}: {off:+.2f}")
+        if not passes:
+            bad.append(f"skewed {what} {rows}")
+
+
 def time():
     def median(arm, pattern):
         found = [float(value) for value in said(arm, pattern)]
@@ -72,6 +93,6 @@ def time():
     print(f"figure: objects a second in batches of 1000: head/main {ratio:.3f}, main/main {control:.3f}")
 
 
-{"memory": memory, "time": time}[sys.argv[1]]()
+{"memory": lambda: (memory(), skewed()), "time": time}[sys.argv[1]]()
 print("not passed:", bad or "none")
 sys.exit(1 if bad else 0)
