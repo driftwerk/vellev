@@ -656,8 +656,6 @@ impl Serialize for Changes {
     }
 }
 
-/// A value whose length is not the one counted is refused: a frame saying
-/// another length than its body's would read as corrupt to every node.
 /// Every released index, read and encoded again, is the file it was.
 #[test]
 fn a_released_index_is_encoded_to_its_own_bytes() {
@@ -675,6 +673,8 @@ fn a_released_index_is_encoded_to_its_own_bytes() {
     }
 }
 
+/// A value whose length is not the one counted is refused: a frame saying
+/// another length than its body's would read as corrupt to every node.
 #[test]
 fn a_value_written_otherwise_than_it_was_counted_is_refused() {
     for lengths in [[3, 900], [900, 3]] {
