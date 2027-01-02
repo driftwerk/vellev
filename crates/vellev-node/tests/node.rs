@@ -14214,7 +14214,9 @@ async fn a_restore_of_a_lost_tenant_whose_caller_went_away_lets_go_of_the_tenant
 
 /// A node over `coordinator` for the tenant "acme" of
 /// [`a_primary_lost_after_shipping`], which is put back from what `backup`
-/// holds of its shipped history.
+/// holds of its shipped history. Not `restoring_node`: that one restores from
+/// a slow store under claims of a third of a second, and these tests hold
+/// nothing in the store.
 fn node_over_a_lost_primary(
     cluster: &Cluster,
     backup: &Arc<dyn Blobs>,
@@ -14238,7 +14240,7 @@ fn node_over_a_lost_primary(
 /// opening, which finds the files lost, is let through the gate; the second,
 /// which opens the tenant as lost, waits there, with the tenant marked as
 /// being put back and the restore yet to begin.
-async fn restore_held_at_the_opening_as_lost(
+async fn restore_held_at_the_opening_as_lost_after_the_first_let_through(
     coordinator: &Unrenewing,
     node: &Node,
 ) -> tokio::task::JoinHandle<Result<ShippedRestored, NodeError>> {
@@ -14266,6 +14268,7 @@ async fn restore_held_at_the_opening_as_lost(
 /// opening ends.
 async fn a_second_restore_is_accepted(coordinator: &Unrenewing, node: &Node, ended: &str) {
     coordinator.acquires_wait.store(false, Ordering::SeqCst);
+    // Where the opening was made to panic; where it was stopped, as it is.
     coordinator.acquires_panic.store(false, Ordering::SeqCst);
     let acme = tenant("acme");
     let second = timely(
@@ -14294,7 +14297,8 @@ async fn a_restore_of_a_lost_tenant_stopped_at_its_lease_call_lets_go_of_the_ten
     let (cluster, backup) = a_primary_lost_after_shipping().await;
     let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
     let node = node_over_a_lost_primary(&cluster, &backup, &coordinator);
-    let restoring = restore_held_at_the_opening_as_lost(&coordinator, &node).await;
+    let restoring =
+        restore_held_at_the_opening_as_lost_after_the_first_let_through(&coordinator, &node).await;
     restoring.abort();
     assert!(restoring.await.unwrap_err().is_cancelled());
     a_second_restore_is_accepted(&coordinator, &node, "the caller went away").await;
@@ -14307,7 +14311,8 @@ async fn a_restore_of_a_lost_tenant_whose_opening_panics_lets_go_of_the_tenant()
     let (cluster, backup) = a_primary_lost_after_shipping().await;
     let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
     let node = node_over_a_lost_primary(&cluster, &backup, &coordinator);
-    let restoring = restore_held_at_the_opening_as_lost(&coordinator, &node).await;
+    let restoring =
+        restore_held_at_the_opening_as_lost_after_the_first_let_through(&coordinator, &node).await;
     coordinator.acquires_panic.store(true, Ordering::SeqCst);
     coordinator.acquire_gate.add_permits(1);
     let ended = timely("the restore", restoring).await;
