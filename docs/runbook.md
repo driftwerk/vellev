@@ -839,6 +839,28 @@ uncovered: the database was restored once more. Nothing is shipped from there.
 Step 1 is for it too: what was shipped past that break may still be there to
 take back.
 
+It reads `lost: the link at position N` or `lost: no commit at position N`
+where a checkpoint was next after a position the run says is shipped, and that
+position is not this database's commit: the database was restored to an
+earlier time and written on from there while a shipper noted what it shipped
+of the lost history (the first: the database has another commit there), or its
+history skipped the position, or its row was forgotten by a node of a release
+before DW-1350, which kept rows only from the commit after what a run
+shipped (the second). Nothing is linked on it. Step 2 is for it: it tells where
+the histories parted from the commit rows, and is refused, as `trimmed`, where
+those rows are forgotten already. A node of an earlier release
+forgets the row at the last commit a run shipped only when a later commit is
+itself older than the restore window (`VELLEV_RESTORE_WINDOW_SECS`, 14 days
+by default) and that commit is still the last shipped: the run is behind by
+more than a whole window. An idle tenant that is caught up keeps its row. Such
+a run, with nothing wrong with it, stalls so at its next checkpoint, and
+nothing clears it but this step, which refuses it as `trimmed` when the rows
+below are gone too: it cannot be started again, so take ordinary backups and
+tell the maintainers. Continuous backup is off by default; while a node of an
+earlier release still runs `forget_history` beside nodes of this one, that
+state can be made. Asking again is answered `ask again` only where a commit
+row appeared at a position a `lost: no commit` stall says has none.
+
 It can also read `the commit at position N names no head of it made on the
 commit before`: a shipper caught by the database restore noted as shipped a
 position of the lost history, and new writes then passed it. The step
@@ -855,9 +877,11 @@ are forgotten below the run's base, and step 2 tells where the histories
 parted from those rows. Rows from the base up are kept, so a shipped commit
 both histories share at or above the base is still found. If the last one
 they share is below the base, step 2 is refused for good once its row is
-gone. A run that has shipped keeps no older row up to the last one it
-shipped, and is then started again only if what it shipped settles it (see
-"If the step is refused").
+gone. A run that has shipped keeps rows from the last commit it shipped up
+(that row too: a release before DW-1350 kept them from the one after), and
+none below, so that a checkpoint is not linked on a link of a history the
+database has left; it is then started again only if what it shipped settles
+it, or the rows below are kept (see "If the step is refused").
 
 1. **First, take back what you want of the history the database lost.**
    `vellev backup restore --shipped-latest`, while the run is still stalled,
@@ -973,10 +997,12 @@ link, break or log is answered so.
 
 **These are permanent:** asking again is answered the same.
 
-- the run is stalled for another reason than `T8:`, `fork:` or `break:`, the
-  `names no head of it` one among them;
-- the link and the commit at a fork name one head (damage), or the run
-  stalled at or below a position it says is shipped;
+- the run is stalled for another reason than `T8:`, `fork:`, `break:` or
+  `lost:`, the `names no head of it` one among them;
+- the link and the commit at a fork, or at a `lost:` position, do not name two
+  heads (damage), or a fork stalled at or below a position the run says is
+  shipped (a `lost:` stall is not refused for that: what is shipped is what
+  is wrong there);
 - no link is shipped, or the link at what is shipped is missing or damaged;
 - the commit rows needed are trimmed and what was shipped does not settle it:
   nothing is said to be shipped, the commit after it is a checkpoint, or that
