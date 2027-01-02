@@ -1693,12 +1693,15 @@ impl Tenant {
     /// release that knows other models may do so later and answer
     /// otherwise. Whatever only using the model would show, such as an
     /// endpoint that refuses the node, is not looked for.
-    fn can_embed(&self, mutations: &[Mutation]) -> Result<()> {
+    ///
+    /// A refusal is given only once [`Self::confirmed`].
+    async fn can_embed(&self, mutations: &[Mutation]) -> Result<()> {
         let makes = |mutation: &Mutation| matches!(mutation, Mutation::CreateCollection(_));
         if !mutations.iter().any(makes) {
             return Ok(());
         }
-        self.work
+        let admitted = self
+            .work
             .writer
             .creates(mutations)
             .iter()
@@ -1709,13 +1712,26 @@ impl Tenant {
                         EmbedError::NoSuchModel(reason) => NodeError::NoSuchModel(reason),
                         other => NodeError::Embed(other),
                     })
-            })
+            });
+        if admitted.is_err() {
+            self.confirmed().await?;
+        }
+        admitted
+    }
+
+    /// Ask the coordinator whether the writer is still the tenant's: a
+    /// refusal for good, worked out from the writer's state before this is
+    /// asked, stands only if it is. One that was overtaken is closed, and
+    /// the tenant is opened afresh.
+    async fn confirmed(&self) -> Result<()> {
+        let current = self.work.writer.confirm_current().await;
+        current.map_err(|error| self.work.failed(error))
     }
 
     /// What `refusal` of room for `batch` comes to. Dead rows that take the
     /// tenant past its share are what the live rows alone do not show: they
     /// are had merged away sooner, and the write is to be tried again.
-    fn refused(&self, batch: &Batch, refusal: Refusal) -> NodeError {
+    async fn refused(&self, batch: &Batch, refusal: Refusal) -> NodeError {
         let alone = match refusal {
             Refusal::Unflushed => {
                 self.unflushed.ask_flush(&self.work);
@@ -1737,9 +1753,10 @@ impl Tenant {
                 if !matches!(refused, NodeError::OverCapacity { .. }) {
                     return refused;
                 }
-                return self.for_good(batch, refused, || {
+                let count = || {
                     self.unflushed.over_capacity.fetch_add(1, Ordering::Relaxed);
-                });
+                };
+                return self.for_good(batch, refused, count).await;
             }
             Refusal::Dead { alone } => alone,
             Refusal::LookUp => unreachable!("asked again with what was looked up"),
@@ -1760,9 +1777,10 @@ impl Tenant {
                 advice: "give the node more memory: rows already deleted or replaced take \
                          the room, and no merge it may build can give them back",
             };
-            return self.for_good(batch, refused, || {
+            let count = || {
                 self.unflushed.never_fits(&self.work, held, capacity);
-            });
+            };
+            return self.for_good(batch, refused, count).await;
         }
         self.work.writer.reclaim_dead();
         self.unflushed.ask_flush(&self.work);
@@ -1793,15 +1811,23 @@ impl Tenant {
     /// meanwhile keeps the refusal, to be answered as it was. One that
     /// cannot be made as things are is told why instead, where it would
     /// otherwise be sent away for want of room. Only what is left is counted.
-    fn for_good(&self, batch: &Batch, refused: NodeError, count: impl FnOnce()) -> NodeError {
+    /// Neither is told until [`Self::confirmed`]: failing that, its failure
+    /// is told.
+    async fn for_good(&self, batch: &Batch, refused: NodeError, count: impl FnOnce()) -> NodeError {
         if self.answered_already(batch) {
             return refused;
         }
         let why = self.work.writer.cannot_be_made(&batch.mutations);
+        // Asked after both are worked out, never before: still current now,
+        // the writer had no successor as they were.
+        let current = self.confirmed().await;
         // Looked at again: a first try of it may have been made between the
         // two looks, and be why it cannot be made now.
         if self.answered_already(batch) {
             return refused;
+        }
+        if let Err(unsure) = current {
+            return unsure;
         }
         match why {
             Some(why) => self.work.told(why),
@@ -1821,7 +1847,7 @@ impl Tenant {
 
     /// Ask for room with `ask`, saying whether `batch` only corrects rows
     /// there are once that is what it turns on.
-    fn asked<T>(
+    async fn asked<T>(
         &self,
         batch: &Batch,
         reckoned: usize,
@@ -1834,7 +1860,10 @@ impl Tenant {
             share.corrects = Some(replaced.is_some_and(|old| reckoned <= old));
             asked = ask(Some(*share));
         }
-        asked.map_err(|refusal| self.refused(batch, refusal))
+        match asked {
+            Ok(admitted) => Ok(admitted),
+            Err(refusal) => Err(self.refused(batch, refusal).await),
+        }
     }
 
     /// Commit a batch as one atomic step, sharing the commit with whoever
@@ -1880,7 +1909,7 @@ impl Tenant {
             self.not_backlogged()?;
             self.limits
                 .admit(&self.work.id, Asked::Write, batch.mutations.len())?;
-            self.can_embed(&batch.mutations)?;
+            self.can_embed(&batch.mutations).await?;
         }
         // A write turned away for want of memory costs its tenant nothing.
         let given_back = |refused| {
@@ -1918,7 +1947,7 @@ impl Tenant {
                     reckoned,
                     limit,
                 };
-                let refused = self.for_good(&batch, refused, || ());
+                let refused = self.for_good(&batch, refused, || ()).await;
                 if !self.answered_already(&batch) {
                     return Err(given_back(refused));
                 }
@@ -1948,10 +1977,12 @@ impl Tenant {
         };
         if weighed {
             if wanted.is_empty() {
-                let admitted = self.asked(&batch, reckoned, &mut share, |share| {
-                    self.unflushed
-                        .admit_within(&self.work, reckoned, share, &mut None)
-                });
+                let admitted = self
+                    .asked(&batch, reckoned, &mut share, |share| {
+                        self.unflushed
+                            .admit_within(&self.work, reckoned, share, &mut None)
+                    })
+                    .await;
                 match admitted {
                     Ok(admitted) => coming = Some(admitted),
                     Err(refused) => taken(refused)?,
@@ -1963,9 +1994,11 @@ impl Tenant {
                         on.push(embedding.clone());
                     }
                 }
-                let admitted = self.asked(&batch, reckoned, &mut share, |share| {
-                    self.unflushed.wait(&self.work, reckoned, on.clone(), share)
-                });
+                let admitted = self
+                    .asked(&batch, reckoned, &mut share, |share| {
+                        self.unflushed.wait(&self.work, reckoned, on.clone(), share)
+                    })
+                    .await;
                 match admitted {
                     Ok(admitted) => waiting = Some(admitted),
                     // Answered meanwhile, it needs no vectors made.
@@ -1983,6 +2016,10 @@ impl Tenant {
                 .map(|(embedding, _)| embedding.dimensions as usize * 4 * 2)
                 .sum();
             if let Err(refused) = permit.add(made, unflushed::adds_rows(&batch)) {
+                // This one is for good, so it is told only once confirmed.
+                if matches!(refused, Refused::TooLarge { .. }) {
+                    self.confirmed().await.map_err(given_back)?;
+                }
                 return Err(given_back(refused.error(&self.work.id)));
             }
         }
@@ -1993,10 +2030,12 @@ impl Tenant {
             if let Some(share) = share.as_mut() {
                 share.corrects = None;
             }
-            let admitted = self.asked(&batch, reckoned, &mut share, |share| {
-                self.unflushed
-                    .admit_within(&self.work, reckoned, share, &mut waiting)
-            });
+            let admitted = self
+                .asked(&batch, reckoned, &mut share, |share| {
+                    self.unflushed
+                        .admit_within(&self.work, reckoned, share, &mut waiting)
+                })
+                .await;
             match admitted {
                 Ok(admitted) => coming = Some(admitted),
                 Err(refused) => taken(refused)?,
