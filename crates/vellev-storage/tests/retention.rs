@@ -1560,6 +1560,7 @@ fn backup_of(n: u64, files: Vec<String>) -> Backup {
         partial: false,
         keys: vec![],
         restore_window: None,
+        request: None,
     }
 }
 
