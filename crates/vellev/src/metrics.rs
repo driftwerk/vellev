@@ -1234,6 +1234,11 @@ impl Collector for Counted {
                 held.full_unclustered as u64,
             ),
             (
+                "segments_index_missing",
+                "Segments with vectors due a clustered index that lack its index file, as after a restore that passed a damaged one over: until it is built, searched by a scan, or by an index held in memory alone. One too large to build under the node's limits stays counted",
+                held.index_missing as u64,
+            ),
+            (
                 "merge_cap_short",
                 "1 while a merge build's share of VELLEV_MERGE_BUILD_BYTES holds too few rows for a merge to reach twice what gets a clustered index, 0 otherwise",
                 u64::from(node.merge_cap_short()),

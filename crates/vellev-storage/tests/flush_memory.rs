@@ -1637,3 +1637,65 @@ async fn a_clean_does_not_hold_the_checkpoints_it_has_walked() {
     // them together to some 13 MB.
     assert!(held < 5 << 20, "a clean held {held} bytes");
 }
+
+/// VEL-84: a repair, which builds the index file a segment lacks, holds at
+/// its peak no more than 30% past what it was reckoned to. Both are printed,
+/// to set the reckoning by.
+#[tokio::test]
+async fn a_repair_holds_at_its_peak_what_it_reckons() {
+    let _alone = ALONE.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let opened = within(WRITTEN_WITHIN, "the writer opened", on_disk(dir.path()));
+    let (cluster, writer) = opened.await;
+    let merging = || vellev_storage::Merging {
+        clustered_above: 1_000,
+        ..vellev_storage::Merging::default()
+    };
+    let writer = writer.merging_with(merging());
+    let mut random = Random(13);
+    let writes = Writes {
+        rows: TRAINED,
+        dimensions: WIDE,
+        first: 0,
+        place: 0,
+        text: Text::Short,
+        rewriting: None,
+        collections: 1,
+    };
+    let written = async {
+        writer.commit(vec![collection(0, WIDE)]).await.unwrap();
+        committed(&writer, &mut random, writes).await;
+        writer.flush().await.unwrap();
+    };
+    within(WRITTEN_WITHIN, "the rows written and flushed", written).await;
+    drop(writer);
+
+    let files = cluster.blobs.list("").await.unwrap();
+    let index = files
+        .iter()
+        .find(|file| file.key.ends_with(".index"))
+        .expect("a clustered index");
+    let mut bytes = cluster.blobs.get(&index.key).await.unwrap().to_vec();
+    *bytes.last_mut().unwrap() ^= 0xff;
+    cluster.blobs.put(&index.key, bytes.into()).await.unwrap();
+
+    let builds = vellev_storage::MergeBuilds::new(1);
+    let writer = cluster
+        .writer()
+        .await
+        .merging_with(merging())
+        .merging_among(builds.clone());
+    assert_eq!(writer.partition().figures().index_missing, 1);
+    count_settled().await;
+    COUNTING.reset_peak();
+    let before = COUNTING.now();
+    let repair = writer.indexes_pass(&|| false);
+    let repaired = within(MERGED_WITHIN, "the repair ended", repair).await;
+    repaired.unwrap().expect("an index file committed");
+    let (peak, reckoned) = (COUNTING.peak() - before, builds.last_planned());
+    println!("a repair reckoned {reckoned} bytes, held {peak} at its peak");
+    assert!(
+        peak as f64 <= reckoned as f64 * 1.3,
+        "a repair reckoned {reckoned} bytes, held {peak} at its peak"
+    );
+}
