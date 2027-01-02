@@ -1159,6 +1159,9 @@ pub(crate) struct Reckoning {
     /// A clustered index's file: whole from when it is encoded, once the
     /// index is built, until the vectors have gone up.
     pub index_file: f64,
+    /// The longest column of a clustered index, were one cluster to hold all
+    /// its rows: held beside the file as it is encoded, and no longer.
+    pub index_column: f64,
     /// What the run's tombstones take, if they are carried on.
     pub tombstones: f64,
     /// Their segment's frame, as [`encoded_bytes`] counts it.
@@ -1184,17 +1187,20 @@ const CODE_EACH_ROW: f64 = 12.0;
 /// What a segment's encoding holds at its crest, for each byte of its frame:
 /// the frame, once, as it is counted first and written where it stays (see
 /// [`crate::format::encode_as`]). An index file holds beside it one column of
-/// the cluster being written: little where clusters are of a size, and where
-/// one holds most of the rows, its codes, less than the file again, which this
-/// does not count.
+/// the cluster being written, which [`index_column_bytes`] counts.
 pub const ENCODED_AT_PEAK: f64 = 1.0;
 
 impl Reckoning {
     /// About how many bytes the merge holds at its peak.
     pub(crate) fn peak(&self) -> usize {
         let built = self.indexed + self.training.max(self.encoded * ENCODED_AT_PEAK);
-        let going_up = self.indexed + self.encoded + self.index_file + self.part;
-        let staged = self.piece.max(self.indexing).max(built).max(going_up);
+        let holding = self.indexed + self.encoded + self.index_file;
+        let staged = self
+            .piece
+            .max(self.indexing)
+            .max(built)
+            .max(holding + self.index_column)
+            .max(holding + self.part);
         (self.rows + self.vectors + self.tombstones + staged) as usize
     }
 
@@ -1218,6 +1224,7 @@ impl Reckoning {
             encoded: self.encoded * by,
             indexed: self.indexed * by,
             index_file: self.index_file * by,
+            index_column: self.index_column * by,
             indexing: self.indexing * by,
             ..self
         }
@@ -1713,6 +1720,12 @@ const FILED_EACH_VALUE: f64 = 5.0;
 fn index_file_bytes(rows: f64, dimensions: usize) -> f64 {
     let width = rotated_width(dimensions);
     rows * (width / 8.0 + FILED_EACH_ROW) + clusters_of(rows) * width * FILED_EACH_VALUE
+}
+
+/// The bytes of the codes of `rows` vectors of `dimensions` in one cluster:
+/// the longest column an index file of them can hold.
+fn index_column_bytes(rows: f64, dimensions: usize) -> f64 {
+    rows * rotated_width(dimensions) / 8.0
 }
 
 /// About how many bytes a segment's vector indexes take in memory: its
@@ -2731,14 +2744,19 @@ fn repair_peak(
             .map(|&(rows, dimensions)| index_file_bytes(rows as f64, dimensions))
             .sum()
     };
+    // Its file is encoded as a merge's is, beside what was built.
+    let column = built
+        .iter()
+        .chain(held)
+        .map(|&(rows, dimensions)| index_column_bytes(rows as f64, dimensions))
+        .fold(0.0, f64::max);
     let (built, held) = (files(built), files(held));
     // A file named is read first: its bytes, and what they decode to.
     let read = match listed {
         true => 2.0 * (built + held),
         false => 0.0,
     };
-    // Its file is encoded as a merge's is, beside what was built.
-    let encoding = (built + held) * ENCODED_AT_PEAK;
+    let encoding = (built + held) * ENCODED_AT_PEAK + column;
     (read + built + training.max(encoding)) as usize
 }
 
@@ -4273,6 +4291,9 @@ impl State {
             let clustered = rows > clustered_above as f64;
             if clustered {
                 reckoning.index_file += index_file_bytes(rows, dimensions);
+                reckoning.index_column = reckoning
+                    .index_column
+                    .max(index_column_bytes(rows, dimensions));
             }
             reckoning.training = reckoning.training.max(match clustered {
                 true => training_bytes(rows, dimensions),
@@ -4389,6 +4410,9 @@ impl State {
             besides += coded_bytes(rows, dimensions);
             if rows > clustered_above as f64 {
                 reckoning.index_file += index_file_bytes(rows, dimensions);
+                reckoning.index_column = reckoning
+                    .index_column
+                    .max(index_column_bytes(rows, dimensions));
             }
             // Clustered as `clustered` says a merged segment's vectors are,
             // and one collection's at a time, as `indexed_stopping` builds.
