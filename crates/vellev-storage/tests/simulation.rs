@@ -210,11 +210,20 @@ enum Canary {
     /// and whatever it saw the run shipped to, as the run under way's: a
     /// stale run's writes are not fenced (DW-668, S5).
     StaleRunWrites,
-    /// The coordinator gives a run the commits after what it saw, whatever
-    /// the run has shipped since or whatever its base: a stale run's read
-    /// is not fenced, and what has been forgotten since is not seen to be
-    /// (DW-668).
-    StaleRunReads,
+    /// A node of the earlier release, in a rolling upgrade beside nodes of
+    /// this one (DW-1350). Its `forget_history` kept rows only from the
+    /// commit after what a run had shipped, so the row of the last commit
+    /// shipped was forgotten too; and its shipper did not ask whether the
+    /// database has the commit it links a checkpoint on, so the answer to
+    /// that read (any read of one row whose row is hidden) is the head the
+    /// database recorded there, as the run expects. The fence on a stale run's
+    /// read is on.
+    EarlierReleaseFloor,
+    /// [`Canary::EarlierReleaseFloor`], and the coordinator gives a run the
+    /// commits after what it saw, whatever the run has shipped since or
+    /// whatever its base: a stale run's read is not fenced, and what has
+    /// been forgotten since is not seen to be (DW-668).
+    EarlierReleaseFloorUnfencedReads,
 }
 
 #[derive(Debug, Default)]
@@ -1325,9 +1334,33 @@ struct SimCoordinator {
     /// With [`Canary::CapIgnored`], the clean the coordinator holds as
     /// recorded above the shipping cap, which the wrapped one refused.
     above_cap: Mutex<Option<Cleaned>>,
+    /// With [`Canary::EarlierReleaseFloor`], the position below which the
+    /// earlier release's `forget_history` has forgotten rows, which reads
+    /// no longer give.
+    forgotten_below: Mutex<Option<LogPosition>>,
 }
 
 impl SimCoordinator {
+    /// Whether a node of the earlier release is modelled.
+    fn earlier_release(&self) -> bool {
+        matches!(
+            self.canary,
+            Some(Canary::EarlierReleaseFloor | Canary::EarlierReleaseFloorUnfencedReads)
+        )
+    }
+
+    /// The rows a read gives of a node of the earlier release: none of
+    /// those it forgot.
+    fn visible(
+        &self,
+        mut rows: Vec<vellev_storage::coordinator::RestorePoint>,
+    ) -> Vec<vellev_storage::coordinator::RestorePoint> {
+        if let Some(below) = *self.forgotten_below.lock().unwrap() {
+            rows.retain(|row| row.position >= below);
+        }
+        rows
+    }
+
     /// The record of what cleans deleted below, as held: the wrapped
     /// coordinator's, or, with the canary, a clean held above the cap
     /// when that is higher.
@@ -1665,6 +1698,23 @@ impl Coordinator for SimCoordinator {
             .clean
             .commits_after(key, incarnation, after, limit)
             .await?;
+        if self.earlier_release() {
+            rows = self.visible(rows);
+            // The shipper of the earlier release made no read of the row at
+            // what the run shipped: the head the database recorded there is
+            // what it took, which is the one the run expects.
+            let wanted = LogPosition(after.0 + 1);
+            if limit == 1 && rows.first().is_none_or(|row| row.position != wanted) {
+                let heads = self.heads.lock().unwrap();
+                if let Some(head) = heads.iter().rev().find(|head| head.position == wanted) {
+                    rows = vec![vellev_storage::coordinator::RestorePoint {
+                        position: head.position,
+                        head: head.key.clone(),
+                        at: head.at,
+                    }];
+                }
+            }
+        }
         if self.canary == Some(Canary::ShiftsCommitTimes) {
             for row in &mut rows {
                 row.at += chrono::Duration::microseconds(1);
@@ -1682,16 +1732,20 @@ impl Coordinator for SimCoordinator {
     ) -> Result<Vec<vellev_storage::coordinator::RestorePoint>, CoordinatorError> {
         let mut rows = match self.canary {
             // Unfenced, a stale run is given the rows after what it saw.
-            Some(Canary::StaleRunReads) => {
+            Some(Canary::EarlierReleaseFloorUnfencedReads) => {
                 let after = seen.unwrap_or(LogPosition(base.0.saturating_sub(1)));
-                self.clean
+                let rows = self
+                    .clean
                     .commits_after(key, incarnation, after, limit)
-                    .await?
+                    .await?;
+                self.visible(rows)
             }
             _ => {
-                self.clean
+                let rows = self
+                    .clean
                     .commits_to_ship(key, incarnation, base, seen, limit)
-                    .await?
+                    .await?;
+                self.visible(rows)
             }
         };
         if self.canary == Some(Canary::ShiftsCommitTimes) {
@@ -2724,6 +2778,7 @@ impl World {
             records: Mutex::default(),
             answering: Mutex::default(),
             above_cap: Mutex::default(),
+            forgotten_below: Mutex::default(),
         });
         let blobs = Arc::new(SimBlobs {
             clean: cluster.blobs.clone(),
@@ -4236,12 +4291,41 @@ impl World {
                 self.listed().await?;
                 // Shipping keeps its rows from its floor up (#81): only
                 // those out of reach below it are forgotten.
-                let shipping = self.coordinator.clean.shipping(key).await;
-                let floor = shipping.ok().and_then(|shipping| {
+                let shipping = self.coordinator.clean.shipping(key).await.ok();
+                let floor = shipping.as_ref().and_then(|shipping| {
                     // From what was shipped, its row kept (DW-1350).
-                    let base = shipping.base.map(|base| base.position);
+                    let base = shipping.base.as_ref().map(|base| base.position);
                     shipping.shipped.or(base).or(shipping.hold_from)
                 });
+                if self.coordinator.earlier_release() {
+                    // A node of the earlier release forgets from the commit
+                    // after what was shipped, its row too.
+                    let earlier = shipping.as_ref().and_then(|shipping| {
+                        let base = shipping.base.as_ref().map(|base| base.position);
+                        let shipped = shipping.shipped.map(|at| LogPosition(at.0 + 1));
+                        shipped.or(base).or(shipping.hold_from)
+                    });
+                    let kept_from = earlier.map_or(usize::MAX, |floor| {
+                        self.heads
+                            .partition_point(|recorded| recorded.head.position < floor)
+                    });
+                    let hidden = self.in_reach().min(kept_from);
+                    // From the first row left in reach; past the last one
+                    // recorded if none is (which `in_reach` does not give
+                    // while there are heads), never over a row made after,
+                    // which a real node forgets only when it next does.
+                    let below = match self.heads.get(hidden) {
+                        Some(recorded) => Some(recorded.head.position),
+                        None => self
+                            .heads
+                            .last()
+                            .map(|recorded| LogPosition(recorded.head.position.0 + 1)),
+                    };
+                    if let Some(below) = below {
+                        let mut forgotten_below = self.coordinator.forgotten_below.lock().unwrap();
+                        *forgotten_below = Some(below).max(*forgotten_below);
+                    }
+                }
                 let kept_from = floor.map_or(usize::MAX, |floor| {
                     self.heads
                         .partition_point(|recorded| recorded.head.position < floor)
@@ -5392,7 +5476,9 @@ fn a_stale_batch_held_while_its_run_is_re_based_is_fenced_at_its_note_and_its_st
 }
 
 /// DW-668: the history the Nightly found (kept in
-/// `simulation.proptest-regressions` too). A stale node that shipped 4
+/// `simulation.proptest-regressions` too), now as a node of the earlier
+/// release leaves it (DW-1350: a node of this release keeps the row of 5,
+/// and the stale read is given it first). A stale node that shipped 4
 /// and 5 as it last saw the run, at 3, ships again from 3 after they are
 /// forgotten: its read, unfenced, gives it the checkpoint at 6 alone, and
 /// it links it on 3, not on 5, the commit just before it.
@@ -5476,7 +5562,10 @@ fn the_history_that_found_a_stale_read_over_forgotten_rows_catches_it_unfenced()
         ],
     );
     run_on(history.clone(), None).unwrap();
-    let caught = run_on(history, Some(Canary::StaleRunReads)).unwrap_err();
+    // A node of the earlier release, with the stale run's read fenced: the
+    // fence alone is enough.
+    run_on(history.clone(), Some(Canary::EarlierReleaseFloor)).unwrap();
+    let caught = run_on(history, Some(Canary::EarlierReleaseFloorUnfencedReads)).unwrap_err();
     assert!(
         caught.contains("the link at LogPosition(6) is made on LogPosition(3)"),
         "{caught}"
@@ -8011,7 +8100,11 @@ fn the_nightly_histories_of_a_stale_link_ship_as_committed_and_catch_it_unfenced
         ),
     ] {
         run_on(history.clone(), None).unwrap_or_else(|v| panic!("{name}: {v}"));
-        let found = run_on(history, Some(Canary::StaleRunReads)).unwrap_err();
+        // A node of the earlier release, with the stale run's read fenced:
+        // the fence alone is enough.
+        run_on(history.clone(), Some(Canary::EarlierReleaseFloor))
+            .unwrap_or_else(|v| panic!("{name}: {v}"));
+        let found = run_on(history, Some(Canary::EarlierReleaseFloorUnfencedReads)).unwrap_err();
         assert!(found.contains(caught), "{name}: {found}");
     }
 }
