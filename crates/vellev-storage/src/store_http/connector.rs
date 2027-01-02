@@ -220,7 +220,8 @@ impl HttpService for Routed {
                 .store(response.status().as_u16(), Ordering::SeqCst);
         }
         Ok(response.map(|body| {
-            let permit = Some(permit).filter(|_| !body.is_end_stream());
+            // Given back here where there is no body to come.
+            let permit = (!body.is_end_stream()).then_some(permit);
             let ends = Box::pin(tokio::time::sleep_until(ends));
             HttpResponseBody::new(Timed {
                 body,

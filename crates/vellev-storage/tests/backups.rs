@@ -570,8 +570,10 @@ async fn the_records_a_prune_forgets_are_deleted_one_at_a_time() {
     let owner = owner(&cluster).await;
     store.alone.lock().unwrap().clear();
     store.batches.lock().unwrap().clear();
-    let pruned = backups.prune(&cleaned(), &owner, Duration::ZERO, &Claimed(true));
-    assert_eq!(pruned.await.unwrap(), 1);
+    let pruned = backups
+        .prune(&cleaned(), &owner, Duration::ZERO, &Claimed(true))
+        .await;
+    assert_eq!(pruned.unwrap(), 1);
     let records = records(&owner);
     let alone = store.alone.lock().unwrap().clone();
     assert!(

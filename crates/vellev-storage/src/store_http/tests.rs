@@ -733,8 +733,8 @@ async fn a_right_lost_between_two_tries_stops_the_second() {
         let (reads, other) = (side(3, 1), side(3, 1));
         let blobs = store(&host, &reads, &other, false).deleting_in_bulk();
         let right = Once(AtomicUsize::new(0));
-        let keys = keys(count);
-        let deleted = blobs.delete_many(&keys, &tenant(), Some(&right));
+        let (keys, tenant) = (keys(count), tenant());
+        let deleted = blobs.delete_many(&keys, &tenant, Some(&right));
         let deleted = tokio::time::timeout(Duration::from_secs(60), deleted);
         assert!(deleted.await.unwrap().is_err());
         assert_eq!(stand.asked().len(), 1, "the retry was not sent");
