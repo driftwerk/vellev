@@ -2731,6 +2731,13 @@ impl State {
         self.head = head;
     }
 
+    /// Take what a restore keeps of a state that was not replayed.
+    pub(crate) fn carry(&mut self, checkpoint: Option<String>, catalog: Catalog, answers: Answers) {
+        self.checkpoint = checkpoint;
+        self.catalog = catalog;
+        self.answers = answers;
+    }
+
     pub(crate) fn set_epoch(&mut self, epoch: Epoch) {
         self.epoch = epoch;
     }

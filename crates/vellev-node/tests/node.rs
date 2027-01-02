@@ -19,8 +19,8 @@ use vellev_core::{
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{
     BackupStage, ClaimClock, Freshness, Marked, Node, NodeError, OpeningHeld, Reader,
-    RequestBounds, Served, Settings, ShippedPoint, Tenant, LET_GO_FLUSH_WITHIN, LOOKED_OVER_EVERY,
-    RELEASES_AT_ONCE, RELEASE_WITHIN, REMEMBERED, WORST_BACKUPS,
+    RequestBounds, Served, Settings, ShippedPoint, Tenant, WithoutOpening, LET_GO_FLUSH_WITHIN,
+    LOOKED_OVER_EVERY, RELEASES_AT_ONCE, RELEASE_WITHIN, REMEMBERED, WORST_BACKUPS,
 };
 use vellev_storage::backups::{Backup, Backups, DELETED_AT_ONCE};
 use vellev_storage::blobs::{Blobs, CachedBlobs, Listed, ObjectBlobs};
@@ -29,7 +29,7 @@ use vellev_storage::coordinator::{
     KeyHash, Lease, LogPosition, ManualClock, MemoryCoordinator, PartitionKey, Point, RestorePoint,
     Restored, TenantKey, Versions, MAX_BACKUP_HOLD,
 };
-use vellev_storage::format::{decode_head, Head};
+use vellev_storage::format::{decode_head, Head, Manifest};
 use vellev_storage::{
     Batch, Mutation, Outcome, Receipt, Refused, State, StorageError, Transfers, Writer,
 };
@@ -82,9 +82,10 @@ struct Store {
     /// Set for every read to fail as one does whose work off the async
     /// threads panicked.
     reads_panicked: AtomicBool,
-    /// Set for every read of a log file to panic, as a replay does that
-    /// cannot get through one.
-    logs_panic: AtomicBool,
+    /// Set for every read of a log file to fail as one does whose work off
+    /// the async threads panicked, as a replay does that cannot get through
+    /// one.
+    logs_panicked: AtomicBool,
     /// Set for the next read to fail, and no other.
     failing_once: AtomicBool,
     /// How long each read takes, when reads are to be slow.
@@ -256,10 +257,6 @@ impl Blobs for Store {
             tokio::time::sleep(delay).await;
         }
         panics_for(&self.panicking_reads, key);
-        assert!(
-            !(key.ends_with(".log") && self.logs_panic.load(Ordering::SeqCst)),
-            "{key} panics, as a test asks"
-        );
         let under = *self.slow_under.lock().unwrap();
         if let Some((prefix, delay)) = under {
             if key.starts_with(prefix) {
@@ -270,7 +267,8 @@ impl Blobs for Store {
             self.segments_waited_for.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
         }
-        if self.reads_panicked.load(Ordering::SeqCst) {
+        let log = key.ends_with(".log") && self.logs_panicked.load(Ordering::SeqCst);
+        if log || self.reads_panicked.load(Ordering::SeqCst) {
             return Err(StorageError::Panicked(format!("{key} panicked")));
         }
         let once = self.failing_once.swap(false, Ordering::SeqCst);
@@ -356,7 +354,7 @@ impl Cluster {
                 panicking_flushes: std::sync::Mutex::default(),
                 panicking_reads: std::sync::Mutex::default(),
                 reads_panicked: AtomicBool::new(false),
-                logs_panic: AtomicBool::new(false),
+                logs_panicked: AtomicBool::new(false),
                 segments_written: AtomicUsize::new(0),
                 logs_written: AtomicUsize::new(0),
                 failing_once_landed: AtomicBool::new(false),
@@ -6219,7 +6217,7 @@ async fn committed_at(cluster: &Cluster) -> LogPosition {
 
 /// Restore `name` from elsewhere without opening it, as `by` says, to the
 /// backup `kept` or to what was shipped up to `at`, accepting `accepting`
-/// set aside: what was.
+/// set aside: the commit that restored it, and what came of it.
 async fn restored_without_opening(
     node: &Node,
     name: &TenantId,
@@ -6228,60 +6226,120 @@ async fn restored_without_opening(
     at: LogPosition,
     request: RequestId,
     accepting: Option<(LogPosition, LogPosition)>,
-) -> Result<Option<(LogPosition, LogPosition)>, NodeError> {
+) -> Result<(LogPosition, Option<WithoutOpening>), NodeError> {
     match by {
         RestoreBy::Point => unreachable!("restored from elsewhere only"),
         RestoreBy::Backup => node
             .restore_backup_without_opening(name, kept.id, request, accepting)
             .await
-            .map(|(_, set_aside)| set_aside),
+            .map(|(restored, without)| (restored.position, without)),
         RestoreBy::Shipped => node
             .restore_shipped_without_opening(name, ShippedPoint::Position(at), request, accepting)
             .await
-            .map(|restored| restored.set_aside),
+            .map(|restored| (restored.restored.position, restored.without_opening)),
     }
 }
 
-#[tokio::test]
-async fn a_tenant_whose_replay_panics_is_restored_from_elsewhere_once_what_is_set_aside_is_named() {
-    for by in [RestoreBy::Backup, RestoreBy::Shipped] {
+/// The checkpoint "acme" is committed to, whose head is one.
+async fn committed_checkpoint(cluster: &Cluster) -> Manifest {
+    let committed = cluster.coordinator.committed(&key("acme")).await;
+    let head = committed.unwrap().unwrap().manifest.unwrap().0;
+    let bytes = cluster.store.get(&head).await.unwrap();
+    match decode_head(&head, &bytes).unwrap() {
+        Head::Manifest(manifest) => manifest,
+        Head::Log(_) => panic!("{head} is no checkpoint"),
+    }
+}
+
+/// "acme" backed up, shipped, and written to since, its node shut down.
+struct Since {
+    cluster: Cluster,
+    backup: Arc<dyn Blobs>,
+    kept: Backup,
+    /// The position shipped.
+    at: LogPosition,
+    /// The request that made the collection "more", since.
+    request: RequestId,
+}
+
+impl Since {
+    async fn new() -> Self {
         let (cluster, first, backup) = shipping_cluster();
         let acme = tenant("acme");
         created_with_notes(&first, &acme).await;
         written(&first, &acme, vec![note(1, "fox", None)])
             .await
             .unwrap();
+        // A checkpoint, which the restore's is to follow.
+        first.tenant(&acme).await.unwrap().flush().await.unwrap();
         let kept = first.back_up(&acme).await.unwrap();
         shipped_through(&cluster, &first, &backup, &acme).await;
         let at = committed_at(&cluster).await;
-        for n in [2, 3] {
-            written(&first, &acme, vec![note(n, "hen", None)])
-                .await
-                .unwrap();
-        }
+        let request = RequestId::generate();
+        let opened = first.tenant(&acme).await.unwrap();
+        opened.write(more(request)).await.unwrap();
+        written(&first, &acme, vec![note(2, "hen", None)])
+            .await
+            .unwrap();
         timely("the first node's shutdown", first.shutdown()).await;
-        let from = match by {
-            RestoreBy::Backup => kept.partitions[0].position,
-            RestoreBy::Point | RestoreBy::Shipped => at,
-        };
-        let aside = (LogPosition(from.0 + 1), committed_at(&cluster).await);
-        cluster.store.logs_panic.store(true, Ordering::SeqCst);
-        let node = cluster.node_from(Settings {
-            backups: Some(backup),
+        Self {
+            cluster,
+            backup,
+            kept,
+            at,
+            request,
+        }
+    }
+
+    fn node(&self) -> Node {
+        self.cluster.node_from(Settings {
+            backups: Some(self.backup.clone()),
             backups_scheduled: false,
-            ..cluster.settings()
-        });
-        let opened = {
-            let (node, acme) = (node.clone(), acme.clone());
-            tokio::spawn(async move { node.tenant(&acme).await.map(drop) }).await
+            ..self.cluster.settings()
+        })
+    }
+
+    /// The first position a restore `by` sets aside, and the last.
+    async fn aside(&self, by: RestoreBy) -> (LogPosition, LogPosition) {
+        let from = match by {
+            RestoreBy::Backup => self.kept.partitions[0].position,
+            RestoreBy::Point | RestoreBy::Shipped => self.at,
         };
-        assert!(!matches!(opened, Ok(Ok(()))), "{by:?}: it opens");
+        (LogPosition(from.0 + 1), committed_at(&self.cluster).await)
+    }
+}
+
+/// A batch that makes the collection "more", as `request` asks.
+fn more(request: RequestId) -> Batch {
+    let Mutation::CreateCollection(mut collection) = schema(EmbeddingProvider::None) else {
+        unreachable!("a schema makes a collection");
+    };
+    collection.name = CollectionName::new("more").unwrap();
+    Batch {
+        request: Some(request),
+        mutations: vec![Mutation::CreateCollection(collection)],
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_whose_replay_panics_is_restored_from_elsewhere_once_what_is_set_aside_is_named() {
+    for by in [RestoreBy::Backup, RestoreBy::Shipped] {
+        let since = Since::new().await;
+        let (cluster, acme) = (&since.cluster, tenant("acme"));
+        let aside = since.aside(by).await;
+        cluster.store.logs_panicked.store(true, Ordering::SeqCst);
+        let node = since.node();
+        let opened = node.tenant(&acme).await;
+        assert!(opened.is_err(), "{by:?}: it opens");
 
         let request = RequestId::generate();
         let short = (aside.0, LogPosition(aside.1 .0 - 1));
-        for accepting in [None, Some(short)] {
-            let refused =
-                restored_without_opening(&node, &acme, by, &kept, at, request, accepting).await;
+        let long = (aside.0, LogPosition(aside.1 .0 + 1));
+        let restore = |accepting| {
+            restored_without_opening(&node, &acme, by, &since.kept, since.at, request, accepting)
+        };
+        for accepting in [None, Some(short), Some(long)] {
+            let refused = restore(accepting).await;
             assert!(
                 matches!(
                     refused,
@@ -6291,19 +6349,124 @@ async fn a_tenant_whose_replay_panics_is_restored_from_elsewhere_once_what_is_se
             );
         }
         assert_eq!(
-            committed_at(&cluster).await,
+            committed_at(cluster).await,
             aside.1,
             "{by:?}: refused, yet committed"
         );
 
-        let set_aside =
-            restored_without_opening(&node, &acme, by, &kept, at, request, Some(aside)).await;
+        let (_, without) = restore(Some(aside)).await.unwrap();
 
-        assert_eq!(set_aside.unwrap(), Some(aside), "{by:?}");
+        let without = without.unwrap();
+        assert_eq!(without.set_aside, Some(aside), "{by:?}");
+        assert!(without.unread > 0, "{by:?}");
+        // No id a commit it could not read made is given again.
+        let manifest = committed_checkpoint(cluster).await;
+        assert!(manifest.next_collection_id > 1 << 20, "{by:?}");
         // The logs still panic: what was restored replays none of them.
         let opened = timely("the open after", node.tenant(&acme)).await.unwrap();
         assert!(opened.read(|state| state.get(&notes(), id(1)).is_some()));
         assert!(opened.read(|state| state.get(&notes(), id(2)).is_none()));
+    }
+}
+
+#[tokio::test]
+async fn a_restore_without_opening_keeps_ids_answers_and_the_chain_and_can_be_asked_again() {
+    for by in [RestoreBy::Backup, RestoreBy::Shipped] {
+        let since = Since::new().await;
+        let (cluster, acme) = (&since.cluster, tenant("acme"));
+        let aside = since.aside(by).await;
+        let node = since.node();
+        let request = RequestId::generate();
+        let restore = |accepting| {
+            restored_without_opening(&node, &acme, by, &since.kept, since.at, request, accepting)
+        };
+
+        let (position, without) = restore(Some(aside)).await.unwrap();
+
+        assert_eq!(without.unwrap().unread, 0, "{by:?}");
+        assert!(position > aside.1);
+        let manifest = committed_checkpoint(cluster).await;
+        // "notes" and "more" were made: neither id is given again.
+        assert_eq!(manifest.next_collection_id, 2, "{by:?}");
+        assert!(
+            manifest
+                .answered
+                .iter()
+                .any(|(_, answered)| answered.request == since.request),
+            "{by:?}"
+        );
+        let prev = manifest.prev.expect("the checkpoint before");
+        assert!(prev.contains("/manifest/"), "{by:?}: {prev}");
+        // Asked again, it is answered as it was and not made twice.
+        let again = restore(Some(aside)).await.unwrap();
+        assert_eq!(again, (position, None), "{by:?}");
+        // The same request accepting something else asks another restore.
+        let other = restore(None).await;
+        assert!(
+            matches!(other, Err(NodeError::Reused { .. })),
+            "{by:?}: {other:?}"
+        );
+        // A write answered before the restore is not made again by it.
+        let opened = node.tenant(&acme).await.unwrap();
+        opened.write(more(since.request)).await.unwrap();
+        let name = CollectionName::new("more").unwrap();
+        assert!(opened.read(|state| state.collection(&name).is_none()));
+    }
+}
+
+#[tokio::test]
+async fn shipping_goes_on_past_a_restore_without_opening_and_can_bring_back_what_it_set_aside() {
+    let since = Since::new().await;
+    let (cluster, acme) = (&since.cluster, tenant("acme"));
+    let aside = since.aside(RestoreBy::Backup).await;
+    let node = since.node();
+    restored_without_opening(
+        &node,
+        &acme,
+        RestoreBy::Backup,
+        &since.kept,
+        since.at,
+        RequestId::generate(),
+        Some(aside),
+    )
+    .await
+    .unwrap();
+
+    shipped_through(cluster, &node, &since.backup, &acme).await;
+    let forward = ShippedPoint::Position(aside.1);
+    let restored = node
+        .restore_shipped(&acme, forward, RequestId::generate())
+        .await;
+
+    restored.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    assert!(opened.read(|state| state.get(&notes(), id(2)).is_some()));
+}
+
+#[tokio::test]
+async fn a_restore_without_opening_refused_leaves_the_tenant_this_node_serves_as_it_was() {
+    for by in [RestoreBy::Backup, RestoreBy::Shipped] {
+        let since = Since::new().await;
+        let acme = tenant("acme");
+        let node = since.node();
+        let opened = node.tenant(&acme).await.unwrap();
+
+        let refused = restored_without_opening(
+            &node,
+            &acme,
+            by,
+            &since.kept,
+            since.at,
+            RequestId::generate(),
+            None,
+        )
+        .await;
+
+        assert!(
+            matches!(refused, Err(NodeError::SetAsideUnnamed { .. })),
+            "{by:?}: {refused:?}"
+        );
+        opened.write(vec![note(3, "owl", None)]).await.unwrap();
     }
 }
 

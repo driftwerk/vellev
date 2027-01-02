@@ -106,11 +106,11 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use vellev_core::{CollectionName, RequestId, TenantId};
-use vellev_storage::backups::{Backup, Backups, Choices, Held, Owner, Retention};
+use vellev_storage::backups::{Backup, Backups, Choices, Held, Owner, Retention, Taken};
 use vellev_storage::blobs::{unanswered, Blobs, Created, Listed};
 use vellev_storage::coordinator::{
-    Adoption, BackupAges, Coordinator, CoordinatorError, Identity, Lease, LogPosition, ManifestRef,
-    PartitionKey, Restored, MAX_BACKUP_HOLD,
+    Adoption, BackupAges, Coordinator, CoordinatorError, Identity, Incarnation, Lease, LogPosition,
+    ManifestRef, PartitionKey, Restored, MAX_BACKUP_HOLD,
 };
 use vellev_storage::link::Timeline;
 use vellev_storage::restore_shipped::assemble;
@@ -412,15 +412,15 @@ impl Node {
     /// As [`Self::restore_backup`], without opening the tenant first, for
     /// one whose log cannot be replayed. Everything committed after the
     /// backup is set aside: refused, [`NodeError::SetAsideUnnamed`], until
-    /// `accepting` covers it. Also says what was, unless the request was
-    /// answered from its record.
+    /// `accepting` covers it. Also says what came of that, unless the
+    /// request was answered from its record.
     pub async fn restore_backup_without_opening(
         &self,
         tenant: &TenantId,
         id: Uuid,
         request: RequestId,
         accepting: Option<(LogPosition, LogPosition)>,
-    ) -> Result<(Restored, Option<(LogPosition, LogPosition)>)> {
+    ) -> Result<(Restored, Option<WithoutOpening>)> {
         let replay = Replay::Skipped { accepting };
         Box::pin(self.restore_backup_boxed(tenant, id, request, replay)).await
     }
@@ -431,7 +431,7 @@ impl Node {
         id: Uuid,
         request: RequestId,
         replay: Replay,
-    ) -> Result<(Restored, SetAside)> {
+    ) -> Result<(Restored, Option<WithoutOpening>)> {
         let backups = self.0.backups()?;
         let asking = Asking::of(request, Target::Backup(id)).replaying(replay);
         let known = self.0.known(tenant).await?;
@@ -450,6 +450,10 @@ impl Node {
         if let Some(recorded) = asking.recorded(coordinator, tenant).await? {
             self.rebase_after(tenant, &recorded, true).await;
             return Ok((recorded, None));
+        }
+        // Before a copy that serves is let go of, for a request refused.
+        if let Some(held) = self.held_open(tenant) {
+            held.set_aside(taken(&backup)?.position, replay)?;
         }
         // Boxed: built in place it takes most of a 2 MiB stack in a debug build.
         Box::pin(self.restored(backups, backup, Asked::ItsOwn, asking, replay)).await
@@ -513,8 +517,17 @@ impl Node {
                 restored: recorded,
                 newest_shipped: None,
                 lost: None,
-                set_aside: None,
+                without_opening: None,
             });
+        }
+        // Before a copy that serves is let go of, for a request refused.
+        if matches!(replay, Replay::Skipped { .. }) {
+            if let Some(held) = self.held_open(tenant) {
+                let incarnation = held.work.writer.partition().incarnation();
+                let timeline = timeline(&owner, incarnation);
+                let assembled = assemble(&store, &timeline, point).await.map_err(claimed)?;
+                held.set_aside(assembled.position, replay)?;
+            }
         }
         let newest = Arc::new(std::sync::Mutex::new(Told::default()));
         let (restored, lost) = self
@@ -549,13 +562,13 @@ impl Node {
         let Told {
             newest_shipped,
             lost,
-            set_aside,
+            without_opening,
         } = *newest.lock().expect("newest lock");
         Ok(ShippedRestored {
             restored,
             newest_shipped,
             lost,
-            set_aside,
+            without_opening,
         })
     }
 
@@ -593,13 +606,7 @@ impl Node {
     ) -> Result<Restored> {
         let tenant = &owner.tenant;
         let incarnation = opened.work.writer.partition().incarnation();
-        let timeline = Timeline {
-            tenant: tenant.clone(),
-            lineage: owner.lineage,
-            cluster: owner.cluster,
-            incarnation,
-            partition: vellev_core::Partition::DEFAULT,
-        };
+        let timeline = timeline(owner, incarnation);
         let told = |error: StorageError| match claimed(error) {
             NodeError::Storage(error) => opened.work.told(error),
             lost => lost,
@@ -645,7 +652,7 @@ impl Node {
         *newest.lock().expect("newest lock") = Told {
             newest_shipped: Some(assembled.newest_shipped),
             lost,
-            set_aside,
+            without_opening: without_opening(opened, replay, set_aside),
         };
         let restored = Restored {
             restore,
@@ -735,7 +742,7 @@ impl Node {
         asked: Asked,
         asking: Asking,
         replay: Replay,
-    ) -> Result<(Restored, SetAside)> {
+    ) -> Result<(Restored, Option<WithoutOpening>)> {
         let tenant = backup.tenant.clone();
         let newest = Arc::new(std::sync::Mutex::new(Told::default()));
         let told = newest.clone();
@@ -767,8 +774,8 @@ impl Node {
         if lost {
             self.rebase_after(&tenant, &restored, false).await;
         }
-        let set_aside = newest.lock().expect("newest lock").set_aside;
-        Ok((restored, set_aside))
+        let without_opening = newest.lock().expect("newest lock").without_opening;
+        Ok((restored, without_opening))
     }
 
     /// The restore of [`Self::restored`] into `opened`, under `claim`,
@@ -799,14 +806,7 @@ impl Node {
     ) -> Result<Restored> {
         let (tenant, id) = (&backup.tenant, backup.id);
         claim.during(self.0.still_asked(backup, asked)).await?;
-        let taken = backup
-            .partitions
-            .iter()
-            .find(|taken| taken.key(tenant) == key(tenant))
-            .ok_or_else(|| StorageError::Corrupt {
-                key: id.to_string(),
-                reason: format!("backup {id} holds nothing of tenant {tenant}"),
-            })?;
+        let taken = taken(backup)?;
         let set_aside = opened.set_aside(taken.position, replay)?;
         let head = taken.head.clone().map(ManifestRef);
         let restore = asking.to(taken.position, backup.taken_at);
@@ -837,7 +837,8 @@ impl Node {
         }
         claim.still()?;
         let position = prepared.commit().await.map_err(told)?;
-        newest.lock().expect("newest lock").set_aside = set_aside;
+        newest.lock().expect("newest lock").without_opening =
+            without_opening(opened, replay, set_aside);
         if let Some((first, last)) = set_aside {
             tracing::warn!(%tenant, first = first.0, last = last.0, "a restore set aside what was committed");
         }
@@ -3051,7 +3052,50 @@ mod tests {
 struct Told {
     newest_shipped: Option<LogPosition>,
     lost: Option<(LogPosition, LogPosition)>,
-    set_aside: SetAside,
+    without_opening: Option<WithoutOpening>,
+}
+
+/// What came of restoring a tenant without opening it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WithoutOpening {
+    /// The positions it set aside, first to last, if any.
+    pub set_aside: Option<(LogPosition, LogPosition)>,
+    /// How many commits could not be read. The collection ids and answered
+    /// requests they recorded were not kept.
+    pub unread: usize,
+}
+
+/// What to tell of a restore of `opened` that skipped the replay, if
+/// `replay` says it did.
+fn without_opening(opened: &Tenant, replay: Replay, set_aside: SetAside) -> Option<WithoutOpening> {
+    matches!(replay, Replay::Skipped { .. }).then(|| WithoutOpening {
+        set_aside,
+        unread: opened.work.writer.unread(),
+    })
+}
+
+/// What `backup` holds of its tenant.
+fn taken(backup: &Backup) -> Result<&Taken> {
+    let (tenant, id) = (&backup.tenant, backup.id);
+    let taken = backup
+        .partitions
+        .iter()
+        .find(|taken| taken.key(tenant) == key(tenant));
+    Ok(taken.ok_or_else(|| StorageError::Corrupt {
+        key: id.to_string(),
+        reason: format!("backup {id} holds nothing of tenant {tenant}"),
+    })?)
+}
+
+/// What was shipped of `owner`'s tenant in `incarnation`.
+fn timeline(owner: &Owner, incarnation: Incarnation) -> Timeline {
+    Timeline {
+        tenant: owner.tenant.clone(),
+        lineage: owner.lineage,
+        cluster: owner.cluster,
+        incarnation,
+        partition: vellev_core::Partition::DEFAULT,
+    }
 }
 
 /// A restore from shipped history made.
@@ -3069,8 +3113,7 @@ pub struct ShippedRestored {
     /// shipped. None where the files were not lost, and when the request
     /// was answered from its record.
     pub lost: Option<(LogPosition, LogPosition)>,
-    /// Where it was made without opening the tenant, the positions it set
-    /// aside, first to last. Not said when the request was answered from
-    /// its record.
-    pub set_aside: Option<(LogPosition, LogPosition)>,
+    /// Where it was made without opening the tenant. Not said when the
+    /// request was answered from its record.
+    pub without_opening: Option<WithoutOpening>,
 }

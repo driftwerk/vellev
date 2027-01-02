@@ -1,0 +1,224 @@
+//! A partition whose files are there and whose log cannot be replayed,
+//! opened to be restored: nothing is applied, and only what a restore keeps
+//! of the present state is read.
+
+use std::sync::Arc;
+
+use super::{at_once, Partition, Writer};
+use crate::answers::Answers;
+use crate::blobs::Blobs;
+use crate::catalog::Catalog;
+use crate::coordinator::{Committed, Coordinator, Lease, LogPosition};
+use crate::format::{decode_head, Head, LogSegment, Manifest, Op};
+use crate::{Result, StorageError};
+
+/// How many collection ids are passed over where a commit could not be
+/// read: more than it can have made, so that none it made is given again.
+const IDS_PASSED_OVER: u64 = 1 << 20;
+
+/// What a restore keeps of the state it replaces.
+struct Carried {
+    /// The last checkpoint, which the restore's follows.
+    checkpoint: Option<String>,
+    catalog: Catalog,
+    answers: Answers,
+}
+
+impl Writer {
+    /// As [`Self::open_lost`], for a partition whose files are there. The
+    /// restore's checkpoint keeps what it would have kept of the replayed
+    /// state: the collection ids made and left out, the requests answered
+    /// and the checkpoint before. A commit that cannot be read is passed
+    /// over, what it recorded not kept: see [`Self::unread`].
+    pub async fn open_unreplayed(
+        blobs: Arc<dyn Blobs>,
+        coordinator: Arc<dyn Coordinator>,
+        lease: Lease,
+        committed: &Committed,
+    ) -> Result<Self> {
+        let mut writer = Self::open_lost(blobs, coordinator, lease, committed).await?;
+        let (carried, unread) = writer
+            .partition
+            .carried(writer.coordinator.as_ref(), committed)
+            .await?;
+        let Carried {
+            checkpoint,
+            catalog,
+            answers,
+        } = carried;
+        writer
+            .partition
+            .applying(|state| state.carry(checkpoint, catalog, answers));
+        writer.unread = unread;
+        Ok(writer)
+    }
+
+    /// How many commits [`Self::open_unreplayed`] could not read.
+    pub fn unread(&self) -> usize {
+        self.unread
+    }
+}
+
+impl Partition {
+    /// [`Carried`] of what is `committed`, and how many commits could not be
+    /// read: the logs back to the last checkpoint, and those it replays.
+    async fn carried(
+        &self,
+        coordinator: &dyn Coordinator,
+        committed: &Committed,
+    ) -> Result<(Carried, usize)> {
+        let mut expected = committed.log_position;
+        let mut cursor = committed.manifest.as_ref().map(|head| head.0.clone());
+        let mut logs = Vec::new();
+        let mut unread = 0;
+        let checkpoint = loop {
+            let Some(key) = cursor else {
+                break None;
+            };
+            match self.readable(&key, expected).await? {
+                Some(Head::Manifest(manifest)) => break Some((key, manifest)),
+                Some(Head::Log(log)) => {
+                    cursor = log.prev.clone();
+                    logs.push(log);
+                }
+                // What it follows is then the coordinator's to name.
+                None => {
+                    unread += 1;
+                    cursor = self.named_before(coordinator, expected).await?;
+                }
+            }
+            expected = LogPosition(expected.0.saturating_sub(1));
+        };
+        let (key, manifest) = checkpoint.unzip();
+        let (ids, left_out, answered, replayed) = match manifest {
+            Some(Manifest {
+                next_collection_id,
+                collections,
+                left_out,
+                answered,
+                replay,
+                replay_after,
+                ..
+            }) => {
+                let kept_out = collections
+                    .into_iter()
+                    .filter_map(|(id, schema)| (!schema.backup).then_some(id))
+                    .chain(left_out)
+                    .collect::<Vec<_>>();
+                (
+                    next_collection_id,
+                    kept_out,
+                    answered,
+                    (replay, replay_after),
+                )
+            }
+            None => Default::default(),
+        };
+        let mut ids = Ids {
+            next: ids,
+            left_out,
+        };
+        let mut answers = Answers::of(answered);
+        let (replay, mut position) = replayed;
+        for key in replay {
+            position = LogPosition(position.0 + 1);
+            match self.readable(&key, position).await? {
+                Some(Head::Log(log)) => ids.note(&log),
+                _ => unread += 1,
+            }
+        }
+        for log in logs.iter().rev() {
+            ids.note(log);
+            for answered in &log.answered {
+                answers.remember(log.position, answered.clone());
+            }
+        }
+        if unread > 0 {
+            ids.next = ids.next.saturating_add(IDS_PASSED_OVER);
+        }
+        let catalog = Catalog::restore(ids.next, Vec::new())
+            .map_err(StorageError::Background)?
+            .leaving_out(&ids.left_out);
+        let carried = Carried {
+            checkpoint: key,
+            catalog,
+            answers,
+        };
+        Ok((carried, unread))
+    }
+
+    /// The commit under `key`, made at `position`; `None`, and said, where
+    /// it is missing or cannot be decoded, or reading it panics. Any other
+    /// failure, as of a store that does not answer or a file a newer release
+    /// wrote, is the restore's.
+    async fn readable(&self, key: &str, position: LogPosition) -> Result<Option<Head>> {
+        let decoded: Result<Head> = async {
+            let bytes = self.fetch(key).await?;
+            let named = key.to_string();
+            at_once(move || decode_head(&named, &bytes)).await?
+        }
+        .await;
+        let failed = match decoded {
+            Ok(head) => {
+                let at = match &head {
+                    Head::Log(log) => log.position,
+                    Head::Manifest(manifest) => manifest.position,
+                };
+                match at == position {
+                    true => return Ok(Some(head)),
+                    false => StorageError::corrupt(key, format!("it is at {at:?}")),
+                }
+            }
+            Err(error) => error,
+        };
+        let unreadable = matches!(
+            failed.root(),
+            StorageError::Missing { .. } | StorageError::Corrupt { .. } | StorageError::Panicked(_)
+        );
+        if !unreadable {
+            return Err(failed);
+        }
+        tracing::warn!(partition = %self.key, key, ?position, error = %failed, "a commit cannot be read: what it recorded is not kept by the restore");
+        Ok(None)
+    }
+
+    /// The head of the commit before the one at `position`, if the
+    /// coordinator still names it.
+    async fn named_before(
+        &self,
+        coordinator: &dyn Coordinator,
+        position: LogPosition,
+    ) -> Result<Option<String>> {
+        let Some(before) = position.0.checked_sub(1).filter(|before| *before > 0) else {
+            return Ok(None);
+        };
+        let after = LogPosition(before - 1);
+        let points = coordinator
+            .commits_after(&self.key, self.incarnation, after, 1)
+            .await?;
+        Ok(points
+            .into_iter()
+            .find(|point| point.position.0 == before)
+            .map(|point| point.head.0))
+    }
+}
+
+/// The collection ids made, and those left out of backups.
+struct Ids {
+    next: u64,
+    left_out: Vec<crate::format::CollectionId>,
+}
+
+impl Ids {
+    fn note(&mut self, log: &LogSegment) {
+        for op in &log.ops {
+            let Op::CreateCollection { id, schema } = op else {
+                continue;
+            };
+            self.next = self.next.max(id.0.saturating_add(1));
+            if !schema.backup {
+                self.left_out.push(*id);
+            }
+        }
+    }
+}
