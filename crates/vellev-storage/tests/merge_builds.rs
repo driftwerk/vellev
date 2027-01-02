@@ -2677,3 +2677,62 @@ async fn a_clean_gives_way_to_a_merge_at_its_commit() {
     let merged = within(60, "the merge never ended", merging).await;
     assert!(merged.unwrap().unwrap().is_some());
 }
+
+/// PR 12, mark A5: the rows a committed merge wrote are counted, its
+/// segment's and no dead row among them; none of them as lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rows_of_a_committed_merge_are_counted_as_written() {
+    let builds = MergeBuilds::new(1);
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 4).await;
+    let dead = (0..25).map(|n| Mutation::Delete {
+        collection: name("notes"),
+        id: ObjectId(uuid::Uuid::from_u128(u128::from(n) + 1_000_u128)),
+        only_if_version: None,
+    });
+    writer.commit(dead.collect()).await.unwrap();
+    assert_eq!(writer.timings().merge_rows_written(), 0);
+    assert!(writer.merge().await.unwrap().is_some());
+    let rows = rows_by_segment(&writer);
+    assert_eq!(writer.timings().merge_rows_written(), rows[0], "{rows:?}");
+    assert_eq!(rows[0], u64::from(4 * NOTES - 25));
+    assert_eq!(writer.timings().merge_rows_lost(), 0);
+}
+
+/// PR 12: rows a merge built and then lost, stopped before its commit, are
+/// counted apart, and not as written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rows_of_a_merge_stopped_after_it_built_are_counted_as_lost() {
+    let builds = MergeBuilds::new(1);
+    builds.hold(Some(Holding::BuiltUntilLetGo));
+    let cluster = Cluster::new().await;
+    let writer = flushed(&cluster, &builds, 2).await;
+    let merging = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.merge().await }
+    });
+    until(60, "the merge was never built", || builds.held() == 1).await;
+    assert!(writer.stop_merges());
+    builds.hold(None);
+    let merged = within(60, "the merge never ended", merging).await;
+    assert_eq!(merged.unwrap().unwrap(), None);
+    assert_eq!(writer.timings().merge_rows_written(), 0);
+    assert_eq!(writer.timings().merge_rows_lost(), u64::from(2 * NOTES));
+}
+
+/// PR 12: a merge whose commit fails wrote no rows: its are lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rows_of_a_merge_whose_commit_fails_are_counted_as_lost() {
+    let builds = MergeBuilds::new(1);
+    let mut cluster = Cluster::new().await;
+    let observed = cluster.observed();
+    cluster.blobs = observed.clone();
+    let writer = flushed(&cluster, &builds, 2).await;
+    let (gate, merging) = at_its_gate(&writer).await;
+    observed.fail_puts.store(true, Ordering::SeqCst);
+    gate.release.notify_one();
+    let merged = within(60, "the merge never ended", merging).await;
+    assert!(merged.unwrap().is_err());
+    assert_eq!(writer.timings().merge_rows_written(), 0);
+    assert_eq!(writer.timings().merge_rows_lost(), u64::from(2 * NOTES));
+}
