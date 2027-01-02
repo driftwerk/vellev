@@ -1969,9 +1969,9 @@ pub struct State {
     /// The latest checkpoint's key.
     checkpoint: Option<String>,
     catalog: Catalog,
-    /// Added to the ids a restore's checkpoint gives out next: see
+    /// The least id a restore's checkpoint may give out next: see
     /// [`Self::carry`].
-    ids_passed_over: u64,
+    ids_from: u64,
     segments: Vec<Segment>,
     memtable: Memtable,
     /// Where the live row of each key lies, in key order: a collection's
@@ -2734,19 +2734,19 @@ impl State {
         self.head = head;
     }
 
-    /// Take what a restore keeps of a state that was not replayed, and how
-    /// many collection ids it is to pass over, for those it may not know.
+    /// Take what a restore keeps of a state that was not replayed, and the
+    /// least collection id it may give out, past those it may not know.
     pub(crate) fn carry(
         &mut self,
         checkpoint: Option<String>,
         catalog: Catalog,
         answers: Answers,
-        ids_passed_over: u64,
+        ids_from: u64,
     ) {
         self.checkpoint = checkpoint;
         self.catalog = catalog;
         self.answers = answers;
-        self.ids_passed_over = ids_passed_over;
+        self.ids_from = ids_from;
     }
 
     pub(crate) fn set_epoch(&mut self, epoch: Epoch) {
@@ -4421,11 +4421,9 @@ impl State {
     ) -> Manifest {
         Manifest {
             prev: self.checkpoint.clone(),
-            // Past whichever is greater: ids made after the target may be
-            // among those not known.
             next_collection_id: (self.catalog.next_id())
                 .max(target.catalog.next_id())
-                .saturating_add(self.ids_passed_over),
+                .max(self.ids_from),
             answered: self.answers.kept(),
             // The segments are the target's, and their rows with them; the
             // ids this state knows are never given out again.
