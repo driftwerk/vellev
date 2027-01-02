@@ -9,8 +9,12 @@ CHANGES = {
          "let _ = stops;\n        let until = Instant::now() + INDEX_REPAIR_AGAIN;"),
     ],
     "left-by-key-only": [
-        ("(unindexed.key.clone(), unindexed.listed.clone())",
-         "(unindexed.key.clone(), None)"),
+        ("""fn left_as(unindexed: &crate::state::Unindexed) -> (String, Option<String>) {
+    (unindexed.key.clone(), unindexed.listed.clone())
+}""",
+         """fn left_as(unindexed: &crate::state::Unindexed) -> (String, Option<String>) {
+    (unindexed.key.clone(), None)
+}"""),
     ],
     "not-kept": [
         ("""        let _keeping = self.keep(&SegmentMeta {

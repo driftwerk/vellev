@@ -54,7 +54,9 @@ jobs:
       - run: git diff
       - name: All of restore_shipped.rs, nothing taken out
         if: matrix.change == 'nothing'
-        run: cargo test --locked -p vellev-storage --test restore_shipped 2>&1 | tee proof.log
+        run: |
+          set -o pipefail
+          cargo test --locked -p vellev-storage --test restore_shipped 2>&1 | tee proof.log
       - name: The test, with the part taken out
         if: matrix.change != 'nothing'
         run: |
