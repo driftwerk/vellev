@@ -314,8 +314,8 @@ impl fmt::Display for Stall {
                 "{LOST_HEAD}{}, which the run says is shipped, is of another commit than this \
                  database's there: the database was restored to an earlier time and written on \
                  from there. A checkpoint is not linked on it. Start shipping again; that is \
-                 refused, as the rows are trimmed, once the commit rows where the histories \
-                 parted are forgotten",
+                 refused as trimmed where the commit rows at which the histories parted are \
+                 forgotten",
                 position.0
             ),
             Stall::LostHistory {
@@ -326,8 +326,9 @@ impl fmt::Display for Stall {
                 "{LOST_NONE}{}, which the run says is shipped: this database has none, its \
                  history restored past it, or its row was forgotten by a node of a release that \
                  kept rows only from the commit after what was shipped. A checkpoint is not \
-                 linked on it. Start shipping again; that is refused, as the rows are trimmed, \
-                 where the commit rows of where the histories parted are forgotten",
+                 linked on it. Start shipping again; that is refused as trimmed where the \
+                 commit rows at which the histories parted are forgotten, as they are for a \
+                 run the earlier release trimmed",
                 position.0
             ),
             Stall::Corrupt { key, why } => write!(f, "{key} is corrupt: {why}"),

@@ -850,7 +850,11 @@ shipped (the second). Nothing is linked on it. Step 2 is for it: it tells where
 the histories parted from the commit rows, and is refused, as `trimmed`, where
 those rows are forgotten already. A run whose row was forgotten by such a node,
 with nothing wrong with it, stalls so at its next checkpoint, and nothing
-clears it but this step.
+clears it but this step, which refuses it as `trimmed` when the rows below are
+gone too: such a run cannot be started again. While a node of a release
+before DW-1350 still runs `forget_history` beside nodes of this one, that
+state can be made. Asking again is answered `ask again` only where a commit
+row appeared at a position a `lost: no commit` stall says has none.
 
 It can also read `the commit at position N names no head of it made on the
 commit before`: a shipper caught by the database restore noted as shipped a
