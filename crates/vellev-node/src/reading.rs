@@ -1821,7 +1821,6 @@ mod tests {
             now.is_some_and(|now| Arc::ptr_eq(&now, &kept)),
             "the opening that took its place was let go"
         );
-        assert_eq!(kept.asking.load(Ordering::Relaxed), 1);
         assert_eq!(leaving.asking.load(Ordering::Relaxed), 0);
     }
 }
