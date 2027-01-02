@@ -1,0 +1,31 @@
+# Throwaway: the VEL-322 test with the recording taken out. It must fail.
+name: vel-322 proof
+on:
+  push:
+    branches: [vel-322-embed-wait-proof]
+permissions:
+  contents: read
+jobs:
+  without-the-recording:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vellev
+          POSTGRES_PASSWORD: vellev
+          POSTGRES_DB: vellev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vellev"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 30
+    env:
+      VELLEV_TEST_DATABASE_URL: postgres://vellev:vellev@127.0.0.1:5432/vellev
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p vellev --locked --test metrics writes_waiting_for_their_vectors_are_shown_while_they_wait

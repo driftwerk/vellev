@@ -1826,7 +1826,6 @@ impl Tenant {
             alike.entry(embedding).or_default().push(text);
         }
         // Counted while it waits, and no longer once this is dropped.
-        let _waiting = (!alike.is_empty()).then(|| self.embed_waits.begin());
         let made = alike.into_iter().map(|(embedding, texts)| async move {
             let embedder = self.embedders.embedder(&embedding).ok()??;
             let vectors = embedder.documents(&texts).await.ok()?;
