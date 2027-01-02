@@ -214,8 +214,10 @@ impl Turns {
         (self.most / 2).max(1)
     }
 
-    /// A turn for `tenant` if it may have one now: see
-    /// [`Taken::may_give`].
+    /// A turn for `tenant` if it may have one now, without waiting: see
+    /// [`Taken::may_give`]. For the tests, which take a turn this way to
+    /// hold one; a read waits with [`Self::take`].
+    #[cfg(test)]
     fn free(self: &Arc<Self>, tenant: &TenantId) -> Option<Turn> {
         let mut taken = self.taken.lock().expect("turns lock");
         let held = self.grant(&mut taken, tenant)?;
