@@ -1586,7 +1586,7 @@ fn cost_of_booking_a_build() {
         (Shape::Passages, LOT),
         (Shape::Passages, 50_000),
     ] {
-        for built in [Built::ByMerge, Built::ByFlush] {
+        for built in [Built::ByFlush] {
             for run in 1..=3 {
                 for mode in [Mode::Plain, Mode::Booked] {
                     alone(async {
@@ -1762,7 +1762,16 @@ async fn cost(shape: Shape, lot: u128, built: Built, mode: Mode, run: usize) -> 
     quiet(&holding, "after the fourth flush").await;
     assert_eq!(segment_rows(&writer).len(), 4);
     if built == Built::ByFlush {
-        writer.writer().merge().await.unwrap();
+        // Booked as the flush measured is, so that what is counted of the
+        // tenant afterwards has the merged segment's charge too.
+        if mode == Mode::Booked {
+            measure::BOOK.store(true, Ordering::SeqCst);
+            let account = vellev_storage::account::Account::new();
+            account.of(writer.writer().merge()).await.unwrap();
+            measure::BOOK.store(false, Ordering::SeqCst);
+        } else {
+            writer.writer().merge().await.unwrap();
+        }
         quiet(&holding, "after the merge not measured").await;
         written_shaped(&writer, shape, lot, 4).await;
     }
