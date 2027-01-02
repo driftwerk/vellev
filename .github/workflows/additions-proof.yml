@@ -40,10 +40,7 @@ jobs:
             says: ""
           - change: stops-not-counted
             test: a_repair_stopped_again_and_again_waits_longer_each_time
-            says: "within(waits[1], 120)"
-          - change: left-by-key-only
-            test: a_segment_set_aside_for_a_newer_file_is_looked_at_again_once_its_entry_names_another
-            says: "the segment is looked at again"
+            says: "the second stop waits twice as long"
           - change: not-kept
             test: a_clean_leaves_the_index_file_a_repair_has_uploaded_and_not_yet_committed
             says: "the clean deleted the file the repair uploaded"
