@@ -1872,4 +1872,14 @@ async fn a_file_is_held_once_as_it_is_encoded() {
         };
         encoded_once("an index", Kind::Index, &file);
     }
+    let one = Random(11).vector(WIDE);
+    let of: Vec<(u32, &[f32])> = (0..20_000).map(|n| (n, one.as_slice())).collect();
+    let file = SegmentIndex {
+        segment: "k".into(),
+        vectors: vec![(
+            CollectionId(0),
+            Arc::new(ClusteredIndex::build(Distance::Cosine, &of).unwrap()),
+        )],
+    };
+    encoded_once("an index of one cluster", Kind::Index, &file);
 }
