@@ -212,7 +212,11 @@ async fn a_named_ask_met_by_a_backup_under_way_is_told_to_ask_again() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a named ask is to be asked again, not a conflict"
+    );
     assert_eq!(response.headers()["retry-after"], "5");
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["error"]["code"], "unavailable", "{body}");
@@ -247,7 +251,11 @@ async fn a_backup_made_is_answered_again_while_the_claim_is_held() {
 
     let claim = hold_the_claim(&cluster).await;
     let (status, again) = back_up(&served, Some(&name), json!({})).await;
-    assert_eq!(status, StatusCode::CREATED, "{again}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "answered while the claim is held: {again}"
+    );
     assert_eq!(again, first);
     // The claim is still held, as it was: the repeat did not take it or let
     // it go.
@@ -292,4 +300,41 @@ async fn the_same_name_asked_of_another_tenant_makes_its_own_backup() {
     assert_eq!(kept(&served).await, [ours]);
     let listed = served.ok(Method::GET, other, None).await;
     assert_eq!(listed["backups"], json!([theirs]));
+}
+
+/// A backup that leaves a collection out, asked for twice under one name, is
+/// answered with the one backup, and says what it left out.
+#[tokio::test]
+async fn a_backup_that_leaves_a_collection_out_is_answered_again_under_its_name() {
+    let served = Cluster::new().serve_backing_up_in_format(memory(), 3).await;
+    with_one_note(&served).await;
+    let mut schema = served.ok(Method::GET, NOTES, None).await;
+    let schema = schema.as_object_mut().unwrap();
+    schema.remove("version");
+    schema.insert("name".into(), json!("code"));
+    let code = "/v1/tenants/acme/collections/code";
+    served
+        .ok(Method::PUT, code, Some(Value::Object(schema.clone())))
+        .await;
+    served
+        .ok(
+            Method::PUT,
+            &format!("{code}/objects/{}", id(1)),
+            Some(titled(1)),
+        )
+        .await;
+    let name = named();
+    let leaving = json!({ "collections": { "notes": false } });
+
+    let (status, first) = back_up(&served, Some(&name), leaving.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    assert_eq!(first["left_out"], json!(["notes"]), "{first}");
+    let (status, again) = back_up(&served, Some(&name), leaving).await;
+    assert_eq!(status, StatusCode::CREATED, "{again}");
+    assert_eq!(again, first);
+    assert_eq!(kept(&served).await, [first]);
+
+    // Asked for whole, under the same name, is asked for otherwise.
+    let (status, refused) = back_up(&served, Some(&name), json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
 }

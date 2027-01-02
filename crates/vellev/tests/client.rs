@@ -3853,7 +3853,11 @@ async fn a_backup_told_to_ask_again_goes_on_asking_under_one_name_past_its_tries
     let (url, names) = busy_then_a_backup(6).await;
     let options = quick(2).backup_wait(Duration::from_secs(30));
     let client = Client::connect(&[&url], KEY, options).unwrap();
-    let backup = client.tenant(&tenant("acme")).back_up().await.unwrap();
+    let backup = client
+        .tenant(&tenant("acme"))
+        .back_up()
+        .await
+        .expect("asked again past its tries");
     assert_eq!(backup.id, uuid::Uuid::from_u128(7));
 
     let names = names.lock().unwrap();
@@ -3943,5 +3947,9 @@ async fn a_backup_told_to_ask_again_for_another_reason_keeps_its_tries() {
     let client = Client::connect(&[&url], KEY, options).unwrap();
     let failed = client.tenant(&tenant("acme")).back_up().await.unwrap_err();
     assert_eq!(failed.code(), Some(Code::Unavailable), "{failed}");
-    assert_eq!(names.lock().unwrap().len(), 3);
+    assert_eq!(
+        names.lock().unwrap().len(),
+        3,
+        "another reason keeps the tries"
+    );
 }
