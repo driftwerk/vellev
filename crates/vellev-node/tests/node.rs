@@ -15069,7 +15069,7 @@ fn indexing(cluster: &Cluster, flush_rows: usize) -> Settings {
 
 /// Rows `rows` of notes with vectors, written to `held`; the position of the
 /// last write.
-async fn written(held: &Tenant, rows: std::ops::Range<u64>) -> LogPosition {
+async fn rows_written(held: &Tenant, rows: std::ops::Range<u64>) -> LogPosition {
     let rows: Vec<u64> = rows.collect();
     let mut position = None;
     for batch in rows.chunks(500) {
@@ -15129,7 +15129,7 @@ async fn lacking_an_index(cluster: &Cluster) -> TenantId {
         .write(vec![schema(EmbeddingProvider::None)])
         .await
         .unwrap();
-    written(&opened, 1..4_101).await;
+    rows_written(&opened, 1..4_101).await;
     opened.flush().await.unwrap();
     drop(opened);
     node.shutdown().await;
@@ -15157,7 +15157,7 @@ async fn a_repair_put_off_is_made_once_its_wait_ends_with_nothing_more_written()
     opened.writer().panic_merges_in_build(true);
     let rounds = opened.rounds_ended();
     // A flush, for a round, whose repair fails.
-    written(&opened, 5_000..5_100).await;
+    rows_written(&opened, 5_000..5_100).await;
     until_repaired("the round with the failed repair", || {
         opened.writer().index_repairs_given_up() == 1 && opened.rounds_ended() > rounds
     })
@@ -15221,11 +15221,11 @@ async fn an_idle_restored_tenant_is_given_every_index_it_lost() {
         .write(vec![schema(EmbeddingProvider::None)])
         .await
         .unwrap();
-    written(&opened, 1..4_101).await;
+    rows_written(&opened, 1..4_101).await;
     opened.flush().await.unwrap();
-    written(&opened, 4_101..8_201).await;
+    rows_written(&opened, 4_101..8_201).await;
     opened.flush().await.unwrap();
-    let last = written(&opened, 8_201..8_202).await;
+    let last = rows_written(&opened, 8_201..8_202).await;
     drop(opened);
     node.shutdown().await;
     assert_eq!(damage_indexes(&cluster).await, 2, "an index for each flush");
@@ -15268,7 +15268,7 @@ async fn a_restore_with_no_index_missing_asks_for_no_round() {
         .write(vec![schema(EmbeddingProvider::None)])
         .await
         .unwrap();
-    let last = written(&opened, 1..101).await;
+    let last = rows_written(&opened, 1..101).await;
     opened.flush().await.unwrap();
     node.restore(&acme, Point::Position(last), RequestId::generate())
         .await
@@ -15297,7 +15297,7 @@ async fn a_tenant_restored_from_a_backup_is_given_the_index_it_lost() {
         .write(vec![schema(EmbeddingProvider::None)])
         .await
         .unwrap();
-    written(&opened, 1..4_101).await;
+    rows_written(&opened, 1..4_101).await;
     opened.flush().await.unwrap();
     let backup = node.back_up(&acme).await.unwrap();
     let kept = backups.list("").await.unwrap();
@@ -15342,10 +15342,10 @@ async fn a_tenant_restored_from_what_was_shipped_is_given_the_index_it_lost() {
         .write(vec![schema(EmbeddingProvider::None)])
         .await
         .unwrap();
-    written(&opened, 1..4_101).await;
+    rows_written(&opened, 1..4_101).await;
     opened.flush().await.unwrap();
     node.begin_shipping().await.unwrap();
-    written(&opened, 4_101..4_102).await;
+    rows_written(&opened, 4_101..4_102).await;
     node.ship_due().await.unwrap();
     let shipped = backups.list("").await.unwrap();
     let shipped: Vec<_> = shipped
@@ -15386,7 +15386,7 @@ async fn a_tenant_waiting_for_a_repair_is_woken_when_it_ends() {
             .write(vec![schema(EmbeddingProvider::None)])
             .await
             .unwrap();
-        written(&opened, 1..4_101).await;
+        rows_written(&opened, 1..4_101).await;
         opened.flush().await.unwrap();
     }
     node.shutdown().await;
@@ -15395,13 +15395,13 @@ async fn a_tenant_waiting_for_a_repair_is_woken_when_it_ends() {
     let node = cluster.node_from(indexing(&cluster, 100));
     let first = node.tenant(&acme).await.unwrap();
     let gate = first.writer().hold_index_repairs();
-    written(&first, 5_000..5_100).await;
+    rows_written(&first, 5_000..5_100).await;
     tokio::time::timeout(Duration::from_secs(30), gate.reached.notified())
         .await
         .expect("no repair was begun");
     // A flush, for a round, which finds the repair taken.
     let other = node.tenant(&beta).await.unwrap();
-    written(&other, 5_000..5_100).await;
+    rows_written(&other, 5_000..5_100).await;
     until_repaired("the other tenant's wait for the repair", || {
         vellev_node::tenants_waiting_for_index_repair() == 1
     })
@@ -15429,7 +15429,7 @@ async fn a_tenant_woken_that_makes_no_repair_passes_the_turn_on() {
             .write(vec![schema(EmbeddingProvider::None)])
             .await
             .unwrap();
-        written(&opened, 1..4_101).await;
+        rows_written(&opened, 1..4_101).await;
         opened.flush().await.unwrap();
     }
     node.shutdown().await;
@@ -15438,19 +15438,19 @@ async fn a_tenant_woken_that_makes_no_repair_passes_the_turn_on() {
     let node = cluster.node_from(indexing(&cluster, 100));
     let first = node.tenant(&tenants[0]).await.unwrap();
     let gate = first.writer().hold_index_repairs();
-    written(&first, 5_000..5_100).await;
+    rows_written(&first, 5_000..5_100).await;
     tokio::time::timeout(Duration::from_secs(30), gate.reached.notified())
         .await
         .expect("no repair was begun");
     // A flush each, for a round that finds the repair taken, in this order.
     let second = node.tenant(&tenants[1]).await.unwrap();
-    written(&second, 5_000..5_100).await;
+    rows_written(&second, 5_000..5_100).await;
     until_repaired("the second's wait for the repair", || {
         vellev_node::tenants_waiting_for_index_repair() == 1
     })
     .await;
     let third = node.tenant(&tenants[2]).await.unwrap();
-    written(&third, 5_000..5_100).await;
+    rows_written(&third, 5_000..5_100).await;
     until_repaired("the third's wait for the repair", || {
         vellev_node::tenants_waiting_for_index_repair() == 2
     })
@@ -15511,7 +15511,7 @@ async fn a_round_that_makes_no_repair_gives_up_the_place_kept_for_one() {
         for from in (10_000..16_000).step_by(500) {
             opened.write(others(from, from + 500)).await.unwrap();
         }
-        written(&opened, 1..4_101).await;
+        rows_written(&opened, 1..4_101).await;
         opened.flush().await.unwrap();
         drop(opened);
         node.shutdown().await;
@@ -15591,11 +15591,11 @@ async fn a_failed_repair_asks_for_a_round_only_while_another_can_be_tried() {
         .write(vec![schema(EmbeddingProvider::None)])
         .await
         .unwrap();
-    written(&opened, 1..4_101).await;
+    rows_written(&opened, 1..4_101).await;
     opened.flush().await.unwrap();
-    written(&opened, 4_101..8_201).await;
+    rows_written(&opened, 4_101..8_201).await;
     opened.flush().await.unwrap();
-    let last = written(&opened, 8_201..8_202).await;
+    let last = rows_written(&opened, 8_201..8_202).await;
     drop(opened);
     node.shutdown().await;
     assert_eq!(damage_indexes(&cluster).await, 2);
@@ -15636,7 +15636,7 @@ async fn a_repair_under_way_holds_up_no_other_tenants_rows_pass() {
         opened.flush().await.unwrap();
     }
     let opened = node.tenant(&acme).await.unwrap();
-    written(&opened, 1..4_101).await;
+    rows_written(&opened, 1..4_101).await;
     opened.flush().await.unwrap();
     drop(opened);
     node.shutdown().await;
@@ -15646,7 +15646,7 @@ async fn a_repair_under_way_holds_up_no_other_tenants_rows_pass() {
     let opened = node.tenant(&acme).await.unwrap();
     let gate = opened.writer().hold_index_repairs();
     // A flush, for a round, which comes to the repair and is held there.
-    written(&opened, 5_000..5_100).await;
+    rows_written(&opened, 5_000..5_100).await;
     tokio::time::timeout(Duration::from_secs(30), gate.reached.notified())
         .await
         .expect("no repair was begun");
@@ -15659,7 +15659,7 @@ async fn a_repair_under_way_holds_up_no_other_tenants_rows_pass() {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     let mut from = 10_000;
     while !made && std::time::Instant::now() < deadline {
-        written(&other, from..from + 100).await;
+        rows_written(&other, from..from + 100).await;
         from += 100;
         tokio::time::sleep(Duration::from_millis(100)).await;
         made = other.rows_passes() > passes;
