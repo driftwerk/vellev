@@ -6568,7 +6568,15 @@ async fn shipping_goes_on_past_a_restore_without_opening_and_can_bring_back_what
     let since = Since::new().await;
     let (cluster, acme) = (&since.cluster, tenant("acme"));
     let aside = since.aside(RestoreBy::Backup).await;
-    let node = since.node().await;
+    let node = cluster.node_from(Settings {
+        backups: Some(since.backup.clone()),
+        backups_scheduled: false,
+        shipping: true,
+        ..cluster.settings()
+    });
+    node.ready().await.unwrap();
+    let before = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    assert!(before.base.is_some(), "{before:?}");
     restored_without_opening(
         &node,
         &acme,
@@ -6580,6 +6588,11 @@ async fn shipping_goes_on_past_a_restore_without_opening_and_can_bring_back_what
     )
     .await
     .unwrap();
+    let after = cluster.coordinator.shipping(&acme_key()).await.unwrap();
+    assert_eq!(
+        after.base, before.base,
+        "the run of shipping was based again"
+    );
 
     shipped_through(cluster, &node, &since.backup, &acme).await;
     let forward = ShippedPoint::Position(aside.1);
