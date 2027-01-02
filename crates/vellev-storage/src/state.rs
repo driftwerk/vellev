@@ -1978,6 +1978,10 @@ pub struct State {
     /// keeps: a test's count of the work done under the write lock.
     #[cfg(test)]
     flush_visits: usize,
+    /// How many flushes have swapped in a memtable made beforehand. A test's
+    /// count, by which it knows which way a flush went.
+    #[cfg(test)]
+    flushes_swapped: usize,
     corpora: HashMap<CollectionId, Corpus>,
     /// The logs applied since the last checkpoint, oldest first: what is
     /// in the memtable and in no segment.
@@ -4638,15 +4642,11 @@ impl State {
             *sizes = counted_again;
             *indexes = made;
             *applied = counted;
-            for location in self.live.values_mut() {
-                #[cfg(test)]
-                {
-                    self.flush_visits += 1;
-                }
-                if let Location::Memtable(row) = location {
-                    *row -= held;
-                }
+            #[cfg(test)]
+            {
+                self.flushes_swapped += 1;
             }
+            self.lead_to_kept_rows(held);
             return discarded;
         }
         *sizes = Sizes::default();
@@ -4679,16 +4679,32 @@ impl State {
             };
             index.vectors = coded(rows, *collection, schema.distance);
         }
-        for location in self.live.values_mut() {
+        self.lead_to_kept_rows(held);
+        discarded
+    }
+
+    /// Lead `live` to the memtable's rows by their numbers now that the
+    /// flushed rows before them are gone. Every row a flush takes out is
+    /// dead, and `live` leads to no dead row, so the rows still here are the
+    /// only ones it leads to in memory: the write lock is held for them, not
+    /// for every row of the tenant (DW-694 §2.9). Each was numbered `held`
+    /// more before.
+    fn lead_to_kept_rows(&mut self, held: usize) {
+        let Memtable { rows, dead, .. } = &self.memtable;
+        for (row, (kept, dead)) in rows.iter().zip(dead).enumerate() {
+            if *dead {
+                continue;
+            }
             #[cfg(test)]
             {
                 self.flush_visits += 1;
             }
-            if let Location::Memtable(row) = location {
-                *row -= held;
+            let location = self.live.get_mut(&(kept.collection, kept.object.id));
+            debug_assert_eq!(location.as_deref(), Some(&Location::Memtable(row + held)));
+            if let Some(location) = location {
+                *location = Location::Memtable(row);
             }
         }
-        discarded
     }
 
     /// The state rebuilt from a manifest's segments, brought through the
@@ -7144,6 +7160,11 @@ mod tests {
         /// the flush is adopted where `made_before`.
         fn flush_as(&mut self, ops: Vec<Op>, made_before: bool) {
             let Some(mut snapshot) = self.state.snapshot() else {
+                // Nothing to flush: what was to be written beside it is
+                // written all the same.
+                if !ops.is_empty() {
+                    self.commit(ops);
+                }
                 return;
             };
             while self.state.copy_rows(&mut snapshot, 7) {}
@@ -7873,12 +7894,14 @@ mod tests {
             built.flush();
             built.commit(rows(20_000..20_010));
             built.state.flush_visits = 0;
+            let swapped = built.state.flushes_swapped;
             built.flush_as(rows(30_000..30_003), made_before);
-            let visits = built.state.flush_visits;
-            assert!(
-                visits <= 3,
-                "{visits} entries visited, made before: {made_before}"
+            assert_eq!(
+                built.state.flushes_swapped - swapped,
+                usize::from(made_before)
             );
+            let visits = built.state.flush_visits;
+            assert_eq!(visits, 3, "made before: {made_before}");
             assert_eq!(built.state.live.len(), 20_013);
             assert!(live_leads_to_its_rows(&built.state));
         }
