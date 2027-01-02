@@ -17,7 +17,6 @@ use common::*;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use vellev_core::TenantId;
-use vellev_storage::coordinator::Coordinator;
 
 const BACKUPS: &str = "/v1/tenants/acme/backups";
 const REQUEST: &str = "x-vellev-request";
