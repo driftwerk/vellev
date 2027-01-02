@@ -2016,6 +2016,20 @@ fn allocator_settings() {
         assert_eq!(failed, 0, "{name:?}");
         value
     }
+    // Linked is not enough: 4 MiB this thread allocates must show in what
+    // jemalloc says this thread has ever allocated, as the node's own check.
+    const PROBE: u64 = 4 * 1024 * 1024;
+    let ever = read::<u64>(c"thread.allocated");
+    let probe = std::hint::black_box(vec![1u8; PROBE as usize]);
+    let grew = read::<u64>(c"thread.allocated") - ever;
+    drop(probe);
+    assert!(
+        grew >= PROBE,
+        "jemalloc is not the process's allocator: {grew}"
+    );
+    figure(format!(
+        "JEMALLOC is the process's allocator: {PROBE} bytes allocated moved thread.allocated by {grew}"
+    ));
     let version: usize = read(c"version");
     // SAFETY: `version` is a static C string.
     let version = unsafe { std::ffi::CStr::from_ptr(version as *const std::ffi::c_char) };
