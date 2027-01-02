@@ -87,13 +87,49 @@ A restore from the shipped history to a moment is now refused where the
 commit it falls on, or may fall on, is missing from the backup (DW-668).
 Before, an older state could be restored without a word. A restore to a
 position that rests on a missing log was refused before too, as missing or
-damaged, and is now told the same way. If one of the nearest 32 links below
-what is missing is a log, the file was lost, and the refusal names it. If
-not, the history may have been cleared or lost, and the refusal says so. A
-position whose own link is gone is still refused with "no link of position N
-was shipped", not with this. A position can be in the backup and still be
-refused, if what it rests on is not: ask for the latest, or for a later
-position whose checkpoint replays nothing that is missing.
+damaged, and is now told the same way.
+
+What the refusal says depends on what is gone. If one of the nearest 32
+links below what is missing is a log, the file was lost, and the store's
+error names it. If not, the history may have been cleared or lost, and the
+refusal says so. Through the API and the command line these come out
+differently: "cleared or lost" is a 404 with that reason in its message,
+but a lost link, log or checkpoint file is a 500 with a general message
+("the node failed to serve the request"), and the key is only in the node's
+log. A moment that used to be answered with an older state, status 200, can
+now be either.
+
+A position whose own link is gone is still refused as before, with "no link
+of position N was shipped", as "committed and lost" where a later link
+declares a gap over it, and as "not covered" inside a break, not with the
+above.
+
+A position can be in the backup and still be refused, if what it rests on is
+not: ask for the latest, or for a later position whose checkpoint replays
+nothing that is missing. A later position can be refused too: where its
+checkpoint replays a missing log, and where it rests on a base whose declared
+gap names a log that is missing or committed and lost.
+
+Limits:
+- If the newest link is lost or was never shipped, a moment after its
+  commit is still answered with the commit before it, without a word: there
+  is no link above to say what came before.
+- A missing commit with the very same time as the link below it can't be
+  seen, and a moment at exactly that time is answered with the link below.
+- A log more than 32 links below what is missing isn't found, and the hole is
+  told as cleared or lost.
+- Times are not compared across a break (where shipping started again after
+  the database was restored to an earlier time), as before. A moment that
+  cannot be told to be in the shared history or in the new one is refused.
+  Commits the restored database made before shipping started again have no
+  link, so a moment between such a commit and the new base can still be given
+  the shared history. A moment before the oldest link may be refused without
+  a position named, and a base link that cannot be read fails a restore by
+  moment from before the break.
+- A moment exactly at a commit that is there is answered as before, unless
+  the checkpoint there replays a log that is cleared, or the link or the
+  checkpoint's file met first cannot be read: those are refused as above,
+  with the store's own error.
 
 When a node that is stopping refuses a write sent on to it, the node that
 sent it on waits up to 10 seconds for the tenant to be let go, then sends
