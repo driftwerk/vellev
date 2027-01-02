@@ -1294,9 +1294,9 @@ const MB: usize = 1_000_000;
 /// carry that arm's spread of a tenth, and leave room for tokens kept on:
 /// a chunk of passages' tokens is 42 MB, past each of these.
 const FLUSHED_AND_OPENED: [(usize, usize, Text, usize, usize); 3] = [
-    (100_000, WIDE, Text::Passage, 868 * MB, 471 * MB),
-    (200_000, WIDE, Text::Passage, 1_727 * MB, 917 * MB),
-    (CHUNKED, NARROW, Text::Wide, 385 * MB, 386 * MB),
+    (100_000, WIDE, Text::Passage, 767 * MB, 471 * MB),
+    (200_000, WIDE, Text::Passage, 1_526 * MB, 917 * MB),
+    (CHUNKED, NARROW, Text::Wide, 335 * MB, 386 * MB),
 ];
 
 /// M1-R5. A flush and an open tokenize a chunk at a time, as a merge does,
