@@ -204,7 +204,8 @@ fn code(error: &StorageError) -> Code {
         | E::UnsupportedVersion { .. }
         | E::Exhausted(_)
         | E::Encode(_)
-        | E::Background(_) => Code::Internal,
+        | E::Background(_)
+        | E::Panicked(_) => Code::Internal,
     }
 }
 
@@ -307,7 +308,9 @@ impl From<NodeError> for ApiError {
             NodeError::Purging { wait, .. } => {
                 Self::new(Code::Purging, error.to_string()).after(wait)
             }
-            NodeError::Opening { wait, .. } | NodeError::CopyHeld { wait, .. } => {
+            NodeError::Opening { wait, .. }
+            | NodeError::CopyHeld { wait, .. }
+            | NodeError::WaitingToReopen { wait, .. } => {
                 Self::unavailable(error.to_string()).after(wait)
             }
             NodeError::Reused { .. } => {
@@ -616,6 +619,18 @@ mod tests {
             (StatusCode::INTERNAL_SERVER_ERROR, Code::Internal)
         );
         assert!(!problem.message.contains("segment"), "{problem:?}");
+    }
+
+    #[test]
+    fn work_that_panicked_is_answered_as_work_that_did_not_finish() {
+        for failure in [StorageError::Background, StorageError::Panicked] {
+            assert_eq!(
+                told(failure("gone".into())),
+                (StatusCode::INTERNAL_SERVER_ERROR, Code::Internal)
+            );
+            let shared = StorageError::Shared(Arc::new(failure("gone".into())));
+            assert_eq!(told(shared).1, Code::Uncertain);
+        }
     }
 
     #[test]

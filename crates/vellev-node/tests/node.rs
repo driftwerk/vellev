@@ -58,6 +58,13 @@ enum Fault {
     Gated,
     /// The next write panics, and then they go right again.
     Panics,
+    /// The next write waits for a permit, from [`Store::log_gate`] for a
+    /// log file and [`Store::gate`] for any other, and panics, and then they
+    /// go right again.
+    GatedPanics,
+    /// The next write fails as one does whose work off the async threads
+    /// panicked, and then they go right again.
+    PanickedOffThreads,
     /// The next write waits for a permit from [`Store::gate`] and fails,
     /// and then they go right again.
     GatedFailsOnce,
@@ -72,6 +79,9 @@ struct Store {
     /// and how.
     faulty: std::sync::Mutex<Option<(&'static str, Fault)>>,
     unreadable: AtomicBool,
+    /// Set for every read to fail as one does whose work off the async
+    /// threads panicked.
+    reads_panicked: AtomicBool,
     /// Set for the next read to fail, and no other.
     failing_once: AtomicBool,
     /// How long each read takes, when reads are to be slow.
@@ -91,10 +101,16 @@ struct Store {
     vectors_written: std::sync::Mutex<Vec<tokio::time::Instant>>,
     /// Permits for [`Fault::Gated`] writes, none to begin with.
     gate: tokio::sync::Semaphore,
-    /// How many writes have come to the gate.
+    /// As [`Self::gate`], for a log file's [`Fault::GatedPanics`].
+    log_gate: tokio::sync::Semaphore,
+    /// How many writes have come to a gate.
     gated: AtomicUsize,
     /// Whether the next write of a file of a merge's panics.
     merged_panics: AtomicBool,
+    /// The prefix of one tenant every write of whose segments panics, and
+    /// of one every read of whose files does.
+    panicking_flushes: std::sync::Mutex<Option<&'static str>>,
+    panicking_reads: std::sync::Mutex<Option<&'static str>>,
     /// How many writes of a segment were asked for, right or wrong: as a
     /// flush comes to them once its vectors are up.
     segments_written: AtomicUsize,
@@ -130,6 +146,7 @@ impl Store {
         }
         if key.ends_with(".segment") {
             self.segments_written.fetch_add(1, Ordering::SeqCst);
+            panics_for(&self.panicking_flushes, key);
         }
         if key.ends_with(".log") {
             self.logs_written.fetch_add(1, Ordering::SeqCst);
@@ -144,6 +161,8 @@ impl Store {
                 | Fault::RefusedOnce
                 | Fault::LandsThenFailsOnce
                 | Fault::Panics
+                | Fault::GatedPanics
+                | Fault::PanickedOffThreads
                 | Fault::GatedFailsOnce,
             ) = fault
             {
@@ -159,6 +178,18 @@ impl Store {
             !matches!(fault, Some(Fault::Panics)),
             "a write panics, as a test asks"
         );
+        if let Some(Fault::GatedPanics) = fault {
+            let gate = match key.ends_with(".log") {
+                true => &self.log_gate,
+                false => &self.gate,
+            };
+            self.gated.fetch_add(1, Ordering::SeqCst);
+            gate.acquire().await.expect("gate open").forget();
+            panic!("a write held at a gate panics, as a test asks");
+        }
+        if let Some(Fault::PanickedOffThreads) = fault {
+            return Err(StorageError::Panicked(format!("{key} panicked")));
+        }
         if let Some(Fault::NeverAnswers) = fault {
             std::future::pending::<()>().await;
         }
@@ -180,7 +211,7 @@ impl Store {
             return Ok(());
         }
         let failed = fault.is_some_and(|fault| match fault {
-            Fault::Gated | Fault::Panics => false,
+            Fault::Gated | Fault::Panics | Fault::GatedPanics | Fault::PanickedOffThreads => false,
             Fault::FailsUntil(until) => tokio::time::Instant::now() < until,
             _ => true,
         });
@@ -221,6 +252,7 @@ impl Blobs for Store {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+        panics_for(&self.panicking_reads, key);
         let under = *self.slow_under.lock().unwrap();
         if let Some((prefix, delay)) = under {
             if key.starts_with(prefix) {
@@ -230,6 +262,9 @@ impl Blobs for Store {
         if key.ends_with(".segment") && self.segments_stuck.load(Ordering::SeqCst) {
             self.segments_waited_for.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        }
+        if self.reads_panicked.load(Ordering::SeqCst) {
+            return Err(StorageError::Panicked(format!("{key} panicked")));
         }
         let once = self.failing_once.swap(false, Ordering::SeqCst);
         if self.unreadable.load(Ordering::SeqCst) || once {
@@ -242,6 +277,7 @@ impl Blobs for Store {
     }
     async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
         self.listings.fetch_add(1, Ordering::SeqCst);
+        panics_for(&self.panicking_reads, prefix);
         if self.unreadable.load(Ordering::SeqCst) {
             return Err(StorageError::Blob {
                 key: prefix.into(),
@@ -266,6 +302,16 @@ impl Blobs for Store {
         self.forgotten.lock().unwrap().push(prefix.to_string());
         Ok(())
     }
+}
+
+/// Panic if `key` is under the prefix `poisoned` names.
+fn panics_for(poisoned: &std::sync::Mutex<Option<&'static str>>, key: &str) {
+    // Let go of before the panic, which would poison it.
+    let prefix = *poisoned.lock().unwrap();
+    assert!(
+        !prefix.is_some_and(|prefix| key.starts_with(prefix)),
+        "{key} panics, as a test asks"
+    );
 }
 
 /// What nodes of one cluster share.
@@ -297,8 +343,12 @@ impl Cluster {
                 forgotten: std::sync::Mutex::default(),
                 vectors_written: std::sync::Mutex::default(),
                 gate: tokio::sync::Semaphore::new(0),
+                log_gate: tokio::sync::Semaphore::new(0),
                 gated: AtomicUsize::new(0),
                 merged_panics: AtomicBool::new(false),
+                panicking_flushes: std::sync::Mutex::default(),
+                panicking_reads: std::sync::Mutex::default(),
+                reads_panicked: AtomicBool::new(false),
                 segments_written: AtomicUsize::new(0),
                 logs_written: AtomicUsize::new(0),
                 failing_once_landed: AtomicBool::new(false),
@@ -1846,6 +1896,629 @@ async fn a_tenant_whose_merge_panicked_is_given_up() {
     assert_eq!(opened.read(count), 40, "its rows were lost");
 }
 
+/// `work`, failed rather than left to hang.
+async fn timely<T>(what: &str, work: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), work)
+        .await
+        .unwrap_or_else(|_| panic!("{what} never ended"))
+}
+
+/// A node that flushes at ten rows, and takes writes however far behind
+/// its flushes are.
+fn node_taking_a_backlog(cluster: &Cluster) -> Node {
+    cluster.node_from(Settings {
+        flush_rows: 10,
+        backlog_rows: Some(100_000),
+        ..cluster.settings()
+    })
+}
+
+/// `rows` written to `name`, opened first if it has to be.
+async fn written(node: &Node, name: &TenantId, rows: Vec<Mutation>) -> Result<Receipt, NodeError> {
+    let opened = timely("an open", node.tenant(name)).await?;
+    timely("a write", opened.write(rows)).await
+}
+
+/// `name` created, with the collection notes are written to.
+async fn created_with_notes(node: &Node, name: &TenantId) {
+    node.create_tenant(name).await.unwrap();
+    created_schema(node, name).await;
+}
+
+/// The collection notes are written to, made in `name`.
+async fn created_schema(node: &Node, name: &TenantId) {
+    written(node, name, vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+}
+
+/// How the task that opened `name` ended: a panic of the open is its
+/// caller's.
+async fn opened_on_a_task(
+    node: &Node,
+    name: &TenantId,
+) -> Result<Result<(), NodeError>, tokio::task::JoinError> {
+    let (node, name) = (node.clone(), name.clone());
+    let opening = tokio::spawn(async move { node.tenant(&name).await.map(drop) });
+    timely("an open on a task", opening).await
+}
+
+fn holds_every_row(opened: &Tenant, rows: &[u64]) {
+    let missing: Vec<u64> = opened.read(|state| {
+        rows.iter()
+            .copied()
+            .filter(|n| state.get(&notes(), id(*n)).is_none())
+            .collect()
+    });
+    assert!(missing.is_empty(), "acknowledged rows lost: {missing:?}");
+}
+
+/// A tenant whose every flush panics is not opened again for every write:
+/// each open replays what it holds only to give it up. Another tenant is
+/// served all along, and once the panics stop nothing acknowledged is lost.
+#[tokio::test(start_paused = true)]
+async fn a_tenant_whose_flush_panics_every_time_is_not_reopened_for_every_write() {
+    let cluster = Cluster::new();
+    let node = node_taking_a_backlog(&cluster);
+    let (acme, zeta) = (tenant("acme"), tenant("zeta"));
+    created_with_notes(&node, &acme).await;
+    created_with_notes(&node, &zeta).await;
+    let before = node.leases().acquired;
+    *cluster.store.panicking_flushes.lock().unwrap() = Some("acme/");
+    written(&node, &acme, ten_notes(100)).await.unwrap();
+    let mut acknowledged: Vec<u64> = (100..110).collect();
+
+    for n in 0..60 {
+        let wrote = written(&node, &acme, vec![note(n, "owl", None)]).await;
+        acknowledged.extend(wrote.is_ok().then_some(n));
+        written(&node, &zeta, vec![note(n, "hen", None)])
+            .await
+            .expect("another tenant is served");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    assert!(node.tenants_given_up() > 0, "no flush panicked");
+    let taken = node.leases().acquired - before;
+    assert!(taken <= 6, "{taken} leases taken in a minute");
+    *cluster.store.panicking_flushes.lock().unwrap() = None;
+    tokio::time::sleep(Duration::from_secs(5 * 60 + 1)).await;
+    let opened = timely("the last open", node.tenant(&acme)).await.unwrap();
+    holds_every_row(&opened, &acknowledged);
+}
+
+/// Nor is a tenant whose every open panics.
+#[tokio::test(start_paused = true)]
+async fn a_tenant_whose_open_panics_every_time_is_not_opened_for_every_request() {
+    let cluster = Cluster::new();
+    let first = cluster.node();
+    let (acme, zeta) = (tenant("acme"), tenant("zeta"));
+    created_with_notes(&first, &acme).await;
+    written(&first, &acme, ten_notes(0)).await.unwrap();
+    timely("the first node's shutdown", first.shutdown()).await;
+    let node = node_taking_a_backlog(&cluster);
+    created_with_notes(&node, &zeta).await;
+    let before = node.leases().acquired;
+    *cluster.store.panicking_reads.lock().unwrap() = Some("acme/");
+
+    for n in 0..60 {
+        let ended = opened_on_a_task(&node, &acme).await;
+        if n == 0 {
+            assert!(
+                ended.is_err_and(|ended| ended.is_panic()),
+                "the open did not panic"
+            );
+        }
+        written(&node, &zeta, vec![note(n, "hen", None)])
+            .await
+            .expect("another tenant is served");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    let taken = node.leases().acquired - before;
+    assert!(taken <= 6, "{taken} leases taken in a minute");
+    *cluster.store.panicking_reads.lock().unwrap() = None;
+    tokio::time::sleep(Duration::from_secs(5 * 60 + 1)).await;
+    let opened = timely("the last open", node.tenant(&acme)).await.unwrap();
+    holds_every_row(&opened, &(0..10).collect::<Vec<_>>());
+}
+
+/// One flush that panicked keeps nothing waiting.
+#[tokio::test(start_paused = true)]
+async fn a_tenant_whose_flush_panicked_once_is_opened_again_at_once() {
+    let cluster = Cluster::new();
+    let node = node_taking_a_backlog(&cluster);
+    let acme = tenant("acme");
+    created_with_notes(&node, &acme).await;
+    let held = timely("the open", node.tenant(&acme)).await.unwrap();
+    cluster.store.fault(Some(("segment", Fault::Panics)));
+    written(&node, &acme, ten_notes(0)).await.unwrap();
+    until("the panic", || node.tenants_given_up() == 1).await;
+
+    let asked = tokio::time::Instant::now();
+    let opened = timely("the open after", node.tenant(&acme)).await.unwrap();
+
+    assert!(!Arc::ptr_eq(&held, &opened), "the tenant was not given up");
+    assert!(asked.elapsed() < Duration::from_secs(1), "made to wait");
+    holds_every_row(&opened, &(0..10).collect::<Vec<_>>());
+}
+
+/// Nor does one open that panicked.
+#[tokio::test(start_paused = true)]
+async fn a_tenant_whose_open_panicked_once_is_opened_again_at_once() {
+    let cluster = Cluster::new();
+    let first = cluster.node();
+    let acme = tenant("acme");
+    created_with_notes(&first, &acme).await;
+    written(&first, &acme, ten_notes(0)).await.unwrap();
+    timely("the first node's shutdown", first.shutdown()).await;
+    let node = node_taking_a_backlog(&cluster);
+    *cluster.store.panicking_reads.lock().unwrap() = Some("acme/");
+    let ended = opened_on_a_task(&node, &acme).await;
+    assert!(
+        ended.is_err_and(|ended| ended.is_panic()),
+        "the open did not panic"
+    );
+    *cluster.store.panicking_reads.lock().unwrap() = None;
+
+    let asked = tokio::time::Instant::now();
+    let opened = timely("the open after", node.tenant(&acme)).await.unwrap();
+
+    assert!(asked.elapsed() < Duration::from_secs(1), "made to wait");
+    holds_every_row(&opened, &(0..10).collect::<Vec<_>>());
+}
+
+/// While a tenant waits to be opened again, its reads are still answered,
+/// by a copy of it.
+#[tokio::test(start_paused = true)]
+async fn a_tenant_waiting_to_be_opened_again_is_still_read_from_a_copy() {
+    let cluster = Cluster::new();
+    let node = node_taking_a_backlog(&cluster);
+    let acme = tenant("acme");
+    created_with_notes(&node, &acme).await;
+    *cluster.store.panicking_flushes.lock().unwrap() = Some("acme/");
+    written(&node, &acme, ten_notes(0)).await.unwrap();
+    until("the first panic", || node.tenants_given_up() == 1).await;
+    let receipt = written(&node, &acme, ten_notes(10)).await.unwrap();
+    until("the second panic", || node.tenants_given_up() == 2).await;
+    let opening_a_copy = node.reader(&acme, Freshness::Eventual);
+    let copy = timely("the first read", opening_a_copy)
+        .await
+        .expect("a copy answers");
+    assert!(copy.follows(), "not answered by a copy");
+    let before = node.leases().acquired;
+    let refused = timely("the refused open", node.tenant(&acme)).await;
+    assert!(
+        refused.is_err(),
+        "opened again at once after a second panic"
+    );
+    assert_eq!(node.leases().acquired, before, "a lease was taken");
+
+    for fresh in [Freshness::Eventual, after(&receipt), Freshness::Strong] {
+        let reader = timely("a read", node.reader(&acme, fresh))
+            .await
+            .expect("a copy answers");
+        assert!(reader.follows(), "{fresh:?} was not answered by a copy");
+        assert_eq!(reader.read(count), 20, "{fresh:?}");
+    }
+    assert_eq!(node.copies(), 1);
+}
+
+/// Open `name` on `node`, for the opening's task to end by panic.
+async fn open_panics(node: &Node, name: &TenantId) {
+    node.hold_openings(OpeningHeld::Dies);
+    let ended = opened_on_a_task(node, name).await;
+    node.hold_openings(OpeningHeld::Not);
+    assert!(
+        ended.is_err_and(|ended| ended.is_panic()),
+        "no opening was begun to panic"
+    );
+}
+
+/// What is left of the wait `name` is refused for.
+async fn refused_for(node: &Node, name: &TenantId) -> Duration {
+    match timely("a refused open", node.tenant(name)).await {
+        Err(NodeError::WaitingToReopen { wait, .. }) => wait,
+        other => panic!("not made to wait: {:?}", other.map(drop)),
+    }
+}
+
+/// Have openings of `name` on `node` panic until it waits the longest any
+/// tenant does.
+async fn waiting_the_longest(node: &Node, name: &TenantId) {
+    for before in [0, 0, 5, 10, 20, 40, 80, 160] {
+        tokio::time::sleep(Duration::from_secs(before) + Duration::from_millis(10)).await;
+        open_panics(node, name).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_doubles_with_each_panic_up_to_five_minutes() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let margin = Duration::from_millis(10);
+    open_panics(&node, &acme).await;
+
+    for wait in [5, 10, 20, 40, 80, 160, 300, 300].map(Duration::from_secs) {
+        open_panics(&node, &acme).await;
+        tokio::time::sleep(wait - margin).await;
+        let left = refused_for(&node, &acme).await;
+        assert!(left <= margin, "{left:?} left of a wait of {wait:?}");
+        tokio::time::sleep(margin * 2).await;
+    }
+
+    timely("the open after", node.tenant(&acme)).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tenant_s_panics_are_forgotten_half_an_hour_after_the_last() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let (half_an_hour, second) = (Duration::from_secs(30 * 60), Duration::from_secs(1));
+    open_panics(&node, &acme).await;
+    open_panics(&node, &acme).await;
+
+    tokio::time::sleep(half_an_hour - second).await;
+    open_panics(&node, &acme).await;
+    let left = refused_for(&node, &acme).await;
+    assert!(
+        left > Duration::from_secs(9),
+        "{left:?}: not counted as a third"
+    );
+
+    tokio::time::sleep(half_an_hour + second).await;
+    open_panics(&node, &acme).await;
+    timely("the open after a first panic", node.tenant(&acme))
+        .await
+        .expect("counted as more than a first");
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RestoreBy {
+    Point,
+    Backup,
+    Shipped,
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_kind_of_restore_is_made_while_a_tenant_waits_and_ends_its_wait() {
+    for by in [RestoreBy::Point, RestoreBy::Backup, RestoreBy::Shipped] {
+        let (cluster, first, backup) = shipping_cluster();
+        let acme = tenant("acme");
+        created_with_notes(&first, &acme).await;
+        let receipt = written(&first, &acme, vec![note(1, "fox", None)])
+            .await
+            .unwrap();
+        let kept = first.back_up(&acme).await.unwrap();
+        shipped_through(&cluster, &first, &backup, &acme).await;
+        timely("the first node's shutdown", first.shutdown()).await;
+        let node = cluster.node_from(Settings {
+            backups: Some(backup),
+            backups_scheduled: false,
+            restore_window: Duration::from_secs(24 * 60 * 60),
+            ..cluster.settings()
+        });
+        waiting_the_longest(&node, &acme).await;
+        refused_for(&node, &acme).await;
+
+        let request = RequestId::generate();
+        let restored = match by {
+            RestoreBy::Point => {
+                let point = Point::Position(receipt.position);
+                node.restore(&acme, point, request).await.map(drop)
+            }
+            RestoreBy::Backup => node.restore_backup(&acme, kept.id, request).await.map(drop),
+            RestoreBy::Shipped => node
+                .restore_shipped(&acme, ShippedPoint::Latest, request)
+                .await
+                .map(drop),
+        };
+
+        restored.unwrap_or_else(|error| panic!("{by:?}: {error}"));
+        // Opened again for the write: only a count cleared lets it be.
+        timely("the open", node.tenant(&acme))
+            .await
+            .unwrap()
+            .lose_hold();
+        written(&node, &acme, vec![note(2, "hen", None)])
+            .await
+            .unwrap_or_else(|error| panic!("{by:?}: {error}"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_node_sends_a_write_on_to_the_node_that_took_the_tenant() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let settings = cluster.settings();
+    let taker = settings.node.clone();
+    let other = cluster.node_from(settings);
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    open_panics(&node, &acme).await;
+    open_panics(&node, &acme).await;
+    timely("the other node's open", other.tenant(&acme))
+        .await
+        .unwrap();
+
+    let sent_on = timely("the open here", node.tenant(&acme)).await.map(drop);
+
+    assert!(
+        matches!(&sent_on, Err(NodeError::Elsewhere { holder, .. }) if *holder == taker),
+        "{sent_on:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_that_fails_with_an_error_never_makes_a_tenant_wait() {
+    let cluster = Cluster::new();
+    let first = cluster.node();
+    let acme = tenant("acme");
+    created_with_notes(&first, &acme).await;
+    written(&first, &acme, ten_notes(0)).await.unwrap();
+    timely("the first node's shutdown", first.shutdown()).await;
+    let node = cluster.node();
+    cluster.store.unreadable.store(true, Ordering::SeqCst);
+
+    for _ in 0..4 {
+        let failed = timely("a failing open", node.tenant(&acme)).await.map(drop);
+        assert!(
+            matches!(&failed, Err(error) if !matches!(error, NodeError::WaitingToReopen { .. })),
+            "{failed:?}"
+        );
+    }
+
+    cluster.store.unreadable.store(false, Ordering::SeqCst);
+    timely("the open after", node.tenant(&acme)).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_given_a_panic_as_an_error_counts_it_once() {
+    let cluster = Cluster::new();
+    let first = cluster.node();
+    let acme = tenant("acme");
+    created_with_notes(&first, &acme).await;
+    written(&first, &acme, ten_notes(0)).await.unwrap();
+    timely("the first node's shutdown", first.shutdown()).await;
+    let node = cluster.node();
+    cluster.store.reads_panicked.store(true, Ordering::SeqCst);
+
+    // Counted twice an opening, the second would be refused.
+    for _ in 0..2 {
+        let failed = timely("a failing open", node.tenant(&acme)).await.map(drop);
+        assert!(
+            matches!(&failed, Err(NodeError::Storage(StorageError::Panicked(_)))),
+            "{failed:?}"
+        );
+    }
+
+    let left = refused_for(&node, &acme).await;
+    assert!(left <= Duration::from_secs(5), "{left:?}");
+    cluster.store.reads_panicked.store(false, Ordering::SeqCst);
+    tokio::time::sleep(left + Duration::from_millis(10)).await;
+    let opened = timely("the open after", node.tenant(&acme)).await.unwrap();
+    holds_every_row(&opened, &(0..10).collect::<Vec<_>>());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_tenant_s_panics_are_forgotten() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    open_panics(&node, &acme).await;
+    open_panics(&node, &acme).await;
+    assert_eq!(node.tenants_waiting_to_reopen(), 1);
+
+    assert!(node.drop_tenant(&acme).await.unwrap());
+
+    assert_eq!(node.tenants_waiting_to_reopen(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tenant_opening_or_open_is_never_refused_for_its_earlier_panics() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    waiting_the_longest(&node, &acme).await;
+    refused_for(&node, &acme).await;
+
+    // Only a restore begins an opening meanwhile, and one to a point there
+    // is not leaves the tenant open and its count standing.
+    node.hold_openings(OpeningHeld::Waiting);
+    let restoring = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        let never = Point::At(Utc.with_ymd_and_hms(2200, 1, 1, 0, 0, 0).unwrap());
+        async move { node.restore(&acme, never, RequestId::generate()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let asking = tokio::spawn({
+        let (node, acme) = (node.clone(), acme.clone());
+        async move { node.tenant(&acme).await.map(drop) }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(!asking.is_finished(), "not left waiting for the opening");
+    node.hold_openings(OpeningHeld::Not);
+
+    let asked = timely("the request of an opening tenant", asking).await;
+    asked.unwrap().unwrap();
+    let restored = timely("the restore", restoring).await.unwrap();
+    assert!(
+        matches!(restored, Err(NodeError::NoRestorePoint(_))),
+        "{restored:?}"
+    );
+    assert_eq!(node.tenants_waiting_to_reopen(), 1);
+    timely("the request of an open tenant", node.tenant(&acme))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn restarting_shipping_waits_as_any_request_does() {
+    let (cluster, _, backup) = shipping_cluster();
+    let node = cluster.node_from(Settings {
+        shipping: true,
+        backups: Some(backup),
+        backups_scheduled: false,
+        ..cluster.settings()
+    });
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    waiting_the_longest(&node, &acme).await;
+    let before = node.leases().acquired;
+
+    let restart = node.restart_shipping(&acme, RequestId::generate());
+    let refused = timely("a restart of shipping", restart).await;
+
+    assert!(
+        matches!(refused, Err(NodeError::WaitingToReopen { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(node.leases().acquired, before, "a lease was taken");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tenant_whose_commits_keep_panicking_waits() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    created_with_notes(&node, &acme).await;
+
+    for n in 0..2 {
+        cluster.store.fault(Some(("log", Fault::Panics)));
+        let failed = written(&node, &acme, vec![note(n, "owl", None)]).await;
+        assert!(failed.is_err(), "{failed:?}");
+    }
+
+    refused_for(&node, &acme).await;
+    assert_eq!(
+        node.tenants_given_up(),
+        0,
+        "a commit's panic was counted as a task's"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_commit_the_store_fails_never_makes_a_tenant_wait() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    created_with_notes(&node, &acme).await;
+
+    for n in 0..3 {
+        cluster.store.fault(Some(("log", Fault::RefusedOnce)));
+        let failed = written(&node, &acme, vec![note(n, "owl", None)]).await;
+        assert!(failed.is_err(), "{failed:?}");
+    }
+
+    assert_eq!(node.tenants_waiting_to_reopen(), 0);
+    written(&node, &acme, vec![note(3, "owl", None)])
+        .await
+        .expect("made to wait");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tenant_that_waits_is_told_so_though_its_holder_cannot_be_read() {
+    let cluster = Cluster::new();
+    let coordinator = Arc::new(Unrenewing::new(cluster.coordinator.clone()));
+    let node = node_leasing(&cluster, coordinator.clone(), LEASE);
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    open_panics(&node, &acme).await;
+    open_panics(&node, &acme).await;
+    coordinator.holder_unread.store(true, Ordering::SeqCst);
+
+    refused_for(&node, &acme).await;
+}
+
+#[test]
+fn the_wait_is_told_in_whole_seconds_rounded_up() {
+    for (wait, told) in [(4_999, "in 5s"), (5_000, "in 5s"), (1, "in 1s")] {
+        let refused = NodeError::WaitingToReopen {
+            tenant: tenant("acme"),
+            wait: Duration::from_millis(wait),
+        };
+        let refused = refused.to_string();
+        assert!(refused.ends_with(told), "{refused}");
+    }
+}
+
+/// Write a note to `name` that panics as it is committed, once whoever asked
+/// has gone, beside `held` writes already at a gate.
+async fn commit_panics_unheard(cluster: &Cluster, node: &Node, name: &TenantId, held: usize) {
+    cluster.store.fault(Some(("log", Fault::GatedPanics)));
+    let writing = tokio::spawn({
+        let (node, name) = (node.clone(), name.clone());
+        async move { written(&node, &name, vec![note(100, "owl", None)]).await }
+    });
+    let gated = || cluster.store.gated.load(Ordering::SeqCst) == held + 1;
+    until("the commit at its gate", gated).await;
+    writing.abort();
+    assert!(writing.await.unwrap_err().is_cancelled());
+    cluster.store.log_gate.add_permits(1);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_commit_that_panics_off_the_async_threads_is_counted() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    created_with_notes(&node, &acme).await;
+
+    for n in 0..2 {
+        cluster
+            .store
+            .fault(Some(("log", Fault::PanickedOffThreads)));
+        let failed = written(&node, &acme, vec![note(n, "owl", None)]).await;
+        assert!(failed.is_err(), "{failed:?}");
+    }
+
+    refused_for(&node, &acme).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_commit_that_panics_once_its_caller_has_gone_is_counted_before_the_next_open() {
+    let cluster = Cluster::new();
+    let node = cluster.node();
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    // A first panic, so that the commit's is the one that brings a wait.
+    open_panics(&node, &acme).await;
+    created_schema(&node, &acme).await;
+    commit_panics_unheard(&cluster, &node, &acme, 0).await;
+
+    // Told to the next caller, whose write finds the writer closed.
+    let next = written(&node, &acme, vec![note(1, "owl", None)]).await;
+
+    assert!(next.is_err(), "{next:?}");
+    refused_for(&node, &acme).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_commit_s_panic_and_a_task_s_in_one_opening_count_once() {
+    let cluster = Cluster::new();
+    let node = node_taking_a_backlog(&cluster);
+    let acme = tenant("acme");
+    created_with_notes(&node, &acme).await;
+    cluster.store.fault(Some(("segment", Fault::GatedPanics)));
+    written(&node, &acme, ten_notes(0)).await.unwrap();
+    let flushing = || cluster.store.gated.load(Ordering::SeqCst) == 1;
+    until("the flush at its gate", flushing).await;
+    commit_panics_unheard(&cluster, &node, &acme, 1).await;
+
+    cluster.store.gate.add_permits(1);
+    until("the flush's panic", || node.tenants_given_up() == 1).await;
+
+    // Counted twice, it would wait.
+    assert_eq!(node.tenants_waiting_to_reopen(), 0);
+    timely("the open after", node.tenant(&acme)).await.unwrap();
+}
+
 /// A flush that lands during a lapse asks for a round, and a round is no more
 /// to be run on a hold that may be lost than a flush begun: it comes once
 /// the hold is back.
@@ -3186,6 +3859,8 @@ struct Unrenewing {
     landed: tokio::sync::Notify,
     /// Forgetting what is kept of a removed tenant fails.
     failing_forgets: AtomicBool,
+    /// Asking who holds a tenant fails.
+    holder_unread: AtomicBool,
     /// How many times forgetting it was asked for.
     forgets: AtomicUsize,
     /// How many times forgetting a tenant's old commits was asked for: once
@@ -3389,6 +4064,7 @@ impl Unrenewing {
             hang_after_commit: AtomicBool::new(false),
             landed: tokio::sync::Notify::new(),
             failing_forgets: AtomicBool::new(false),
+            holder_unread: AtomicBool::new(false),
             forgets: AtomicUsize::new(0),
             lose_answers: AtomicUsize::new(0),
             refused_restores: AtomicBool::new(false),
@@ -3534,6 +4210,9 @@ impl Coordinator for Unrenewing {
         }
     }
     async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>, CoordinatorError> {
+        if self.holder_unread.load(Ordering::SeqCst) {
+            return Err(CoordinatorError::Backend("connection reset".into()));
+        }
         self.inner.holder(key).await
     }
     async fn committed(&self, key: &PartitionKey) -> Result<Option<Committed>, CoordinatorError> {
@@ -14479,6 +15158,689 @@ async fn a_restore_that_shared_a_failed_opening_puts_back_lost_files() {
     restoring.await.unwrap().unwrap();
     let opened = node.tenant(&acme).await.unwrap();
     assert!(opened.read(|state| state.get(&notes(), id(1)).is_some()));
+}
+
+/// Held by each test that repairs an index: a node makes one repair at a
+/// time, so that one test's would be another's to wait for.
+static REPAIRING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A segment loaded without its damaged index file is given one again by the
+/// node's own round, with nothing asking the writer to.
+#[tokio::test]
+async fn a_round_gives_a_segment_the_index_file_it_lost() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let settings = |flush_rows| Settings {
+        flush_rows,
+        clustered_above: 4_000,
+        ..cluster.settings()
+    };
+    let node = cluster.node_from(settings(50_000));
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    let rows: Vec<u64> = (1..=4_100).collect();
+    for batch in rows.chunks(500) {
+        let row = |&n: &u64| note(n, "fox", Some(vec![(n as f32).cos(), (n as f32).sin()]));
+        let batch: Vec<Mutation> = batch.iter().map(row).collect();
+        opened.write(batch).await.unwrap();
+    }
+    opened.flush().await.unwrap();
+    drop(opened);
+    node.shutdown().await;
+
+    let files = cluster.store.list("").await.unwrap();
+    let indexes: Vec<_> = files
+        .iter()
+        .filter(|file| file.key.ends_with(".index"))
+        .collect();
+    assert!(!indexes.is_empty(), "no clustered index was made");
+    for index in indexes {
+        let mut bytes = cluster.store.get(&index.key).await.unwrap().to_vec();
+        bytes[5] = 0xff;
+        let damaged = Bytes::from(bytes);
+        cluster.store.put(&index.key, damaged).await.unwrap();
+    }
+
+    // Few rows to a flush, so that the small segments made here are never
+    // merged with the large one, which would index it afresh.
+    let node = cluster.node_from(settings(100));
+    let opened = node.tenant(&acme).await.unwrap();
+    assert_eq!(node.segments().index_missing, 1);
+    // As many rows as make the node flush of itself, each flush having a
+    // round run; one finds another tenant's pass under way and leaves the
+    // repair to the next. Thirty such are fewer rows than the large segment's.
+    for from in (5_000..8_000).step_by(100) {
+        let rows: Vec<Mutation> = (from..from + 100)
+            .map(|n| note(n, "owl", Some(vec![1.0, 0.0])))
+            .collect();
+        opened.write(rows).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if node.segments().index_missing == 0 {
+            return;
+        }
+    }
+    panic!(
+        "no round gave the segment its index file: {} rows passes, a repair waiting {:?}",
+        opened.rows_passes(),
+        opened.writer().index_repair_waits(),
+    );
+}
+
+/// Settings under which a few thousand rows get a clustered index.
+fn indexing(cluster: &Cluster, flush_rows: usize) -> Settings {
+    Settings {
+        flush_rows,
+        clustered_above: 4_000,
+        ..cluster.settings()
+    }
+}
+
+/// Rows `rows` of notes with vectors, written to `held`; the position of the
+/// last write.
+async fn rows_written(held: &Tenant, rows: std::ops::Range<u64>) -> LogPosition {
+    let rows: Vec<u64> = rows.collect();
+    let mut position = None;
+    for batch in rows.chunks(500) {
+        let row = |&n: &u64| note(n, "fox", Some(vec![(n as f32).cos(), (n as f32).sin()]));
+        let batch: Vec<Mutation> = batch.iter().map(row).collect();
+        position = Some(held.write(batch).await.unwrap().position);
+    }
+    position.expect("some rows")
+}
+
+/// [`until`] for what waits on an index build, which takes a debug build
+/// longer than that gives.
+async fn until_repaired(what: &str, holds: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        while !holds() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} never came"));
+}
+
+/// Damage every index file `cluster` holds; returns how many.
+async fn damage_indexes(cluster: &Cluster) -> usize {
+    let files = cluster.store.list("").await.unwrap();
+    let mut damaged = 0;
+    for index in files.iter().filter(|file| file.key.ends_with(".index")) {
+        let mut bytes = cluster.store.get(&index.key).await.unwrap().to_vec();
+        *bytes.last_mut().unwrap() ^= 0xff;
+        cluster
+            .store
+            .put(&index.key, Bytes::from(bytes))
+            .await
+            .unwrap();
+        damaged += 1;
+    }
+    damaged
+}
+
+/// Settings whose timed rounds are an hour apart, so that no test waits one
+/// out.
+fn rounds_an_hour_apart(cluster: &Cluster, flush_rows: usize) -> Settings {
+    Settings {
+        restore_window: Duration::from_secs(24 * 60 * 60),
+        ..indexing(cluster, flush_rows)
+    }
+}
+
+/// A tenant of `cluster`, shut down with one segment whose index file is
+/// damaged.
+async fn lacking_an_index(cluster: &Cluster) -> TenantId {
+    let node = cluster.node_from(rounds_an_hour_apart(cluster, 50_000));
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    rows_written(&opened, 1..4_101).await;
+    opened.flush().await.unwrap();
+    drop(opened);
+    node.shutdown().await;
+    assert_eq!(damage_indexes(cluster).await, 1);
+    acme
+}
+
+/// Move the runtime's clock on by `by`, and leave it running.
+async fn moved_on(by: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    tokio::time::resume();
+}
+
+/// A repair put off, as one that failed, is made when its wait ends, on a
+/// tenant nothing more is written to.
+#[tokio::test]
+async fn a_repair_put_off_is_made_once_its_wait_ends_with_nothing_more_written() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let acme = lacking_an_index(&cluster).await;
+
+    let node = cluster.node_from(rounds_an_hour_apart(&cluster, 100));
+    let opened = node.tenant(&acme).await.unwrap();
+    opened.writer().panic_merges_in_build(true);
+    let rounds = opened.rounds_ended();
+    // A flush, for a round, whose repair fails.
+    rows_written(&opened, 5_000..5_100).await;
+    until_repaired("the round with the failed repair", || {
+        opened.writer().index_repairs_given_up() == 1 && opened.rounds_ended() > rounds
+    })
+    .await;
+    opened.writer().panic_merges_in_build(false);
+    assert_eq!(node.segments().index_missing, 1);
+
+    moved_on(Duration::from_secs(61)).await;
+    until_repaired("a round when the wait ended", || {
+        node.segments().index_missing == 0
+    })
+    .await;
+}
+
+/// A tenant opened with an index file missing already is given it with nothing
+/// written, a wait after the opening and not at once: so that one opened over
+/// and over does not try a repair that fails at each opening.
+#[tokio::test]
+async fn a_tenant_opened_lacking_an_index_is_given_it_after_a_wait_not_at_once() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let acme = lacking_an_index(&cluster).await;
+
+    let node = cluster.node_from(rounds_an_hour_apart(&cluster, 50_000));
+    let opened = node.tenant(&acme).await.unwrap();
+    // A repair begun before the wait is over would fail, and be counted.
+    opened.writer().panic_merges_in_build(true);
+    assert_eq!(node.segments().index_missing, 1);
+    moved_on(Duration::from_secs(30)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        opened.writer().index_repairs_given_up(),
+        0,
+        "tried too soon"
+    );
+    opened.writer().panic_merges_in_build(false);
+
+    moved_on(Duration::from_secs(31)).await;
+    until_repaired("a round a wait after the opening", || {
+        node.segments().index_missing == 0
+    })
+    .await;
+}
+
+/// A tenant restored past two damaged index files is given both again with
+/// nothing written to it and no timed round due: the restore asks for a
+/// round, and each repair that leaves one missing asks for the next.
+#[tokio::test]
+async fn an_idle_restored_tenant_is_given_every_index_it_lost() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let node = cluster.node_from(indexing(&cluster, 50_000));
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    assert!(node
+        .set_restore_window(&acme, Some(Duration::from_secs(60 * 60)))
+        .await
+        .unwrap());
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    rows_written(&opened, 1..4_101).await;
+    opened.flush().await.unwrap();
+    rows_written(&opened, 4_101..8_201).await;
+    opened.flush().await.unwrap();
+    let last = rows_written(&opened, 8_201..8_202).await;
+    drop(opened);
+    node.shutdown().await;
+    assert_eq!(damage_indexes(&cluster).await, 2, "an index for each flush");
+
+    // Its timed rounds are a minute apart.
+    let node = cluster.node_from(indexing(&cluster, 50_000));
+    node.tenant(&acme).await.unwrap();
+    assert_eq!(node.segments().index_missing, 2);
+    node.restore(&acme, Point::Position(last), RequestId::generate())
+        .await
+        .unwrap();
+    until_repaired("an index file for every segment", || {
+        node.segments().index_missing == 0
+    })
+    .await;
+    let opened = node.tenant(&acme).await.unwrap();
+    assert_eq!(opened.rounds_asked_for_indexes(), 1);
+    // The two flushed, repaired where they were, and the row written after
+    // them, which the first repair's commit flushed.
+    assert_eq!(
+        opened.read(|state| state.segments().map(|s| s.rows).collect::<Vec<_>>()),
+        [4_100, 4_100, 1],
+        "merged, so that nothing was repaired"
+    );
+}
+
+/// A restore that leaves no index file missing asks for no round.
+#[tokio::test]
+async fn a_restore_with_no_index_missing_asks_for_no_round() {
+    let cluster = Cluster::new();
+    let node = cluster.node_from(indexing(&cluster, 50_000));
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    assert!(node
+        .set_restore_window(&acme, Some(Duration::from_secs(60 * 60)))
+        .await
+        .unwrap());
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    let last = rows_written(&opened, 1..101).await;
+    opened.flush().await.unwrap();
+    node.restore(&acme, Point::Position(last), RequestId::generate())
+        .await
+        .unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    assert_eq!(opened.rounds_asked_for_indexes(), 0);
+}
+
+/// A tenant restored from a backup whose index file is damaged is given one
+/// with nothing written to it and no timed round due.
+#[tokio::test]
+async fn a_tenant_restored_from_a_backup_is_given_the_index_it_lost() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let backups: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let settings = || Settings {
+        backups: Some(backups.clone()),
+        backups_scheduled: false,
+        ..indexing(&cluster, 50_000)
+    };
+    let node = cluster.node_from(settings());
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    rows_written(&opened, 1..4_101).await;
+    opened.flush().await.unwrap();
+    let backup = node.back_up(&acme).await.unwrap();
+    let kept = backups.list("").await.unwrap();
+    let kept: Vec<_> = kept
+        .iter()
+        .filter(|file| file.key.ends_with(".index"))
+        .collect();
+    assert_eq!(kept.len(), 1, "no index was backed up");
+    let mut bytes = backups.get(&kept[0].key).await.unwrap().to_vec();
+    *bytes.last_mut().unwrap() ^= 0xff;
+    backups.put(&kept[0].key, Bytes::from(bytes)).await.unwrap();
+
+    node.restore_backup(&acme, backup.id, RequestId::generate())
+        .await
+        .unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    assert_eq!(opened.rounds_asked_for_indexes(), 1);
+    until_repaired("the restored segment was given no index", || {
+        node.segments().index_missing == 0
+    })
+    .await;
+}
+
+/// A tenant restored from what was shipped, its index file damaged there,
+/// is given one with nothing written to it and no timed round due.
+#[tokio::test]
+async fn a_tenant_restored_from_what_was_shipped_is_given_the_index_it_lost() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let backups: Arc<dyn Blobs> = Arc::new(ObjectBlobs::new(Arc::new(InMemory::new())));
+    let settings = || Settings {
+        backups: Some(backups.clone()),
+        backups_scheduled: false,
+        shipping: true,
+        ..indexing(&cluster, 50_000)
+    };
+    let node = cluster.node_from(settings());
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    rows_written(&opened, 1..4_101).await;
+    opened.flush().await.unwrap();
+    node.begin_shipping().await.unwrap();
+    rows_written(&opened, 4_101..4_102).await;
+    node.ship_due().await.unwrap();
+    let shipped = backups.list("").await.unwrap();
+    let shipped: Vec<_> = shipped
+        .iter()
+        .filter(|file| file.key.ends_with(".index"))
+        .collect();
+    assert_eq!(shipped.len(), 1, "no index was shipped");
+    let mut bytes = backups.get(&shipped[0].key).await.unwrap().to_vec();
+    *bytes.last_mut().unwrap() ^= 0xff;
+    backups
+        .put(&shipped[0].key, Bytes::from(bytes))
+        .await
+        .unwrap();
+
+    node.restore_shipped(&acme, ShippedPoint::Latest, RequestId::generate())
+        .await
+        .unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    assert_eq!(opened.rounds_asked_for_indexes(), 1);
+    until_repaired("the restored segment was given no index", || {
+        node.segments().index_missing == 0
+    })
+    .await;
+}
+
+/// A tenant whose round finds another's repair under way is woken when that
+/// ends, with nothing written and no timed round due.
+#[tokio::test]
+async fn a_tenant_waiting_for_a_repair_is_woken_when_it_ends() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let node = cluster.node_from(indexing(&cluster, 50_000));
+    let (acme, beta) = (tenant("acme"), tenant("beta"));
+    for id in [&acme, &beta] {
+        node.create_tenant(id).await.unwrap();
+        let opened = node.tenant(id).await.unwrap();
+        opened
+            .write(vec![schema(EmbeddingProvider::None)])
+            .await
+            .unwrap();
+        rows_written(&opened, 1..4_101).await;
+        opened.flush().await.unwrap();
+    }
+    node.shutdown().await;
+    assert_eq!(damage_indexes(&cluster).await, 2);
+
+    let node = cluster.node_from(indexing(&cluster, 100));
+    let first = node.tenant(&acme).await.unwrap();
+    let gate = first.writer().hold_index_repairs();
+    rows_written(&first, 5_000..5_100).await;
+    tokio::time::timeout(Duration::from_secs(30), gate.reached.notified())
+        .await
+        .expect("no repair was begun");
+    // A flush, for a round, which finds the repair taken.
+    let other = node.tenant(&beta).await.unwrap();
+    rows_written(&other, 5_000..5_100).await;
+    until_repaired("the other tenant's wait for the repair", || {
+        vellev_node::tenants_waiting_for_index_repair() == 1
+    })
+    .await;
+    assert_eq!(node.segments().index_missing, 2);
+    gate.release.notify_one();
+    until_repaired("a wake for the tenant that waited", || {
+        node.segments().index_missing == 0
+    })
+    .await;
+}
+
+/// A tenant woken for the repair whose round ends before it comes to take it
+/// does not hold back those waiting behind it.
+#[tokio::test]
+async fn a_tenant_woken_that_makes_no_repair_passes_the_turn_on() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let node = cluster.node_from(indexing(&cluster, 50_000));
+    let tenants = [tenant("acme"), tenant("beta"), tenant("gamma")];
+    for id in &tenants {
+        node.create_tenant(id).await.unwrap();
+        let opened = node.tenant(id).await.unwrap();
+        opened
+            .write(vec![schema(EmbeddingProvider::None)])
+            .await
+            .unwrap();
+        rows_written(&opened, 1..4_101).await;
+        opened.flush().await.unwrap();
+    }
+    node.shutdown().await;
+    assert_eq!(damage_indexes(&cluster).await, 3);
+
+    let node = cluster.node_from(indexing(&cluster, 100));
+    let first = node.tenant(&tenants[0]).await.unwrap();
+    let gate = first.writer().hold_index_repairs();
+    rows_written(&first, 5_000..5_100).await;
+    tokio::time::timeout(Duration::from_secs(30), gate.reached.notified())
+        .await
+        .expect("no repair was begun");
+    // A flush each, for a round that finds the repair taken, in this order.
+    let second = node.tenant(&tenants[1]).await.unwrap();
+    rows_written(&second, 5_000..5_100).await;
+    until_repaired("the second's wait for the repair", || {
+        vellev_node::tenants_waiting_for_index_repair() == 1
+    })
+    .await;
+    let third = node.tenant(&tenants[2]).await.unwrap();
+    rows_written(&third, 5_000..5_100).await;
+    until_repaired("the third's wait for the repair", || {
+        vellev_node::tenants_waiting_for_index_repair() == 2
+    })
+    .await;
+    assert_eq!(node.segments().index_missing, 3);
+    second.writer().spare_merges();
+    gate.release.notify_one();
+    let lacking = |held: &Tenant| held.writer().partition().figures().index_missing;
+    until_repaired("a wake for the tenant behind", || lacking(&third) == 0).await;
+    assert_eq!(lacking(&second), 1);
+}
+
+/// A tenant whose round comes to the repair while another's has it gives up
+/// the place a repair of its own kept in the queue of merge builds, and so
+/// does one with nothing left to repair.
+#[tokio::test]
+async fn a_round_that_makes_no_repair_gives_up_the_place_kept_for_one() {
+    let _alone = REPAIRING.lock().await;
+    // The repair taken by another; then, nothing left missing.
+    for taken in [true, false] {
+        let cluster = Cluster::new();
+        let node = cluster.node_from(indexing(&cluster, 50_000));
+        let (acme, gamma) = (tenant("acme"), tenant("gamma"));
+        for id in [&acme, &gamma] {
+            node.create_tenant(id).await.unwrap();
+            let opened = node.tenant(id).await.unwrap();
+            opened
+                .write(vec![schema(EmbeddingProvider::None)])
+                .await
+                .unwrap();
+        }
+        let opened = node.tenant(&acme).await.unwrap();
+        // Rows of another collection, so that dropping the notes later
+        // leaves the segment less than half dead, with no merge due.
+        let other = CollectionName::new("other").unwrap();
+        let Mutation::CreateCollection(mut made) = schema(EmbeddingProvider::None) else {
+            unreachable!("a collection is made");
+        };
+        made.name = other.clone();
+        opened
+            .write(vec![Mutation::CreateCollection(made)])
+            .await
+            .unwrap();
+        let others = |from: u64, to: u64| -> Vec<Mutation> {
+            (from..to)
+                .map(|n| Mutation::Upsert {
+                    collection: other.clone(),
+                    id: id(n),
+                    properties: json!({ "title": "owl", "n": n })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    vector: None,
+                    only_if_version: None,
+                })
+                .collect()
+        };
+        for from in (10_000..16_000).step_by(500) {
+            opened.write(others(from, from + 500)).await.unwrap();
+        }
+        rows_written(&opened, 1..4_101).await;
+        opened.flush().await.unwrap();
+        drop(opened);
+        node.shutdown().await;
+        assert_eq!(damage_indexes(&cluster).await, 1);
+
+        let node = cluster.node_from(Settings {
+            merge_builds: Some(1),
+            ..indexing(&cluster, 100)
+        });
+        // Another tenant's merge, held with the node's one turn.
+        let merging = node.tenant(&gamma).await.unwrap();
+        let merge = merging.hold_merges_at_plan();
+        for (flushes, from) in (1..).zip((0..400).step_by(100)) {
+            let rows = (from..from + 100).map(|n| note(n, "owl", None));
+            merging.write(rows.collect::<Vec<_>>()).await.unwrap();
+            until_repaired("a flush", || {
+                merging.writer().partition().figures().unmerged == flushes
+            })
+            .await;
+        }
+        tokio::time::timeout(Duration::from_secs(30), merge.reached.notified())
+            .await
+            .expect("no merge was planned");
+
+        let opened = node.tenant(&acme).await.unwrap();
+        opened.write(others(20_000, 20_100)).await.unwrap();
+        until_repaired("a queued repair", || node.merge_builds().asking() == 1).await;
+        // A flush due, and held at its segment's write, so that the queued
+        // repair gives way and no round follows yet.
+        cluster.store.fault(Some(("segment", Fault::Gated)));
+        opened.write(others(20_100, 20_200)).await.unwrap();
+        let held = vellev_node::hold_index_repair_turn().await;
+        assert_eq!(node.merge_builds().asking(), 1, "no place was kept");
+        let held = match taken {
+            true => Some(held),
+            false => {
+                opened
+                    .write(vec![Mutation::DropCollection(notes())])
+                    .await
+                    .unwrap();
+                drop(held);
+                None
+            }
+        };
+        cluster.store.fault(None);
+        cluster.store.gate.add_permits(100);
+        until_repaired("the giving up of the place", || {
+            node.merge_builds().asking() == 0
+        })
+        .await;
+        // A commit alone leaves the count: it is made afresh as segments
+        // change, as by the flush let go, by every round, and as reclaiming
+        // starts or ends.
+        if !taken {
+            assert_eq!(node.segments().index_missing, 0);
+        }
+        drop(held);
+        merge.release.notify_one();
+    }
+}
+
+/// A repair that fails asks for one more round while another segment can be
+/// tried, and for none once each has failed.
+#[tokio::test]
+async fn a_failed_repair_asks_for_a_round_only_while_another_can_be_tried() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let node = cluster.node_from(indexing(&cluster, 50_000));
+    let acme = tenant("acme");
+    node.create_tenant(&acme).await.unwrap();
+    assert!(node
+        .set_restore_window(&acme, Some(Duration::from_secs(60 * 60)))
+        .await
+        .unwrap());
+    let opened = node.tenant(&acme).await.unwrap();
+    opened
+        .write(vec![schema(EmbeddingProvider::None)])
+        .await
+        .unwrap();
+    rows_written(&opened, 1..4_101).await;
+    opened.flush().await.unwrap();
+    rows_written(&opened, 4_101..8_201).await;
+    opened.flush().await.unwrap();
+    let last = rows_written(&opened, 8_201..8_202).await;
+    drop(opened);
+    node.shutdown().await;
+    assert_eq!(damage_indexes(&cluster).await, 2);
+
+    let node = cluster.node_from(indexing(&cluster, 50_000));
+    node.tenant(&acme).await.unwrap();
+    cluster.store.fault(Some(("index", Fault::Fails)));
+    node.restore(&acme, Point::Position(last), RequestId::generate())
+        .await
+        .unwrap();
+    let opened = node.tenant(&acme).await.unwrap();
+    let writer = opened.writer().clone();
+    until_repaired("a try at the second segment", || {
+        writer.index_repairs_given_up() == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(writer.index_repairs_given_up(), 2);
+    assert_eq!(node.segments().index_missing, 2);
+    cluster.store.fault(None);
+}
+
+/// One tenant's index repair, held, keeps no other tenant's rows pass from
+/// being made.
+#[tokio::test]
+async fn a_repair_under_way_holds_up_no_other_tenants_rows_pass() {
+    let _alone = REPAIRING.lock().await;
+    let cluster = Cluster::new();
+    let node = cluster.node_from(indexing(&cluster, 50_000));
+    let (acme, beta) = (tenant("acme"), tenant("beta"));
+    for id in [&acme, &beta] {
+        node.create_tenant(id).await.unwrap();
+        let opened = node.tenant(id).await.unwrap();
+        opened
+            .write(vec![schema(EmbeddingProvider::None)])
+            .await
+            .unwrap();
+        opened.flush().await.unwrap();
+    }
+    let opened = node.tenant(&acme).await.unwrap();
+    rows_written(&opened, 1..4_101).await;
+    opened.flush().await.unwrap();
+    drop(opened);
+    node.shutdown().await;
+    assert_eq!(damage_indexes(&cluster).await, 1);
+
+    let node = cluster.node_from(indexing(&cluster, 100));
+    let opened = node.tenant(&acme).await.unwrap();
+    let gate = opened.writer().hold_index_repairs();
+    // A flush, for a round, which comes to the repair and is held there.
+    rows_written(&opened, 5_000..5_100).await;
+    tokio::time::timeout(Duration::from_secs(30), gate.reached.notified())
+        .await
+        .expect("no repair was begun");
+
+    let other = node.tenant(&beta).await.unwrap();
+    let passes = other.rows_passes();
+    let mut made = false;
+    // Each of these flushes has a round run; other tests' passes, one at a
+    // time in the process, may be under way at many of them.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut from = 10_000;
+    while !made && std::time::Instant::now() < deadline {
+        rows_written(&other, from..from + 100).await;
+        from += 100;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        made = other.rows_passes() > passes;
+    }
+    assert!(made, "no rows pass while another tenant's repair was held");
+    assert_eq!(node.segments().index_missing, 1, "the repair was not held");
+    gate.release.notify_one();
+    until_repaired("the repair's commit", || node.segments().index_missing == 0).await;
 }
 
 /// DW-1058. Once a second writer opens, even under the same node's name, a

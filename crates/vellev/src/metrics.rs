@@ -1234,6 +1234,11 @@ impl Collector for Counted {
                 held.full_unclustered as u64,
             ),
             (
+                "segments_index_missing",
+                "Segments with vectors due a clustered index that lack its index file, as after a restore that passed a damaged one over: until it is built, searched by a scan, or by an index held in memory alone. One too large to build under the node's limits stays counted",
+                held.index_missing as u64,
+            ),
+            (
                 "merge_cap_short",
                 "1 while a merge build's share of VELLEV_MERGE_BUILD_BYTES holds too few rows for a merge to reach twice what gets a clustered index, 0 otherwise",
                 u64::from(node.merge_cap_short()),
@@ -1354,6 +1359,13 @@ impl Collector for Counted {
             "Tenants given up as their maintenance or their flush task panicked, and opened afresh for the next caller: a merge lost so is in no count of merges stopped",
             None,
             counter.metric_type(),
+        )?)?;
+        let gauge = gauge_of(node.tenants_waiting_to_reopen());
+        gauge.encode(encoder.encode_descriptor(
+            "tenants_waiting_to_reopen",
+            "Tenants not opened here for now, as their opens or their tasks panicked more than once lately",
+            None,
+            gauge.metric_type(),
         )?)?;
         let counter = ConstCounter::new(merges.stopped_for_budget);
         counter.encode(encoder.encode_descriptor(
