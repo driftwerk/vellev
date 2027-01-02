@@ -40,6 +40,25 @@ merges committed, and `vellev_merge_rows_lost_total`, the rows of segments
 merges built and then did not commit, or whose commit was not known to have
 landed. A build that ended before its segment was whole is not counted.
 
+A backup asked for under a request name (`x-vellev-request`) is made once: the
+name is kept in the backup's record, and asked for again within a day it
+is answered with that backup, and nothing is copied. Asked for while the first
+is being made it is answered `503` with `Retry-After: 5`, to be asked again
+under the same name, where an unnamed ask is still a `409`; the same name
+with other settings is refused (422). `Tenant::back_up` and
+`back_up_choosing` of the client now name every backup, so a backup asked for
+while another is made, or tried again after its answer was lost, no longer
+fails at once with a conflict or makes a second one: the call waits for the
+first, for up to `Options::backup_wait` (an hour by default; it does not use up
+the request's tries), and is answered with the backup it made. This reaches
+`vellev backup take`, which waits without printing. A name asked for lists the
+tenant's backup records and reads those of the last day. New: `Tenant::back_up_as` and `back_up_choosing_as`,
+which take the caller's own name, to be kept across calls or a restart, and
+`Options::backup_wait`. A node of the release before ignores the name, so during
+a rolling deploy a repeat that lands on one makes another backup. The record
+gains a field, `request`, that the release before ignores. See
+`docs/runbook.md`.
+
 A node that has panicked on a tenant twice or more lately, opening it,
 committing to it or in its flush or maintenance task, waits before it opens it
 again, from 5 seconds up to 5 minutes. A write, or starting shipping again, is

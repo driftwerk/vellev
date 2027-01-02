@@ -870,6 +870,13 @@ call "http://127.0.0.1:8080/v1/tenants/acme/backups"                      # list
 call -X POST "http://127.0.0.1:8080/v1/tenants/acme/restore" -d '{"backup":"<id>"}'
 ```
 
+A backup asked for under an `x-vellev-request` name, as the client crate names
+every one, is made once: asked for again within a day, with the same settings,
+it is answered with the backup it made; asked for while the first is being
+made it is answered `503` with `Retry-After`, to be asked again under the same
+name; asked for with other settings under the name it is refused (422).
+Without a name a backup is made each time.
+
 A cluster that has lost a tenant takes it up again from a backup only when
 told to adopt it. Listing the backups of a tenant the cluster does not
 have, or has and has never written to, lists every backup kept under that
@@ -910,7 +917,7 @@ anything: it fails at restore for as long as it is kept.
 The same from the command line, with an admin key in `VELLEV_API_KEY`:
 
 ```sh
-vellev backup --tenant acme take
+vellev backup --tenant acme take                                # waits out a backup under way, up to an hour
 vellev backup --tenant acme list
 vellev backup --tenant acme points
 vellev backup --tenant acme restore --at 2026-10-07T08:00:00Z   # or --position N, or --backup ID
