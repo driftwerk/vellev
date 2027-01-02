@@ -517,6 +517,13 @@ merges have no such limit. A share that holds, halved, under 400,000 rows of
 `vellev_segments_full_unclustered` counts the segments too large to merge
 that are searched by a scan.
 
+A restore that finds a segment's index file damaged goes on without it. The
+segment is searched by a scan until the node builds the index again, one
+segment at a time, between its merges and under the same limits.
+`vellev_segments_index_missing` counts the segments without the file. One too
+large to build under those limits is logged, searched by a scan and counted
+for good.
+
 Merges are also held to what the node is measured to hold. While its
 anonymous memory is at or past `VELLEV_MEMORY_HARD_LINE_PERCENT` (85) of the
 cgroup's `memory.max`, the node stops the merge planned last, a `compact`

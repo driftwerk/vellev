@@ -584,6 +584,70 @@ async fn segments_are_reported_by_whether_they_are_clustered() {
     served.stop().await;
 }
 
+/// VEL-84: a segment held without the index file it is due is counted on
+/// /metrics, and no longer once it has been given one.
+#[tokio::test]
+async fn a_segment_missing_its_index_file_is_counted() {
+    let cluster = Cluster::new();
+    // One index for a few thousand rows, and nothing sweeps.
+    let settings = |settings| Settings {
+        memory: None,
+        clustered_above: 4_000,
+        ..settings
+    };
+    let acme = TenantId::new("acme").unwrap();
+    let served = cluster.serve_unstarted_with(settings).await;
+    note_in(&served, "acme", 1).await;
+    let tenant = served.node.tenant(&acme).await.unwrap();
+    let rows: Vec<u64> = (2..=4_100).collect();
+    for batch in rows.chunks(500) {
+        let row = |&n: &u64| vellev_storage::Mutation::Upsert {
+            collection: vellev_core::CollectionName::new("notes").unwrap(),
+            id: vellev_core::ObjectId(uuid::Uuid::from_u128(u128::from(n))),
+            properties: json!({ "title": "fox", "n": n })
+                .as_object()
+                .unwrap()
+                .clone(),
+            vector: Some(vec![(n as f32).cos(), (n as f32).sin()]),
+            only_if_version: None,
+        };
+        tenant
+            .write(batch.iter().map(row).collect::<Vec<_>>())
+            .await
+            .unwrap();
+    }
+    tenant.flush().await.unwrap();
+    drop(tenant);
+    served.stop().await;
+
+    let blobs = cluster.blobs();
+    let files = blobs.list("").await.unwrap();
+    let indexes: Vec<_> = files
+        .iter()
+        .filter(|file| file.key.ends_with(".index"))
+        .collect();
+    assert!(!indexes.is_empty(), "no clustered index was made");
+    for index in indexes {
+        // The last byte, so that the checksum no longer holds.
+        let mut bytes = blobs.get(&index.key).await.unwrap().to_vec();
+        *bytes.last_mut().unwrap() ^= 0xff;
+        blobs.put(&index.key, bytes.into()).await.unwrap();
+    }
+
+    let served = cluster.serve_unstarted_with(settings).await;
+    let tenant = served.node.tenant(&acme).await.unwrap();
+    let missing = |served: &Served| {
+        let text = served.app.metrics().encoded();
+        sample(&text, "vellev_segments_index_missing", &[])
+    };
+    assert_eq!(missing(&served), Some(1.0));
+    let repaired = tenant.writer().indexes_pass(&|| false).await.unwrap();
+    assert!(repaired.is_some(), "the segment was given no index file");
+    assert_eq!(missing(&served), Some(0.0));
+    drop(tenant);
+    served.stop().await;
+}
+
 /// Write `acme` three notes and `beta` one, with vectors supplied.
 async fn two_tenants(served: &Served) {
     served.with_notes(supplied()).await;

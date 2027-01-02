@@ -595,6 +595,7 @@ impl Node {
             .await?;
         claim.still()?;
         let position = prepared.commit().await.map_err(told)?;
+        opened.work.round_for_missing_indexes();
         // Only of a try that made the restore: one that ended unrecorded and
         // was asked again is not what the answer then given came from.
         *newest.lock().expect("newest lock") = Told {
@@ -779,6 +780,7 @@ impl Node {
         }
         claim.still()?;
         let position = prepared.commit().await.map_err(told)?;
+        opened.work.round_for_missing_indexes();
         let restored = Restored {
             restore,
             incarnation: opened.work.writer.partition().incarnation(),

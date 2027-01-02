@@ -1,7 +1,7 @@
 //! One node's part in the database: the tenants it writes for, each opened
 //! when first asked for and written to through one shared queue.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -217,6 +217,10 @@ pub struct Settings {
     /// How many merge builds at once. `None` is derived from
     /// `merge_build_bytes`, or [`MERGE_BUILDS`] without one.
     pub merge_builds: Option<usize>,
+    /// How many rows a segment has before it is given a clustered index:
+    /// for tests that need one of few rows.
+    #[doc(hidden)]
+    pub clustered_above: usize,
     /// The most rows a tenant holds in memory unflushed: once it holds
     /// them, a write is refused, [`NodeError::Backlogged`], until a flush
     /// goes through. They pile up while flushes fail, as one does whose
@@ -546,6 +550,7 @@ impl Settings {
             flush_rows: 50_000,
             merge_build_bytes: None,
             merge_builds: None,
+            clustered_above: CLUSTERED_ABOVE,
             backlog_rows: None,
             unflushed_bytes: None,
             waiting_bytes: None,
@@ -1201,6 +1206,10 @@ struct Settling {
     maintained: AtomicU64,
     /// Passes over its segments' rows made.
     rows_passes: AtomicU64,
+    /// Rounds asked for because a restore left an index file missing.
+    index_rounds: AtomicU64,
+    /// Maintenance rounds run to their end, however they ended.
+    rounds_ended: AtomicU64,
 }
 
 /// A flush under way, from before it starts until it is counted. One
@@ -1623,6 +1632,20 @@ impl Tenant {
         self.work.writer.hold_merges_as_asked()
     }
 
+    /// Have the hold on the tenant run out as it stands, not lost, until a
+    /// renewal moves it on, and its maintenance look at once. For tests.
+    #[doc(hidden)]
+    pub fn lapse_hold(&self) {
+        *self.work.deadline() = Instant::now();
+        self.work.round_due.notify_one();
+    }
+
+    /// How many maintenance rounds have run to their end. For tests.
+    #[doc(hidden)]
+    pub fn rounds_ended(&self) -> u64 {
+        self.work.settling.rounds_ended.load(Ordering::SeqCst)
+    }
+
     /// Lose the hold on the tenant with its lease left as it is, as a
     /// shutdown whose release hangs does. For tests.
     #[doc(hidden)]
@@ -1647,6 +1670,13 @@ impl Tenant {
     #[doc(hidden)]
     pub fn rows_passes(&self) -> u64 {
         self.work.settling.rows_passes.load(Ordering::SeqCst)
+    }
+
+    /// How many rounds restores have asked for because they left an index
+    /// file missing. For tests.
+    #[doc(hidden)]
+    pub fn rounds_asked_for_indexes(&self) -> u64 {
+        self.work.settling.index_rounds.load(Ordering::SeqCst)
     }
 
     /// How many times writes refused for dead rows have woken the round that
@@ -2235,6 +2265,7 @@ impl Tenant {
             .restore_recorded(head.as_ref(), restore.clone(), adopting)
             .await
             .map_err(|error| self.work.told(error))?;
+        self.work.round_for_missing_indexes();
         Ok(Restored {
             restore,
             incarnation: self.work.writer.partition().incarnation(),
@@ -2659,9 +2690,56 @@ impl TenantWork {
     async fn rows_passed(&self) {
         if let Ok(_one) = ROWS_PASSES.try_acquire() {
             self.settling.rows_passes.fetch_add(1, Ordering::SeqCst);
-            if let Err(error) = self.writer.rows_pass().await {
+            if let Err(error) = self.writer.curves_pass().await {
                 tracing::warn!(tenant = %self.id, %error, "the curves of segments' rows were not made");
             }
+        }
+    }
+
+    /// Ask for a round now if a segment lacks its index file, as after a
+    /// restore that passed over a damaged one: the next timed round may be
+    /// an hour off. A tenant with none missing is not woken.
+    fn round_for_missing_indexes(&self) {
+        if self.writer.partition().figures().index_missing > 0 {
+            self.settling.index_rounds.fetch_add(1, Ordering::SeqCst);
+            self.round_due.notify_one();
+        }
+    }
+
+    /// Give a segment the index file it lacks, if no other tenant is being
+    /// given one: once the round's merges are done, as the build takes a
+    /// turn among the node's merge builds. A tenant that finds another's
+    /// repair under way is woken when it ends. While others are missing
+    /// still, one given asks for another round at once, and one that failed
+    /// or was stopped does only if another segment can be tried now.
+    async fn reindexed(&self) {
+        let missing = || self.writer.partition().figures().index_missing;
+        // The permit is for those with something to repair. A place kept in
+        // the queue of merge builds is given up where none is made now, as a
+        // turn granted it would sit idle.
+        if missing() == 0 {
+            self.writer.give_up_repair_place();
+            return;
+        }
+        let Some(_turn) = RepairTurn::take(&self.writer, &self.round_due) else {
+            self.writer.give_up_repair_place();
+            return;
+        };
+        let flush_due = || self.flush_due();
+        let (before, given_up) = (missing(), self.writer.index_repairs_given_up());
+        let repaired = self.writer.indexes_pass(&flush_due).await;
+        if let Err(error) = &repaired {
+            tracing::warn!(tenant = %self.id, %error, "a segment was not given its index file");
+        }
+        // A file a read copy lacked alone is taken up with no commit.
+        let after = missing();
+        let went_on = after > 0 && (matches!(repaired, Ok(Some(_))) || after < before);
+        // The one given up on waits now, so this comes to each in turn once
+        // and then asks no more.
+        let next =
+            self.writer.index_repairs_given_up() > given_up && self.writer.index_repair_due();
+        if went_on || next {
+            self.round_due.notify_one();
         }
     }
 
@@ -2821,6 +2899,7 @@ impl TenantWork {
             return Ok(Some(0));
         };
         self.rows_passed().await;
+        self.reindexed().await;
         Ok(Some(deleted))
     }
 
@@ -3613,6 +3692,96 @@ struct FlushCounts {
 /// clustered segment of every tenant needs one.
 static ROWS_PASSES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
+/// One index repair at a time on this node, apart from [`ROWS_PASSES`]: a
+/// repair waits for its turn, builds and uploads, and no other tenant's
+/// curves wait that out. A curve pass counts itself against the node's
+/// merge memory, as the repair's build does.
+static INDEX_REPAIRS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// The tenants that found [`INDEX_REPAIRS`] taken, first come first: the end
+/// of each round that finds it free wakes the first that still lacks an index
+/// file, the round that held it and one woken that did not come to take it
+/// alike: see [`pass_on`].
+static REPAIRS_WAITING: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
+
+type Waiting = (Weak<Writer>, Weak<tokio::sync::Notify>);
+
+fn repairs_waiting() -> std::sync::MutexGuard<'static, VecDeque<Waiting>> {
+    REPAIRS_WAITING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The node's one index repair, held. Dropping it wakes nobody: the end of
+/// the round that held it does, by [`pass_on`].
+struct RepairTurn(#[allow(dead_code)] tokio::sync::SemaphorePermit<'static>);
+
+impl RepairTurn {
+    /// The turn for the tenant of `writer`, or `None`, the tenant noted to
+    /// be woken through `round_due`, if another's repair has it. Both under
+    /// the queue's lock, so that no [`pass_on`] comes between the two.
+    fn take(writer: &Arc<Writer>, round_due: &Arc<tokio::sync::Notify>) -> Option<Self> {
+        let mut waiting = repairs_waiting();
+        let of_this = |(other, _): &Waiting| std::ptr::eq(other.as_ptr(), Arc::as_ptr(writer));
+        match INDEX_REPAIRS.try_acquire() {
+            Ok(permit) => {
+                waiting.retain(|one| !of_this(one));
+                Some(Self(permit))
+            }
+            Err(_) => {
+                if !waiting.iter().any(of_this) {
+                    waiting.push_back((Arc::downgrade(writer), Arc::downgrade(round_due)));
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Wake the first tenant waiting that still lacks an index file, taking it
+/// and any before it off the queue.
+fn wake_first(waiting: &mut VecDeque<Waiting>) {
+    while let Some((writer, round_due)) = waiting.pop_front() {
+        let (Some(writer), Some(round_due)) = (writer.upgrade(), round_due.upgrade()) else {
+            continue;
+        };
+        if writer.partition().figures().index_missing > 0 {
+            round_due.notify_one();
+            break;
+        }
+    }
+}
+
+/// Wake the next tenant waiting for the repair, if nothing has it: one woken
+/// before may not have come to take it.
+fn pass_on() {
+    let mut waiting = repairs_waiting();
+    if INDEX_REPAIRS.available_permits() > 0 {
+        wake_first(&mut waiting);
+    }
+}
+
+/// [`pass_on`] as a round is left, however it ends, and count the round.
+struct PassesOn<'a>(&'a AtomicU64);
+
+impl Drop for PassesOn<'_> {
+    fn drop(&mut self) {
+        pass_on();
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Held by a tenant's maintenance task: as it ends, aborted or not, the
+/// tenant waits for the repair no longer, and the next is woken.
+struct LeavesRepairs(Weak<Writer>);
+
+impl Drop for LeavesRepairs {
+    fn drop(&mut self) {
+        repairs_waiting().retain(|(writer, _)| !writer.ptr_eq(&self.0));
+        pass_on();
+    }
+}
+
 /// The node's one rows pass at a time, held: no tenant of this process
 /// makes a rows pass, nor counts one, until it is dropped. Waits for a pass
 /// under way to end first. Nothing in the node calls it. For tests that
@@ -3626,6 +3795,32 @@ pub async fn hold_rows_passes() -> RowsPassesHeld {
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct RowsPassesHeld(#[allow(dead_code)] tokio::sync::SemaphorePermit<'static>);
+
+/// The node's one index repair held: no tenant of this process is given an
+/// index file until it is dropped. Waits for a repair under way to end
+/// first. Nothing in the node calls it. For tests that show what a round
+/// does when another tenant's repair is under way.
+#[doc(hidden)]
+pub async fn hold_index_repair_turn() -> IndexRepairHeld {
+    IndexRepairHeld(INDEX_REPAIRS.acquire().await.expect("never closed"))
+}
+
+/// How many tenants of this process are waiting for the index repair. For
+/// tests that order what they do on one being there.
+#[doc(hidden)]
+pub fn tenants_waiting_for_index_repair() -> usize {
+    let waiting = repairs_waiting();
+    let there = waiting
+        .iter()
+        .filter(|(writer, _)| writer.strong_count() > 0);
+    there.count()
+}
+
+/// The index repair of this process held: see [`hold_index_repair_turn`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct IndexRepairHeld(#[allow(dead_code)] tokio::sync::SemaphorePermit<'static>);
+
 /// The segments the tenants this node writes hold: those with an index file
 /// (a clustered vector index for at least one of their collections) and the
 /// rest, each with their rows as written: rows since replaced or deleted
@@ -3645,6 +3840,9 @@ pub struct Segments {
     /// Segments left as full, to be merged with no other, that have vectors
     /// with no clustered index.
     pub full_unclustered: usize,
+    /// Segments with vectors due a clustered index that lack its file, as a
+    /// restore that passed a damaged one over leaves them.
+    pub index_missing: usize,
 }
 
 pub use vellev_storage::Probes;
@@ -3659,6 +3857,7 @@ impl Segments {
         self.unmerged_rows += figures.unmerged_rows;
         self.probes += figures.probes;
         self.full_unclustered += figures.full_unclustered;
+        self.index_missing += figures.index_missing;
     }
 }
 
@@ -6007,6 +6206,7 @@ impl Inner {
                 .merging_with(Merging {
                     flush_rows: *flush_rows,
                     build_at_most: self.settings.build_at_most(),
+                    clustered_above: self.settings.clustered_above,
                     ..Merging::default()
                 })
                 .merging_among(self.merge_builds.clone())
@@ -6310,9 +6510,26 @@ impl Inner {
             given_up: self.given_up.clone(),
             panicked: self.panicked.clone(),
         };
+        let leaves = LeavesRepairs(Arc::downgrade(&work.writer));
+        // When to try for a missing index file again: see
+        // [`Writer::index_repair_due_in`]. Read at the opening and after each
+        // round, so that one put off is tried with nothing written, and one
+        // missing at the opening a wait after it, not at once.
+        let repair_due = |work: &TenantWork| {
+            let wait = work.writer.index_repair_due_in();
+            wait.map(|wait| Instant::now() + wait)
+        };
+        let mut repair_at = repair_due(work);
+        // How long until a repair is due, if one is: no longer than a round
+        // is waited for.
+        let repair_in = move |at: Option<Instant>| {
+            at.map_or(every, |at| {
+                every.min(at.saturating_duration_since(Instant::now()))
+            })
+        };
         let work = Arc::downgrade(work);
         let maintaining = tokio::spawn(async move {
-            let _ends = ends;
+            let (_ends, _leaves) = (ends, leaves);
             // A flush told of in a lapse, its round yet to run. A hold back
             // by the next look would otherwise wait for `every`.
             let mut told = false;
@@ -6325,11 +6542,17 @@ impl Inner {
                     Some(work) if !work.held() => lapsed_every,
                     _ if told => Duration::ZERO,
                     Some(work) if work.writer.clean_unfinished() => {
-                        let due = every.saturating_sub(rounded.elapsed());
+                        // A repair due sooner is waited for, and is not a
+                        // clean's time to come again: a round runs it.
+                        let due = every
+                            .saturating_sub(rounded.elapsed())
+                            .min(repair_in(repair_at));
                         again = CLEAN_AGAIN_AFTER < due;
                         due.min(CLEAN_AGAIN_AFTER)
                     }
-                    _ => every.saturating_sub(rounded.elapsed()),
+                    _ => every
+                        .saturating_sub(rounded.elapsed())
+                        .min(repair_in(repair_at)),
                 };
                 // Told, or only time to look: either way a round is run.
                 told |= tokio::time::timeout(wait, flushed.notified()).await.is_ok();
@@ -6340,6 +6563,8 @@ impl Inner {
                     return;
                 }
                 if !work.held() {
+                    // It may have been woken for the repair.
+                    pass_on();
                     continue;
                 }
                 if again && !told {
@@ -6351,6 +6576,7 @@ impl Inner {
                 }
                 told = false;
                 let through = work.settling.flushed.load(Ordering::SeqCst);
+                let _passes_on = PassesOn(&work.settling.rounds_ended);
                 let maintained = work.maintained(coordinator.as_ref(), restore_window, grace);
                 match maintained.await {
                     Ok(None) => {}
@@ -6364,6 +6590,7 @@ impl Inner {
                     }
                     Err(error) => tracing::warn!(tenant = %work.id, %error, "compaction failed"),
                 }
+                repair_at = repair_due(&work);
                 rounded = Instant::now();
             }
         });
@@ -6779,6 +7006,7 @@ mod segment_tests {
                 unmerged_rows: 250_000,
                 probes: Probes::default(),
                 full_unclustered: 3,
+                index_missing: 0,
             }
         );
     }
