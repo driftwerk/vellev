@@ -1349,6 +1349,16 @@ impl SimCoordinator {
         )
     }
 
+    /// Where a read of a node of the earlier release, after `after`, begins
+    /// so that its limit is met by rows it still has: after the last row it
+    /// forgot, if that is later.
+    fn after(&self, after: LogPosition) -> LogPosition {
+        match *self.forgotten_below.lock().unwrap() {
+            Some(below) if below.0.saturating_sub(1) > after.0 => LogPosition(below.0 - 1),
+            _ => after,
+        }
+    }
+
     /// The rows a read gives of a node of the earlier release: none of
     /// those it forgot.
     fn visible(
@@ -1694,9 +1704,14 @@ impl Coordinator for SimCoordinator {
         after: vellev_storage::coordinator::LogPosition,
         limit: usize,
     ) -> Result<Vec<vellev_storage::coordinator::RestorePoint>, CoordinatorError> {
+        let read_after = if self.earlier_release() {
+            self.after(after)
+        } else {
+            after
+        };
         let mut rows = self
             .clean
-            .commits_after(key, incarnation, after, limit)
+            .commits_after(key, incarnation, read_after, limit)
             .await?;
         if self.earlier_release() {
             rows = self.visible(rows);
@@ -1736,11 +1751,14 @@ impl Coordinator for SimCoordinator {
                 let after = seen.unwrap_or(LogPosition(base.0.saturating_sub(1)));
                 let rows = self
                     .clean
-                    .commits_after(key, incarnation, after, limit)
+                    .commits_after(key, incarnation, self.after(after), limit)
                     .await?;
                 self.visible(rows)
             }
             _ => {
+                // Fenced, a stale read is refused before it gives a row; one
+                // that is not stale begins above what the earlier release
+                // forgot, and is given all it asks for.
                 let rows = self
                     .clean
                     .commits_to_ship(key, incarnation, base, seen, limit)
