@@ -1146,6 +1146,9 @@ struct Sampled {
     clustered_rows: HashMap<String, u64>,
     clustered_merges_seen: u64,
     allocated_peak: u64,
+    /// A [`memory_sample`] taken as that peak was seen: the sampler looks
+    /// every 250 ms, and the series only every 10 s.
+    allocated_peak_sample: Value,
     rss_anon_peak: u64,
     unflushed_rows_peak: usize,
     unflushed_bytes_peak: usize,
@@ -1159,6 +1162,63 @@ struct Sampled {
     /// What the node holds, as it reckons it and as it really is, every
     /// 10 s: for telling where memory goes past the budget.
     memory: Vec<Value>,
+}
+
+impl Sampled {
+    /// Note `bytes` allocated, and keep what `sample` takes if that is a new
+    /// peak.
+    fn allocated(&mut self, bytes: u64, sample: impl FnOnce() -> Value) {
+        if bytes > self.allocated_peak {
+            self.allocated_peak = bytes;
+            self.allocated_peak_sample = sample();
+        }
+    }
+}
+
+/// What `node` holds `at` seconds into the soak, as it reckons it and as it
+/// really is.
+fn memory_sample(node: &Node, at: f64, freeing_peak: usize) -> Value {
+    let (mut writers_resident, mut writers) = (0, 0);
+    for (_, figures) in node.tenant_figures() {
+        writers_resident += figures.resident;
+        writers += 1;
+    }
+    let held = GLOBAL.held();
+    let census = node.census().holding;
+    let merges = node.merges();
+    let let_go = node.let_go();
+    let builds = node.merge_builds();
+    json!({
+        "t": at,
+        "allocated": held.map(|held| held.allocated),
+        "allocator_resident": held.map(|held| held.resident),
+        "rss_anon": rss_anon(),
+        "resident_now": node.resident(),
+        "writers_now": writers,
+        "writers_resident_now": writers_resident,
+        "census_writers": census.writers,
+        "census_copies": census.copies,
+        "census_resident": census.resident,
+        "census_largest": census.largest,
+        // Neither of the two figures above counts what these three do.
+        "loading": node.loading(),
+        "flush_build_bytes": builds.flush_build_bytes(),
+        "abandoned": builds.abandoned(),
+        "merge_builds_under_way": builds.under_way(),
+        "draining": merges.draining,
+        "commits_waiting": merges.waiting_to_commit,
+        "freeing": node.freeing(),
+        "freeing_peak": freeing_peak,
+        "largest_merge_build": merges.largest,
+        "unflushed_bytes": node.flushing().unflushed_bytes,
+        // A tenant taken out to be let go is held and no longer counted:
+        // only these totals, moving, tell of one.
+        "let_go_budget": let_go.for_budget,
+        "let_go_idle": let_go.idle,
+        "sweeps": node.sweeps(),
+        "kept_by_sweeps": node.tenants_kept_by_sweeps(),
+        "stopped_for_budget": merges.stopped_for_budget,
+    })
 }
 
 /// How a read was answered.
@@ -2929,6 +2989,7 @@ fn reported(
                     "budget": at_end.let_go_budget - before.let_go_budget },
         "memory": {
             "baseline_allocated": baseline_allocated, "allocated_peak": sampled.allocated_peak,
+            "allocated_peak_sample": sampled.allocated_peak_sample,
             "baseline_rss_anon": baseline_rss_anon, "rss_anon_peak": sampled.rss_anon_peak,
             "cgroup_peak_of_the_whole_process": cgroup_peak(),
             "draining_peak": sampled.draining_peak,
@@ -3332,7 +3393,11 @@ async fn arm(bench: Bench, running: Running) {
                 tick += 1;
                 let mut s = sampled.lock().unwrap();
                 if let Some(held) = GLOBAL.held() {
-                    s.allocated_peak = s.allocated_peak.max(held.allocated as u64);
+                    let at = started.elapsed().as_secs_f64();
+                    let freeing_peak = s.freeing_peak;
+                    s.allocated(held.allocated as u64, || {
+                        memory_sample(&node, at, freeing_peak)
+                    });
                 }
                 if let Some(anon) = rss_anon() {
                     s.rss_anon_peak = s.rss_anon_peak.max(anon);
@@ -3348,7 +3413,6 @@ async fn arm(bench: Bench, running: Running) {
                 s.freeing_peak = s.freeing_peak.max(freeing);
                 let at = started.elapsed().as_secs_f64();
                 let above = vellev_storage::Merging::default().clustered_above as u64;
-                let (mut writers_resident, mut writers) = (0, 0);
                 for (tenant, figures) in node.tenant_figures() {
                     let tenant = tenant.to_string();
                     s.tenant_unflushed_peak = s.tenant_unflushed_peak.max(figures.unflushed);
@@ -3360,8 +3424,6 @@ async fn arm(bench: Bench, running: Running) {
                     {
                         s.clustered_merges_seen += 1;
                     }
-                    writers_resident += figures.resident;
-                    writers += 1;
                     if tick.is_multiple_of(40) {
                         let segments = (figures.clustered + figures.plain) as f64;
                         let point = (at, segments, figures.unmerged_rows as f64);
@@ -3372,36 +3434,8 @@ async fn arm(bench: Bench, running: Running) {
                     if let Some((stolen, all)) = cpu_ticks() {
                         s.steal.push((at, stolen, all));
                     }
-                    let held = GLOBAL.held();
-                    let census = node.census().holding;
-                    let merges = node.merges();
-                    let let_go = node.let_go();
                     let freeing_peak = s.freeing_peak;
-                    s.memory.push(json!({
-                        "t": at,
-                        "allocated": held.map(|held| held.allocated),
-                        "allocator_resident": held.map(|held| held.resident),
-                        "rss_anon": rss_anon(),
-                        "resident_now": node.resident(),
-                        "writers_now": writers,
-                        "writers_resident_now": writers_resident,
-                        "census_writers": census.writers,
-                        "census_copies": census.copies,
-                        "census_resident": census.resident,
-                        "census_largest": census.largest,
-                        "merge_builds_under_way": node.merge_builds().under_way(),
-                        "draining": merges.draining,
-                        "commits_waiting": merges.waiting_to_commit,
-                        "freeing": freeing,
-                        "freeing_peak": freeing_peak,
-                        "largest_merge_build": merges.largest,
-                        "unflushed_bytes": flushing.unflushed_bytes,
-                        "let_go_budget": let_go.for_budget,
-                        "let_go_idle": let_go.idle,
-                        "sweeps": node.sweeps(),
-                        "kept_by_sweeps": node.tenants_kept_by_sweeps(),
-                        "stopped_for_budget": merges.stopped_for_budget,
-                    }));
+                    s.memory.push(memory_sample(&node, at, freeing_peak));
                 }
                 drop(s);
                 events.lock().unwrap().extend(node.timings().drain_events());
