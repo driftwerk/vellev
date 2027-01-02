@@ -4127,7 +4127,7 @@ async fn reads_of_link_ten(
 /// below 11, newest first, and the link at 10 a second time.
 #[tokio::test]
 async fn the_latest_reads_no_link_more_for_a_hole_than_the_position_it_reaches() {
-    let (cluster, _writer) = checkpointed().await;
+    let (cluster, _writer) = a_checkpointed_history().await;
     let backup = a_backup();
     let timeline = shipped_from(&cluster, &backup, 3).await;
     backup
@@ -4193,13 +4193,13 @@ async fn a_base_that_declares_no_gap_with_the_link_before_it_lost_is_told_as_los
     assert_eq!(key, timeline.link(LogPosition(6)));
 }
 
-/// A history made by hand for the limit of 32 links: `checkpointed`, then
+/// A history made by hand for the limit of 32 links: `a_checkpointed_history`, then
 /// `k` times a log and a checkpoint, then two logs, at `h` and `h + 1`. Every
 /// log between 12 and `h` is cleared, 12 is left, and the link at `h` is lost.
 /// A clean-up that deletes the lowest first never leaves this: the log at 12
 /// would go before the ones above it. Returns `h`.
 async fn far_hole(k: u64) -> (Cluster, Writer, Arc<dyn Blobs>, Timeline, u64) {
-    let (cluster, writer) = checkpointed().await;
+    let (cluster, writer) = a_checkpointed_history().await;
     let mut position = 12;
     for step in 0..k {
         // Notes 20 and up, each its own.

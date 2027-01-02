@@ -48,7 +48,8 @@
 //! link), and the point is refused as not shipped, "cleared or lost". The
 //! position asked for is not told this way where its own link is gone: that
 //! is refused as "no link of position N was shipped", or as committed and
-//! lost where a gap declares it. A moment is told the same where the link just before the first above it is
+//! lost where a gap declares it. A moment is told the same where the link
+//! just before the first above it is
 //! not there, so that an older commit is never given for it; but a break is
 //! settled first, in its own words, and only a moment that `unbroken` and
 //! the checks of every break let through is looked at for a hole. The frame
