@@ -13,6 +13,11 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   RUST_BACKTRACE: 1
   MAIN: a6ab1a3a4d119a70eed10831491c385fdde98ecb
+  # The sources the change touches: main's side of each comparison is the
+  # same tree with these taken from main.
+  CHANGED: >-
+    crates/vellev-storage/src/format.rs crates/vellev-storage/src/state.rs
+    crates/vellev-index/src/clustered.rs crates/vellev-index/src/fastscan.rs
 
 jobs:
   # The change's own checks, and that the rules written first fail without it.
@@ -50,15 +55,24 @@ jobs:
           set -o pipefail
           cargo test --release --locked -p vellev-storage --test flush_memory -- \
             --ignored --nocapture --skip measure_ | tee reckoning.log
-      - name: The rules written first, without the change
-        if: ${{ !cancelled() }}
+
+  # A job of its own: a second build beside the checks' would fill the disk.
+  before:
+    name: Rules without the change
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+      - name: Each rule written first fails or passes as it should on main
         run: |
-          git worktree add --detach ../before HEAD
-          cd ../before
-          git checkout "$MAIN" -- crates/vellev-storage/src/format.rs crates/vellev-storage/src/state.rs
+          git checkout "$MAIN" -- $CHANGED
           cargo test --locked -p vellev-storage --test formats 2>&1 | tee formats.log || true
           grep -q 'test a_value_written_otherwise_than_it_was_counted_is_refused ... FAILED' formats.log
           grep -q 'test every_kind_of_file_is_framed_to_the_byte_as_two_copies_framed_it ... ok' formats.log
+          grep -q 'test a_released_index_is_encoded_to_its_own_bytes ... ok' formats.log
           cargo test --release --locked -p vellev-storage --test flush_memory -- \
             --ignored --nocapture --exact a_file_is_held_once_as_it_is_encoded 2>&1 | tee held.log || true
           grep -q 'held .* as it was encoded, over' held.log
@@ -76,7 +90,7 @@ jobs:
         run: |
           set -o pipefail
           git worktree add --detach ../old HEAD
-          git -C ../old checkout "$MAIN" -- crates/vellev-storage/src/format.rs crates/vellev-storage/src/state.rs
+          git -C ../old checkout "$MAIN" -- $CHANGED
           mkdir -p "$RUNNER_TEMP/results"
           for arm in old new control; do
             case $arm in new) tree=$PWD ;; *) tree=$PWD/../old ;; esac
@@ -98,7 +112,7 @@ jobs:
         run: |
           set -o pipefail
           git worktree add --detach ../old HEAD
-          git -C ../old checkout "$MAIN" -- crates/vellev-storage/src/format.rs crates/vellev-storage/src/state.rs
+          git -C ../old checkout "$MAIN" -- $CHANGED
           results=$RUNNER_TEMP/results
           mkdir -p "$results"
           head=$PWD

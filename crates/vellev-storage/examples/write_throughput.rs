@@ -39,7 +39,10 @@ struct SlowBlobs {
 #[async_trait]
 impl Blobs for SlowBlobs {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
-        tokio::time::sleep(self.put).await;
+        // A sleep of nothing still waits for the timer's next millisecond.
+        if !self.put.is_zero() {
+            tokio::time::sleep(self.put).await;
+        }
         self.inner.put(key, bytes).await
     }
     async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
@@ -97,7 +100,10 @@ impl Coordinator for SlowCoordinator {
         self.inner.release(lease).await
     }
     async fn commit(&self, lease: &Lease, commit: Commit) -> Result<Committed, CoordinatorError> {
-        tokio::time::sleep(self.commit).await;
+        // A sleep of nothing still waits for the timer's next millisecond.
+        if !self.commit.is_zero() {
+            tokio::time::sleep(self.commit).await;
+        }
         self.inner.commit(lease, commit).await
     }
     async fn holder(&self, key: &PartitionKey) -> Result<Option<NodeId>, CoordinatorError> {

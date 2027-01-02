@@ -59,10 +59,12 @@ def skewed():
     if len(measured) != 8:
         sys.exit(f"{len(measured)} skewed figures of 8")
     print("skewed | arm | file | longest column | peak | reckoned | reckoned/peak - 1")
+    # The encoding's is a figure: its rule is that it holds the frame and its
+    # longest column at most, which the Checks job runs.
     for (arm, what, rows), (held, reckoned, file, longest) in sorted(measured.items()):
         print(f"{what} {rows} | {arm} | {file} | {longest} | {held} | {reckoned} | {reckoned / held - 1:+.2f}")
     for (arm, what, rows), (held, reckoned, file, _) in sorted(measured.items()):
-        if arm != "new":
+        if arm != "new" or what != "merge":
             continue
         off = reckoned / held - 1
         passes = abs(off) <= 0.3 and file > 0
