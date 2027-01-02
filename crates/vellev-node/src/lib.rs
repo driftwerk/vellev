@@ -36,7 +36,8 @@ mod backing;
 mod log_plan;
 mod shipping;
 pub use backing::{
-    BackupReport, BackupStage, ShippedPoint, ShippedRestored, LANDED_AFTER, WORST_BACKUPS,
+    BackupReport, BackupStage, ShippedPoint, ShippedRestored, WithoutOpening, LANDED_AFTER,
+    WORST_BACKUPS,
 };
 pub use log_plan::LogPlanReport;
 pub use shipping::{Restarted, ShippingReport, ShippingState, ShippingStatus};
@@ -948,6 +949,17 @@ pub enum NodeError {
         tenant: TenantId,
         request: RequestId,
     },
+    #[error(
+        "restoring tenant {tenant} without opening it sets aside positions {} to {}: \
+         ask again naming them",
+        .first.0,
+        .last.0
+    )]
+    SetAsideUnnamed {
+        tenant: TenantId,
+        first: LogPosition,
+        last: LogPosition,
+    },
     #[error("request {request} asked for another restore of tenant {tenant} before")]
     Reused {
         tenant: TenantId,
@@ -1512,6 +1524,32 @@ pub(crate) struct Asking {
     digest: [u8; 32],
 }
 
+/// Positions a restore sets aside, first to last, if any.
+pub(crate) type SetAside = Option<(LogPosition, LogPosition)>;
+
+/// Whether a restore from another store opens its tenant, which replays the
+/// log.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Replay {
+    Tried,
+    /// Not, as an operator asks where replaying is what fails, accepting
+    /// `accepting` set aside.
+    Skipped {
+        accepting: SetAside,
+    },
+}
+
+/// How a tenant is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HowOpened {
+    /// Loaded, its log replayed.
+    Loaded,
+    /// Its files lost: nothing loaded, to be put back from another store.
+    Lost,
+    /// Its log not to be replayed: nothing loaded, to be restored.
+    Unreplayed,
+}
+
 /// Which state a restore goes back to.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Target {
@@ -1563,6 +1601,25 @@ impl Asking {
         Self {
             request,
             digest: digest.finalize().into(),
+        }
+    }
+
+    /// This request as `replay` has it asked: one that skips the replay asks
+    /// for that too, and for what it accepts set aside.
+    pub(crate) fn replaying(self, replay: Replay) -> Self {
+        let Replay::Skipped { accepting } = replay else {
+            return self;
+        };
+        let mut digest = Sha256::new();
+        digest.update(self.digest);
+        digest.update(b"without-opening");
+        if let Some((first, last)) = accepting {
+            digest.update(first.0.to_be_bytes());
+            digest.update(last.0.to_be_bytes());
+        }
+        Self {
+            digest: digest.finalize().into(),
+            ..self
         }
     }
 
@@ -2260,6 +2317,29 @@ impl Tenant {
     /// The lease this node writes the tenant under.
     pub(crate) fn lease(&self) -> Lease {
         self.work.writer.lease().clone()
+    }
+
+    /// What a restore to `from` sets aside of this tenant, opened as
+    /// `replay` says: with the replay skipped, everything committed after
+    /// `from`, refused unless what is accepted reaches back to it and ends
+    /// at the last of them.
+    pub(crate) fn set_aside(&self, from: LogPosition, replay: Replay) -> Result<SetAside> {
+        let Replay::Skipped { accepting } = replay else {
+            return Ok(None);
+        };
+        let last = self.work.writer.partition().read(State::position);
+        if from >= last {
+            return Ok(None);
+        }
+        let first = LogPosition(from.0 + 1);
+        match accepting {
+            Some((named, to)) if named <= first && to == last => Ok(Some((first, last))),
+            _ => Err(NodeError::SetAsideUnnamed {
+                tenant: self.work.id.clone(),
+                first,
+                last,
+            }),
+        }
     }
 
     /// Put the tenant back as it stood at `head`, as `restore` asks, and
@@ -4164,6 +4244,21 @@ impl Drop for LostGuard {
     }
 }
 
+/// Unmarks a tenant in [`Open::lost`] whose opening did not go through: one
+/// that failed, or whose caller stopped waiting.
+struct OpeningLost<'a> {
+    node: &'a Node,
+    tenant: Option<&'a TenantId>,
+}
+
+impl Drop for OpeningLost<'_> {
+    fn drop(&mut self) {
+        if let Some(tenant) = self.tenant {
+            self.node.0.opened().lost.remove(tenant);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Node(Arc<Inner>);
 
@@ -4845,7 +4940,7 @@ impl Node {
     where
         F: Future<Output = Result<Restored>> + Send + 'static,
     {
-        self.restoring_as(tenant, asking, false, work)
+        self.restoring_as(tenant, asking, None, work)
             .await
             .map(|(restored, _)| restored)
     }
@@ -4854,24 +4949,27 @@ impl Node {
     /// or what was shipped), which a tenant whose files in the primary
     /// store are lost may be put back by: where opening the tenant fails
     /// for a file missing or corrupt, it is opened as lost, which allows
-    /// nothing but that restore (DW-668). Also says whether it was.
+    /// nothing but that restore (DW-668). With the replay skipped it is
+    /// opened so from the start. Also says whether its files were found
+    /// lost.
     async fn restoring_from_elsewhere<F>(
         &self,
         tenant: &TenantId,
         asking: Asking,
+        replay: Replay,
         work: impl Fn(Node, Arc<Tenant>) -> F,
     ) -> Result<(Restored, bool)>
     where
         F: Future<Output = Result<Restored>> + Send + 'static,
     {
-        self.restoring_as(tenant, asking, true, work).await
+        self.restoring_as(tenant, asking, Some(replay), work).await
     }
 
     async fn restoring_as<F>(
         &self,
         tenant: &TenantId,
         asking: Asking,
-        from_elsewhere: bool,
+        elsewhere: Option<Replay>,
         work: impl Fn(Node, Arc<Tenant>) -> F,
     ) -> Result<(Restored, bool)>
     where
@@ -4880,10 +4978,19 @@ impl Node {
         for _ in 0..=RESTORE_WAITS {
             // A restore is how a tenant that panics may be put right, so it
             // does not wait.
-            let (opened, lost) = match self.tenant_for(tenant, Opener::Restore).await {
-                Ok(opened) => (opened, false),
-                Err(error)
-                    if from_elsewhere
+            let skipped = matches!(elsewhere, Some(Replay::Skipped { .. }));
+            let tried = match skipped {
+                true => None,
+                false => Some(self.tenant_for(tenant, Opener::Restore).await),
+            };
+            let (opened, lost) = match tried {
+                None => (
+                    Box::pin(self.lost_tenant(tenant, HowOpened::Unreplayed)).await?,
+                    true,
+                ),
+                Some(Ok(opened)) => (opened, false),
+                Some(Err(error))
+                    if elsewhere.is_some()
                         && error.storage().is_some_and(|error| {
                             matches!(
                                 error.root(),
@@ -4892,9 +4999,10 @@ impl Node {
                         }) =>
                 {
                     tracing::warn!(%tenant, %error, "the tenant's files are lost: opening it to be put back from another store");
-                    (Box::pin(self.lost_tenant(tenant)).await?, true)
+                    let lost = Box::pin(self.lost_tenant(tenant, HowOpened::Lost)).await?;
+                    (lost, true)
                 }
-                Err(error) => return Err(error),
+                Some(Err(error)) => return Err(error),
             };
             let made = work(self.clone(), opened.clone());
             let node = self.clone();
@@ -4909,34 +5017,54 @@ impl Node {
             }
             if let Some(restored) = done? {
                 self.0.panicked.forget(tenant);
-                return Ok((restored, lost));
+                return Ok((restored, lost && !skipped));
             }
         }
         Err(NodeError::Restoring(tenant.clone()))
     }
 
-    /// `tenant` opened as lost, one restore at a time, and kept nowhere:
-    /// see [`Inner::opening`].
-    async fn lost_tenant(&self, tenant: &TenantId) -> Result<Arc<Tenant>> {
-        {
+    /// `tenant` as this node holds it open, if it does.
+    fn held_open(&self, tenant: &TenantId) -> Option<Arc<Tenant>> {
+        let open = self.0.opened();
+        open.tenants.get(tenant)?.get().cloned()
+    }
+
+    /// `tenant` opened with nothing loaded, as `opens` says, one restore at
+    /// a time, and kept nowhere: see [`Inner::opening`]. To be opened
+    /// unreplayed, any this node holds of it is let go first, unless a
+    /// restore of it runs.
+    async fn lost_tenant(&self, tenant: &TenantId, opens: HowOpened) -> Result<Arc<Tenant>> {
+        self.0.served(tenant)?;
+        let held = {
             let mut open = self.0.opened();
             if open.stopped {
                 return Err(NodeError::Stopped);
             }
-            if !open.lost.insert(tenant.clone()) {
+            let unreplayed = opens == HowOpened::Unreplayed;
+            let restoring = unreplayed
+                && open
+                    .tenants
+                    .get(tenant)
+                    .and_then(|opening| opening.get())
+                    .is_some_and(|held| held.running.lock().expect("running lock").is_some());
+            if restoring || !open.lost.insert(tenant.clone()) {
                 return Err(NodeError::Restoring(tenant.clone()));
             }
+            unreplayed.then(|| open.tenants.remove(tenant)).flatten()
+        };
+        let mut marked = OpeningLost {
+            node: self,
+            tenant: Some(tenant),
+        };
+        if let Some(held) = held.as_ref().and_then(|opening| opening.get()) {
+            held.work.hold.lose(Lost::LetGo);
         }
-        // Opening a lost tenant replays nothing, and marks nothing.
-        let opened = self.0.opening(tenant, true, &mut None).await;
+        // Opening with nothing loaded replays nothing, and marks nothing.
+        let opened = self.0.opening(tenant, opens, &mut None).await?;
         // Never among the tenants: its account is let go of here.
-        if let Ok(tenant) = &opened {
-            tenant.handover.lock().expect("handover lock").take();
-        }
-        if opened.is_err() {
-            self.0.opened().lost.remove(tenant);
-        }
-        opened
+        opened.handover.lock().expect("handover lock").take();
+        marked.tenant = None;
+        Ok(opened)
     }
 
     /// Let go of `opened`, a tenant opened as lost, when the guard is
@@ -5185,7 +5313,7 @@ impl Node {
                 });
             }
         }
-        self.0.opening(tenant, false, replaying).await
+        self.0.opening(tenant, HowOpened::Loaded, replaying).await
     }
 
     /// `held`, which the opening of `shared` has just made, if the node still
@@ -6133,9 +6261,10 @@ impl Inner {
     async fn opening(
         &self,
         tenant: &TenantId,
-        lost: bool,
+        opens: HowOpened,
         replaying: &mut Option<reading::Replaying>,
     ) -> Result<Arc<Tenant>> {
+        let lost = opens != HowOpened::Loaded;
         let Settings {
             node,
             lease,
@@ -6246,6 +6375,12 @@ impl Inner {
                 (false, None) => Writer::open(blobs, coordinator, lease, &committed)
                     .await
                     .map(set),
+                (true, _) if opens == HowOpened::Unreplayed => {
+                    let clock = self.settings.clock.clone();
+                    Writer::open_unreplayed(blobs, coordinator, lease, &committed, clock)
+                        .await
+                        .map(set)
+                }
                 (true, _) => Writer::open_lost(blobs, coordinator, lease, &committed)
                     .await
                     .map(set),
@@ -7092,7 +7227,11 @@ mod given_up_as_opened {
         );
         let id = TenantId::new("acme").unwrap();
         node.create_tenant(&id).await.unwrap();
-        let writer = node.0.opening(&id, false, &mut None).await.unwrap();
+        let writer = node
+            .0
+            .opening(&id, HowOpened::Loaded, &mut None)
+            .await
+            .unwrap();
         (node, id, Opening::default(), writer)
     }
 
