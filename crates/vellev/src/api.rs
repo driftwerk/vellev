@@ -702,7 +702,7 @@ pub async fn restore(
         .lost_positions(lost);
     if let Some(told) = without {
         let set_aside = told.set_aside.map(|(first, last)| (first.0, last.0));
-        answer = answer.without_opening(set_aside, told.unread);
+        answer = answer.without_opening(set_aside, told.unread, told.checkpoint_unreached);
     }
     answer.left_out = left_out.iter().map(ToString::to_string).collect();
     Ok(Json(answer))

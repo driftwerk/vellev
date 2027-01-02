@@ -451,9 +451,11 @@ impl Node {
             self.rebase_after(tenant, &recorded, true).await;
             return Ok((recorded, None));
         }
-        if let Some(held) = self.held_open(tenant) {
-            self.may_let_go(&held, taken(&backup)?.position, replay)
-                .await?;
+        if matches!(replay, Replay::Skipped { .. }) {
+            if let Some(held) = self.held_open(tenant) {
+                self.may_let_go(&held, taken(&backup)?.position, replay)
+                    .await?;
+            }
         }
         // Boxed: built in place it takes most of a 2 MiB stack in a debug build.
         Box::pin(self.restored(backups, backup, Asked::ItsOwn, asking, replay)).await
@@ -3070,6 +3072,9 @@ pub struct WithoutOpening {
     /// How many commits could not be read. The collection ids and answered
     /// requests they recorded were not kept.
     pub unread: usize,
+    /// Set where no checkpoint was reached: no collection id left out,
+    /// request answered or checkpoint from before what was read is kept.
+    pub checkpoint_unreached: bool,
 }
 
 /// What to tell of a restore of `opened` that skipped the replay, if
@@ -3078,6 +3083,7 @@ fn without_opening(opened: &Tenant, replay: Replay, set_aside: SetAside) -> Opti
     matches!(replay, Replay::Skipped { .. }).then(|| WithoutOpening {
         set_aside,
         unread: opened.work.writer.unread(),
+        checkpoint_unreached: opened.work.writer.checkpoint_unreached(),
     })
 }
 

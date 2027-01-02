@@ -86,6 +86,8 @@ struct Store {
     /// the async threads panicked, as a replay does that cannot get through
     /// one.
     logs_panicked: AtomicBool,
+    /// As `logs_panicked`, for every read of a checkpoint.
+    checkpoints_panicked: AtomicBool,
     /// Set for the next read to fail, and no other.
     failing_once: AtomicBool,
     /// How long each read takes, when reads are to be slow.
@@ -268,7 +270,9 @@ impl Blobs for Store {
             tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
         }
         let log = key.ends_with(".log") && self.logs_panicked.load(Ordering::SeqCst);
-        if log || self.reads_panicked.load(Ordering::SeqCst) {
+        let checkpoint =
+            key.ends_with(".manifest") && self.checkpoints_panicked.load(Ordering::SeqCst);
+        if log || checkpoint || self.reads_panicked.load(Ordering::SeqCst) {
             return Err(StorageError::Panicked(format!("{key} panicked")));
         }
         let once = self.failing_once.swap(false, Ordering::SeqCst);
@@ -355,6 +359,7 @@ impl Cluster {
                 panicking_reads: std::sync::Mutex::default(),
                 reads_panicked: AtomicBool::new(false),
                 logs_panicked: AtomicBool::new(false),
+                checkpoints_panicked: AtomicBool::new(false),
                 segments_written: AtomicUsize::new(0),
                 logs_written: AtomicUsize::new(0),
                 failing_once_landed: AtomicBool::new(false),
@@ -6415,6 +6420,80 @@ async fn a_restore_without_opening_keeps_ids_answers_and_the_chain_and_can_be_as
         let name = CollectionName::new("more").unwrap();
         assert!(opened.read(|state| state.collection(&name).is_none()));
     }
+}
+
+#[tokio::test]
+async fn a_restore_that_reaches_no_checkpoint_gives_out_no_id_made_after_what_it_restores() {
+    let since = Since::new().await;
+    let (cluster, acme) = (&since.cluster, tenant("acme"));
+    let aside = since.aside(RestoreBy::Backup).await;
+    cluster.store.logs_panicked.store(true, Ordering::SeqCst);
+    let node = since.node();
+    let restore = |kept: Backup, accepting| {
+        let (node, acme) = (node.clone(), acme.clone());
+        async move {
+            let request = RequestId::generate();
+            node.restore_backup_without_opening(&acme, kept.id, request, Some(accepting))
+                .await
+                .unwrap()
+                .1
+                .unwrap()
+        }
+    };
+    let first = restore(since.kept.clone(), aside).await;
+    assert!(!first.checkpoint_unreached);
+    cluster.store.logs_panicked.store(false, Ordering::SeqCst);
+    // A backup whose ids are past those passed over once, and a collection
+    // made after it, which takes the next of them.
+    let kept = node.back_up(&acme).await.unwrap();
+    let target = committed_checkpoint(cluster).await.next_collection_id;
+    let opened = node.tenant(&acme).await.unwrap();
+    opened.write(more(RequestId::generate())).await.unwrap();
+    let from = kept.partitions[0].position;
+    let aside = (LogPosition(from.0 + 1), committed_at(cluster).await);
+    cluster.store.logs_panicked.store(true, Ordering::SeqCst);
+    cluster
+        .store
+        .checkpoints_panicked
+        .store(true, Ordering::SeqCst);
+
+    let second = restore(kept, aside).await;
+
+    assert!(second.checkpoint_unreached);
+    cluster
+        .store
+        .checkpoints_panicked
+        .store(false, Ordering::SeqCst);
+    let manifest = committed_checkpoint(cluster).await;
+    assert!(manifest.next_collection_id > target + 1);
+    assert_eq!(manifest.prev, None);
+}
+
+#[tokio::test]
+async fn a_restore_without_opening_is_refused_where_another_node_holds_the_tenant() {
+    let since = Since::new().await;
+    let acme = tenant("acme");
+    let aside = since.aside(RestoreBy::Backup).await;
+    let holder = since.node();
+    let held = holder.tenant(&acme).await.unwrap();
+    let other = since.node();
+
+    // Twice: a refusal leaves nothing behind that would refuse the next.
+    for _ in 0..2 {
+        let refused = other
+            .restore_backup_without_opening(
+                &acme,
+                since.kept.id,
+                RequestId::generate(),
+                Some(aside),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(NodeError::Elsewhere { .. })),
+            "{refused:?}"
+        );
+    }
+    held.write(vec![note(3, "owl", None)]).await.unwrap();
 }
 
 #[tokio::test]
