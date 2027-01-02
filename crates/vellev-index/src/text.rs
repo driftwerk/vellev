@@ -744,6 +744,57 @@ mod tests {
         index
     }
 
+    /// What `field`'s allocations hold past its tokens' dictionary.
+    fn allocated_past_dictionary(field: &Field) -> usize {
+        let rows = (field.rows.capacity() + field.lengths.capacity()) * 4;
+        let postings: usize = field
+            .postings
+            .values()
+            .map(|of| {
+                (of.holders.capacity() + of.frequencies.capacity()) * 4
+                    + of.blocks.capacity() * std::mem::size_of::<Block>()
+            })
+            .sum();
+        rows + postings - field.postings.len() * LEAST_POSTINGS
+    }
+
+    /// Tokens held once, a few times and past a block: a tally counts the
+    /// room their vectors have, not only what is in them.
+    #[test]
+    fn a_tally_counts_the_room_its_postings_hold() {
+        let texts: Vec<String> = (0..700)
+            .map(|n| format!("every third{} own{n} sixth{}", n % 3, n % 6))
+            .collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let index = indexed(&texts);
+        let tally = index.tallies().next().unwrap();
+        assert_eq!(
+            tally.postings,
+            allocated_past_dictionary(&index.fields["body"])
+        );
+    }
+
+    /// Four segments' postings, each grown as a quarter of a merged one's,
+    /// come to what the merged index's hold past one dictionary.
+    #[test]
+    fn a_shape_says_what_its_postings_hold_as_a_share_of_a_merged_one() {
+        let part = indexed(&["alike"; 3]);
+        let whole = indexed(&["alike"; 12]);
+        let shape = part.shapes(1, &mut []).remove(0).1;
+        let rows = |of: &TextIndex| {
+            let field = &of.fields["body"];
+            (field.rows.capacity() + field.lengths.capacity()) * 4
+        };
+        assert_eq!(
+            shape.postings[0],
+            allocated_past_dictionary(&part.fields["body"])
+        );
+        assert_eq!(
+            4 * (shape.postings[2] - rows(&part)),
+            allocated_past_dictionary(&whole.fields["body"]) - rows(&whole)
+        );
+    }
+
     #[test]
     fn a_cursor_walks_seeks_and_bounds_its_blocks() {
         let texts: Vec<String> = (0..300)

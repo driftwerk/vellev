@@ -677,6 +677,44 @@ mod tests {
             .collect()
     }
 
+    /// Long values held by one row each: what the running total says of them
+    /// is what the index takes, each text at the class the allocator gives it.
+    #[test]
+    fn running_bytes_comes_close_to_resident_for_values_held_once() {
+        use vellev_core::{CollectionName, DataType, Embedding, EmbeddingProvider, Property};
+        let collection = Collection {
+            name: CollectionName::new("notes").unwrap(),
+            properties: vec![Property::new("body", DataType::Text)],
+            embedding: Embedding {
+                provider: EmbeddingProvider::None,
+                model: "none".into(),
+                dimensions: 2,
+                query_prefix: None,
+                document_prefix: None,
+                properties: vec![],
+            },
+            distance: Default::default(),
+            bm25: Default::default(),
+            access_rule: None,
+            backup: true,
+        };
+        let mut index = RowIndex::default();
+        for row in 0..5_000 {
+            let text = format!("{row:0>1100}");
+            let object = Object {
+                id: vellev_core::ObjectId::generate(),
+                properties: [("body".to_string(), Value::Text(text))].into(),
+                vector: None,
+            };
+            index.insert(&collection, row, &object);
+        }
+        let (running, resident) = (index.running_bytes() as f64, index.resident() as f64);
+        assert!(
+            (0.97..=1.03).contains(&(running / resident)),
+            "{running} running, {resident} resident"
+        );
+    }
+
     /// Small runs, so that every level, partial top runs, and bounds on
     /// every run's first and last values are all reached.
     #[test]

@@ -6701,7 +6701,7 @@ mod tests {
     fn a_fields_rows_go_by_rows_left_and_its_postings_by_holders_left() {
         let shape = FieldShape {
             holders: 300,
-            postings: 1_800,
+            postings: [1_800; SCALES],
             rows: (0..100).collect(),
             ..FieldShape::default()
         };
@@ -6709,7 +6709,7 @@ mod tests {
             let mut field = RunField::default();
             field.add(&shape, holders, rows);
             assert_eq!(
-                field.postings,
+                field.postings(),
                 800.0 * rows + 1_000.0 * holders,
                 "{holders} of holders, {rows} of rows"
             );
@@ -7614,7 +7614,7 @@ mod tests {
             tokens: 4,
             token_bytes: 40,
             live_holders: 4.0,
-            postings: 3_000_000.0,
+            postings: [3_000_000.0; SCALES],
             vocabulary: Vocabulary::default(),
         };
         let chunks = [(10.0, 1_000_000.0); 3];
@@ -7900,6 +7900,49 @@ mod tests {
         let after = built.state.flush_reckoning(&snapshot, CLUSTERED_ABOVE);
         assert!(before > 0);
         assert_eq!(after, before);
+    }
+
+    /// A flush's terms are running totals by the share of rows it takes: rows
+    /// applied since its snapshot add as much to one as to the other.
+    #[test]
+    fn a_flush_is_reckoned_alike_with_rows_applied_after_its_snapshot() {
+        let mut built = Built::new(&[]);
+        built.commit(two_shapes(&[0]));
+        built.commit((0..3_000).map(|n| titled(0, n, 40)).collect());
+        let snapshot = built.state.snapshot().unwrap();
+        let before = built.state.flush_reckoning(&snapshot, CLUSTERED_ABOVE) as f64;
+        built.commit((3_000..6_000).map(|n| titled(0, n, 40)).collect());
+        let after = built.state.flush_reckoning(&snapshot, CLUSTERED_ABOVE) as f64;
+        assert!(
+            (0.9..=1.1).contains(&(after / before)),
+            "{after} after, {before} before"
+        );
+    }
+
+    /// Rows dead before the snapshot are in the running totals still, and a
+    /// flush takes its share of them: close to what the live rows alone are.
+    #[test]
+    fn a_flush_with_dead_rows_is_reckoned_as_one_of_its_live_rows() {
+        let reckoned = |rows: u128, dies: fn(u128) -> bool| {
+            let mut built = Built::new(&[]);
+            built.commit(two_shapes(&[0]));
+            let live = (0..rows).filter(|&n| !dies(n));
+            built.commit((0..rows).map(|n| titled(0, n, 40)).collect());
+            built.commit(
+                (0..rows)
+                    .filter(|&n| dies(n))
+                    .map(|n| delete(0, n))
+                    .collect(),
+            );
+            let snapshot = built.state.snapshot().unwrap();
+            assert_eq!(snapshot.at.len(), live.count());
+            built.state.flush_reckoning(&snapshot, CLUSTERED_ABOVE) as f64
+        };
+        let (with_dead, alone) = (reckoned(6_000, |n| n % 2 == 1), reckoned(3_000, |_| false));
+        assert!(
+            (0.85..=1.15).contains(&(with_dead / alone)),
+            "{with_dead} with dead rows, {alone} of the live alone"
+        );
     }
 
     #[test]
