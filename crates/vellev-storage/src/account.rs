@@ -122,6 +122,19 @@ impl Account {
         Entered::of(Some(self.clone()))
     }
 
+    /// Measured, not for merge: run `work` on `pool`, its every thread
+    /// working for the account meanwhile. One build at a time.
+    pub(crate) fn on_pool<T: Send>(
+        self: &Arc<Self>,
+        pool: &rayon::ThreadPool,
+        work: impl FnOnce() -> T + Send,
+    ) -> T {
+        pool.broadcast(|_| LENT_TO.set(Some(self.enter())));
+        let done = pool.install(work);
+        pool.broadcast(|_| LENT_TO.set(None));
+        done
+    }
+
     /// `future`, every poll and its drop booked to the account.
     pub fn of<F: Future>(self: &Arc<Self>, future: F) -> Accounted<F> {
         // Its own place on the heap is the account's too: an open's is large.

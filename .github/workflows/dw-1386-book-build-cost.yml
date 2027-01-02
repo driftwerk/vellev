@@ -1,10 +1,10 @@
-# A throwaway measurement, not for merge: what loading a built segment back
-# costs a merge and a flush.
-name: Load-back cost
+# A throwaway measurement, not for merge: what booking a build's allocations
+# costs a merge and a flush, and what it counts.
+name: Book-build cost
 
 on:
   push:
-    branches: [scratch/dw-1386-load-back-cost]
+    branches: [scratch/dw-1386-book-build-cost]
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ env:
 
 jobs:
   measure:
-    name: Load-back cost
+    name: Book-build cost
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -26,4 +26,4 @@ jobs:
       - name: Measure, optimised
         run: |
           cargo test --release --locked -p vellev-node --test charge -- \
-            --exact cost_of_loading_a_built_segment_back --nocapture
+            --exact cost_of_booking_a_build --nocapture

@@ -204,7 +204,7 @@ fn segment_built(
         },
         None => None,
     };
-    let indexed = match &vectors {
+    let index = |on: OnPool<'_>| match &vectors {
         Some(column) => state::indexed_stopping(
             catalog,
             &file.rows,
@@ -225,6 +225,16 @@ fn segment_built(
             stopping,
             on,
         ),
+    };
+    // Measured, not for merge: the planted break builds the indexes from a
+    // plain thread, whose parallel parts go to the global pool, booked to
+    // nothing.
+    let indexed = match crate::measure::BREAK.load(Ordering::SeqCst) {
+        true => std::thread::scope(|scope| {
+            let broken = scope.spawn(|| index(OnPool::global()));
+            broken.join().expect("the broken build")
+        }),
+        false => index(on),
     };
     let Some(state::Indexed {
         indexes,
@@ -6002,7 +6012,7 @@ impl Writer {
         // unwind, and it goes back beside what was built, which, as a
         // tuple's fields drop in order, is dropped first should nobody take
         // it. Never left to the closure's captures, whose order is not set.
-        let built = at_once(move || {
+        let closure = move || {
             let build = build;
             // A merge's build's sections on the pool its node gives merge
             // builds, if not the global one, the rest here; a flush's where
@@ -6054,6 +6064,18 @@ impl Writer {
                 build.builds().spent_on_top(after.saturating_sub(before));
             }
             (built, build)
+        };
+        // Measured, not for merge: with an account current, the whole closure
+        // runs on threads that carry it.
+        let built = at_once(move || {
+            crate::measure::BUILDING.store(true, Ordering::SeqCst);
+            let booked = account::current().filter(|_| crate::measure::BOOK.load(Ordering::SeqCst));
+            let done = match booked {
+                Some(account) => account.on_pool(crate::measure::pool(), closure),
+                None => closure(),
+            };
+            crate::measure::BUILDING.store(false, Ordering::SeqCst);
+            done
         });
         let built = built.await?.0?;
         if let Some((built, _)) = &built {
@@ -6276,79 +6298,23 @@ impl Writer {
         catalog: &Catalog,
         stopping: Option<&Stopping>,
     ) -> Result<Fit> {
-        // Measured, not for merge: the encoded bytes are kept, to load from.
+        // Measured, not for merge: the charge is what the account the whole
+        // flush or merge runs under holds, less what the segment is reckoned
+        // at.
         let rows = prepared.built.file.rows.len();
         let build = prepared.built.build_took;
-        let encoded = crate::measure::LOAD_BACK
-            .load(Ordering::SeqCst)
-            .then(|| (prepared.built.segment.clone(), prepared.index.clone()));
         let (meta, loaded) = self.loaded(prepared, stopping).await?;
-        let (fit, load_back) = match encoded {
-            None => (loaded.fit(meta, catalog)?, None),
-            Some((segment, index)) => {
-                let began = std::time::Instant::now();
-                let fit = self
-                    .loaded_back(meta, loaded, segment, index, catalog)
-                    .await?;
-                let charged = fit.charged;
-                (fit, Some((began.elapsed(), charged)))
-            }
-        };
+        let mut fit = loaded.fit(meta, catalog)?;
+        let booked = account::current().filter(|_| crate::measure::BOOK.load(Ordering::SeqCst));
+        if let Some(account) = booked {
+            let reckoned = at_once(fit.weighing()).await?;
+            fit.charged = account.held() - reckoned as isize;
+        }
         crate::measure::record(crate::measure::Cost {
             rows,
             build,
-            load_back,
+            charged: fit.charged,
         });
-        Ok(fit)
-    }
-
-    /// Drop what was `built`, then decode the segment from a copy of its
-    /// encoded bytes as a load does, under an account of its own.
-    async fn loaded_back(
-        &self,
-        meta: SegmentMeta,
-        built: Loaded,
-        segment: Bytes,
-        index: Option<Bytes>,
-        catalog: &Catalog,
-    ) -> Result<Fit> {
-        at_once(move || drop(built)).await?;
-        let account = account::Account::new();
-        let vectors = match &meta.vectors {
-            Some(key) => Some(
-                account
-                    .of(self.partition.column_reloaded(key, None))
-                    .await?,
-            ),
-            None => None,
-        };
-        let (key, named) = (meta.key.clone(), meta.index.clone());
-        let (booked, asked) = (account.clone(), catalog.clone());
-        let loaded = at_once(move || {
-            booked.during(|| -> Result<Loaded> {
-                let slots = Decodes::shared().slots();
-                let threads = account::Threads::of_the_current_account(slots)
-                    .map_err(StorageError::Background)?;
-                threads.run(|| {
-                    let bytes = Bytes::copy_from_slice(&segment);
-                    let mut file: SegmentFile = decode(&key, Kind::Segment, &bytes)?;
-                    let stored = match (&named, &index) {
-                        (Some(name), Some(index)) => {
-                            let bytes = Bytes::copy_from_slice(index);
-                            let index: SegmentIndex = decode(name, Kind::Index, &bytes)?;
-                            Stored::from(index)
-                        }
-                        _ => Stored::default(),
-                    };
-                    let vectors = vectors.unwrap_or_else(|| Column::taken_from(&mut file.rows));
-                    Loaded::fresh(file, vectors, stored).indexed_now(&key, &asked)
-                })
-            })
-        })
-        .await??;
-        let mut fit = account.during(|| loaded.fit(meta, catalog))?;
-        let reckoned = at_once(fit.weighing()).await?;
-        fit.charged = account.held() - reckoned as isize;
         Ok(fit)
     }
 

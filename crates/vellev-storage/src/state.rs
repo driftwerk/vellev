@@ -3059,6 +3059,16 @@ impl State {
         segments + self.built_charge() + self.memtable.charged
     }
 
+    /// Measured, not for merge: what [`Self::built_charge`] would add were it
+    /// not capped at the rows live when it was charged.
+    pub fn uncharged_share(&self) -> isize {
+        if self.built_over == 0 {
+            return 0;
+        }
+        let over = self.live.len().saturating_sub(self.built_over);
+        (self.built_took as i128 * over as i128 / self.built_over as i128) as isize
+    }
+
     /// What building the state over its rows took, scaled by the rows live
     /// now against those live when it was charged, so that deletes and
     /// dropped collections take their part of it with them; and never more
