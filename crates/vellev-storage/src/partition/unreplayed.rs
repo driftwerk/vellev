@@ -12,9 +12,11 @@ use crate::coordinator::{Committed, Coordinator, Lease, LogPosition};
 use crate::format::{decode_head, Head, LogSegment, Manifest, Op};
 use crate::{Result, StorageError};
 
-/// How many collection ids are passed over where a commit could not be
-/// read: more than it can have made, so that none it made is given again.
-const IDS_PASSED_OVER: u64 = 1 << 20;
+/// More collections than are made in a millisecond. Where a commit could not
+/// be read, ids are given out from this many times the time in milliseconds:
+/// past every one made before, those an earlier such restore passed over to
+/// among them, whatever can still be read.
+const IDS_A_MILLISECOND: u64 = 1 << 20;
 
 /// What a restore keeps of the state it replaces.
 struct Carried {
@@ -22,7 +24,6 @@ struct Carried {
     checkpoint: Option<String>,
     catalog: Catalog,
     answers: Answers,
-    ids_passed_over: u64,
 }
 
 impl Writer {
@@ -47,11 +48,15 @@ impl Writer {
             checkpoint,
             catalog,
             answers,
-            ids_passed_over,
         } = carried;
+        let now = u64::try_from(writer.clock.now().timestamp_millis()).unwrap_or_default();
+        let ids_from = match unread {
+            0 => 0,
+            _ => now.saturating_mul(IDS_A_MILLISECOND),
+        };
         writer
             .partition
-            .applying(|state| state.carry(checkpoint, catalog, answers, ids_passed_over));
+            .applying(|state| state.carry(checkpoint, catalog, answers, ids_from));
         writer.unread = unread;
         writer.checkpoint_unreached = unreached;
         Ok(writer)
@@ -157,7 +162,6 @@ impl Partition {
             checkpoint: key,
             catalog,
             answers,
-            ids_passed_over: if unread > 0 { IDS_PASSED_OVER } else { 0 },
         };
         if unreached {
             tracing::warn!(partition = %self.key, "no checkpoint was reached: the restore keeps no collection id left out, request answered or chain from before the commits it read");
@@ -166,7 +170,8 @@ impl Partition {
     }
 
     /// The commit under `key`, made at `position`; `None`, and said, where
-    /// it is missing or cannot be decoded, or decoding it panics. Any other
+    /// it is missing or cannot be decoded, or work on it off the async threads
+    /// panics. Any other
     /// failure, as of a store that does not answer or a file a newer release
     /// wrote, is the restore's.
     async fn readable(&self, key: &str, position: LogPosition) -> Result<Option<Head>> {

@@ -4815,8 +4815,9 @@ impl Node {
     }
 
     /// `tenant` opened with nothing loaded, as `opens` says, one restore at
-    /// a time, and kept nowhere: see [`Inner::opening`]. Any this node holds
-    /// of it is let go first, unless a restore of it runs.
+    /// a time, and kept nowhere: see [`Inner::opening`]. To be opened
+    /// unreplayed, any this node holds of it is let go first, unless a
+    /// restore of it runs.
     async fn lost_tenant(&self, tenant: &TenantId, opens: HowOpened) -> Result<Arc<Tenant>> {
         self.0.served(tenant)?;
         let held = {
@@ -4824,15 +4825,17 @@ impl Node {
             if open.stopped {
                 return Err(NodeError::Stopped);
             }
-            let restoring = open
-                .tenants
-                .get(tenant)
-                .and_then(|opening| opening.get())
-                .is_some_and(|held| held.running.lock().expect("running lock").is_some());
+            let unreplayed = opens == HowOpened::Unreplayed;
+            let restoring = unreplayed
+                && open
+                    .tenants
+                    .get(tenant)
+                    .and_then(|opening| opening.get())
+                    .is_some_and(|held| held.running.lock().expect("running lock").is_some());
             if restoring || !open.lost.insert(tenant.clone()) {
                 return Err(NodeError::Restoring(tenant.clone()));
             }
-            open.tenants.remove(tenant)
+            unreplayed.then(|| open.tenants.remove(tenant)).flatten()
         };
         let mut marked = OpeningLost {
             node: self,

@@ -6271,6 +6271,10 @@ impl Since {
     async fn new() -> Self {
         let (cluster, first, backup) = shipping_cluster();
         let acme = tenant("acme");
+        // A collection left out of backups needs a later format.
+        let format = vellev_storage::format::LEFT_OUT_FORMAT;
+        cluster.coordinator.raise_format(format).await.unwrap();
+        first.ready().await.unwrap();
         created_with_notes(&first, &acme).await;
         written(&first, &acme, vec![note(1, "fox", None)])
             .await
@@ -6296,12 +6300,14 @@ impl Since {
         }
     }
 
-    fn node(&self) -> Node {
-        self.cluster.node_from(Settings {
+    async fn node(&self) -> Node {
+        let node = self.cluster.node_from(Settings {
             backups: Some(self.backup.clone()),
             backups_scheduled: false,
             ..self.cluster.settings()
-        })
+        });
+        node.ready().await.unwrap();
+        node
     }
 
     /// The first position a restore `by` sets aside, and the last.
@@ -6334,7 +6340,7 @@ async fn a_tenant_whose_replay_panics_is_restored_from_elsewhere_once_what_is_se
         let (cluster, acme) = (&since.cluster, tenant("acme"));
         let aside = since.aside(by).await;
         cluster.store.logs_panicked.store(true, Ordering::SeqCst);
-        let node = since.node();
+        let node = since.node().await;
         let opened = node.tenant(&acme).await;
         assert!(opened.is_err(), "{by:?}: it opens");
 
@@ -6382,7 +6388,7 @@ async fn a_restore_without_opening_keeps_ids_answers_and_the_chain_and_can_be_as
         let since = Since::new().await;
         let (cluster, acme) = (&since.cluster, tenant("acme"));
         let aside = since.aside(by).await;
-        let node = since.node();
+        let node = since.node().await;
         let request = RequestId::generate();
         let restore = |accepting| {
             restored_without_opening(&node, &acme, by, &since.kept, since.at, request, accepting)
@@ -6429,7 +6435,7 @@ async fn a_restore_that_reaches_no_checkpoint_gives_out_no_id_made_after_what_it
     let (cluster, acme) = (&since.cluster, tenant("acme"));
     let aside = since.aside(RestoreBy::Backup).await;
     cluster.store.logs_panicked.store(true, Ordering::SeqCst);
-    let node = since.node();
+    let node = since.node().await;
     let restore = |kept: Backup, accepting| {
         let (node, acme) = (node.clone(), acme.clone());
         async move {
@@ -6466,8 +6472,29 @@ async fn a_restore_that_reaches_no_checkpoint_gives_out_no_id_made_after_what_it
         .checkpoints_panicked
         .store(false, Ordering::SeqCst);
     let manifest = committed_checkpoint(cluster).await;
+    // "more" took the id `target`.
     assert!(manifest.next_collection_id > target + 1);
     assert_eq!(manifest.prev, None);
+
+    // Once more, to the older backup, with what passed ids over unread:
+    // the ids given out since are passed over too.
+    let opened = node.tenant(&acme).await.unwrap();
+    opened.write(more(RequestId::generate())).await.unwrap();
+    let taken = manifest.next_collection_id;
+    let from = since.kept.partitions[0].position;
+    let aside = (LogPosition(from.0 + 1), committed_at(cluster).await);
+    cluster.store.logs_panicked.store(true, Ordering::SeqCst);
+    cluster
+        .store
+        .checkpoints_panicked
+        .store(true, Ordering::SeqCst);
+    restore(since.kept.clone(), aside).await;
+    cluster
+        .store
+        .checkpoints_panicked
+        .store(false, Ordering::SeqCst);
+    let manifest = committed_checkpoint(cluster).await;
+    assert!(manifest.next_collection_id > taken);
 }
 
 #[tokio::test]
@@ -6475,9 +6502,9 @@ async fn a_restore_without_opening_is_refused_where_another_node_holds_the_tenan
     let since = Since::new().await;
     let acme = tenant("acme");
     let aside = since.aside(RestoreBy::Backup).await;
-    let holder = since.node();
+    let holder = since.node().await;
     let held = holder.tenant(&acme).await.unwrap();
-    let other = since.node();
+    let other = since.node().await;
 
     // Twice: a refusal leaves nothing behind that would refuse the next.
     for _ in 0..2 {
@@ -6502,7 +6529,7 @@ async fn shipping_goes_on_past_a_restore_without_opening_and_can_bring_back_what
     let since = Since::new().await;
     let (cluster, acme) = (&since.cluster, tenant("acme"));
     let aside = since.aside(RestoreBy::Backup).await;
-    let node = since.node();
+    let node = since.node().await;
     restored_without_opening(
         &node,
         &acme,
@@ -6531,7 +6558,7 @@ async fn a_restore_without_opening_refused_leaves_the_tenant_this_node_serves_as
     for by in [RestoreBy::Backup, RestoreBy::Shipped] {
         let since = Since::new().await;
         let acme = tenant("acme");
-        let node = since.node();
+        let node = since.node().await;
         let opened = node.tenant(&acme).await.unwrap();
 
         let refused = restored_without_opening(

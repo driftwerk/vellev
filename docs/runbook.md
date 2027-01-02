@@ -1001,17 +1001,18 @@ already answered from being made twice. A commit it cannot read is passed
 over, and the answer counts them in `unread`. Their requests are then not
 remembered: a client that retries a write answered in one makes it again.
 
-`checkpoint_unreached` in the answer says far more is not kept than `unread`
-counts: no checkpoint was reached, so nothing from before the commits that
-were read is. Collection ids are still not used again, but requests answered
-there are forgotten, and collections left out of backups there are no longer
-noted. The restore's checkpoint then follows none, so cleaning removes none
-of the older history until that checkpoint is itself older than the restore
-window.
+`checkpoint_unreached` in the answer says more may not be kept than `unread`
+commits hold: no checkpoint was read, so what only an unread one recorded is
+not. Requests answered there are forgotten, and collections left out of
+backups there are no longer noted. Collection ids are still not used again.
+The restore's checkpoint then follows none, so cleaning removes none of the
+older history until that checkpoint is itself older than the restore window.
 
-If such a commit is missing or corrupt and was not yet shipped, shipping
-stops when it meets it (`vellev_shipping_partitions_stalled`): ask the same
-restore again with the same request id.
+If such a commit is missing and was not yet shipped, shipping stops when it
+meets it (`vellev_shipping_partitions_stalled`). Asking the same restore
+again, with the same `x-vellev-request`, bases it at the restore's
+checkpoint. Only the API can name a request, so where commits may be missing,
+restore over the API with that header.
 
 It is not a way past a checkpoint, segment or log of the chosen point that
 cannot be loaded from the backup store, nor past a fault in the code that
