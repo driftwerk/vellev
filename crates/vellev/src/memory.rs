@@ -156,7 +156,7 @@ impl AnonBytes for MemoryFiles {
 /// The events of `memory.events` reported.
 const EVENTS: [&str; 4] = ["high", "max", "oom", "oom_kill"];
 /// The kinds of memory of `memory.stat` reported.
-const KINDS: [&str; 2] = ["anon", "file"];
+const KINDS: [&str; 3] = ["anon", "file", "file_dirty"];
 
 impl MemoryFiles {
     /// This process's files: its status, and the cgroup `/proc/self/cgroup`
