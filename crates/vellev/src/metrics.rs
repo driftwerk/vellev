@@ -287,7 +287,7 @@ impl Metrics {
         );
         registry.register(
             "request_body_bytes",
-            "The size of the body of a request to a keyed route, by outcome (ok, too_large for a 413, error for any other refusal or failure): its declared length, whether read or not, or, where it declares none, what was read of it when the answer was made, which is short of its size if the request was answered before all of it was read. Requests with no body are left out",
+            "The size of the body of a request to a keyed route, by outcome (ok; too_large for a 413, which a write refused for what it would hold in memory is too, whatever its body's size; error for any other refusal or failure): its declared length, whether read or not, counted as one byte over the body limit where it declares more, or, where it declares none, what was read of it when the answer was made, which is short of its size if the request was answered before all of it was read. Requests with no body are left out, and one sent on to another node is recorded by both",
             bodies.clone(),
         );
         registry.register(
@@ -1774,8 +1774,9 @@ fn status_class(response: &Response) -> &'static str {
     }
 }
 
-/// What a request's body comes to: its declared length, or else what has
-/// been read of it.
+/// What a request's body comes to: its declared length, as far as one byte
+/// over the limit, which is as much as the caller's word is taken for, or else
+/// what has been read of it.
 enum BodySize {
     Declared(u64),
     Read(Arc<AtomicU64>),
@@ -1785,10 +1786,13 @@ impl BodySize {
     /// `request`, and how its body's size is told, if it brings one. A body
     /// of no declared length is counted as it is read, and none of it is read
     /// for this.
-    fn of(request: Request) -> (Request, Option<Self>) {
+    fn of(request: Request, limit: usize) -> (Request, Option<Self>) {
         match request.body().size_hint().exact() {
             Some(0) => (request, None),
-            Some(length) => (request, Some(Self::Declared(length))),
+            Some(length) => {
+                let most = (limit as u64).saturating_add(1);
+                (request, Some(Self::Declared(length.min(most))))
+            }
             None => {
                 let read = Arc::new(AtomicU64::new(0));
                 let counted = read.clone();
@@ -1836,7 +1840,7 @@ pub(crate) async fn timing(Shared(app): Shared<App>, request: Request, next: Nex
         route,
         read_ended: Mutex::default(),
     });
-    let (request, body) = BodySize::of(request);
+    let (request, body) = BodySize::of(request, app.body_limit());
     let began = Instant::now();
     let response = TIMING.scope(timing.clone(), next.run(request)).await;
     let now = Instant::now();
