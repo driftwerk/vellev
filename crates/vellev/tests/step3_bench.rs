@@ -2990,6 +2990,7 @@ fn reported(
         "memory": {
             "baseline_allocated": baseline_allocated, "allocated_peak": sampled.allocated_peak,
             "allocated_peak_sample": sampled.allocated_peak_sample,
+            "not_in_a_sample": "let-gos under way: a tenant taken out to be let go is held and no longer counted, so what a sample leaves over may be one",
             "baseline_rss_anon": baseline_rss_anon, "rss_anon_peak": sampled.rss_anon_peak,
             "cgroup_peak_of_the_whole_process": cgroup_peak(),
             "draining_peak": sampled.draining_peak,
