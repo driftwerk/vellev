@@ -3411,6 +3411,40 @@ async fn a_checkpoint_is_not_linked_on_a_commit_the_database_has_no_row_of() {
     assert_eq!(parted.shared, LogPosition(4));
 }
 
+/// The limit, pinned (DW-1350): a run whose row at what it shipped was
+/// forgotten by a node of an earlier release, and the rows below it too,
+/// stalls at its checkpoint for the missing commit, and a restart is refused,
+/// as no row is kept to tell where the histories parted. The double gives no
+/// row below the checkpoint, so the refusal is the one for no row kept.
+#[tokio::test]
+async fn a_run_whose_rows_an_earlier_release_forgot_stalls_and_is_refused_a_restart() {
+    let (cluster, writer) = written().await;
+    begun(&cluster).await;
+    writer.flush().await.unwrap();
+    let backup = a_backup();
+    let (shipper, rows) = shipper_over_rows(&cluster, &backup);
+    ship(&shipper, &cluster, 1).await;
+    ship(&shipper, &cluster, 2).await;
+    for at in 1..=5 {
+        rows.rows.lock().unwrap().insert(LogPosition(at), None);
+    }
+    ship(&shipper, &cluster, 100).await;
+    let shipping = cluster.coordinator.shipping(&cluster.key).await.unwrap();
+    let why = shipping.stalled.clone().unwrap_or_default();
+    assert!(
+        why.starts_with("lost: no commit at position 5"),
+        "the run stalls for the missing commit: {why:?}"
+    );
+    let now = cluster.committed().await.incarnation;
+    let committed = cluster.committed().await.log_position;
+    let refused = shipper
+        .parting(now, committed, shipping.shipped, &why)
+        .await
+        .unwrap();
+    let refused = refused.expect_err("no row is kept to tell where the histories parted");
+    assert!(refused.contains("no commit row is kept"), "{refused}");
+}
+
 /// A run that sat idle past a restore window as short as can be, its
 /// checkpoint next, is sound, and ships it: the row of what it shipped is
 /// kept, whatever the window.

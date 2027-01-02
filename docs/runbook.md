@@ -848,11 +848,16 @@ history skipped the position, or its row was forgotten by a node of a release
 before DW-1350, which kept rows only from the commit after what a run
 shipped (the second). Nothing is linked on it. Step 2 is for it: it tells where
 the histories parted from the commit rows, and is refused, as `trimmed`, where
-those rows are forgotten already. A run whose row was forgotten by such a node,
-with nothing wrong with it, stalls so at its next checkpoint, and nothing
-clears it but this step, which refuses it as `trimmed` when the rows below are
-gone too: such a run cannot be started again. While a node of a release
-before DW-1350 still runs `forget_history` beside nodes of this one, that
+those rows are forgotten already. A node of an earlier release
+forgets the row at the last commit a run shipped only when a later commit is
+itself older than the restore window (`VELLEV_RESTORE_WINDOW_SECS`, 14 days
+by default) and that commit is still the last shipped: the run is behind by
+more than a whole window. An idle tenant that is caught up keeps its row. Such
+a run, with nothing wrong with it, stalls so at its next checkpoint, and
+nothing clears it but this step, which refuses it as `trimmed` when the rows
+below are gone too: it cannot be started again, so take ordinary backups and
+tell the maintainers. Continuous backup is off by default; while a node of an
+earlier release still runs `forget_history` beside nodes of this one, that
 state can be made. Asking again is answered `ask again` only where a commit
 row appeared at a position a `lost: no commit` stall says has none.
 
