@@ -1376,3 +1376,184 @@ async fn indexed_again(dropped: &str, shared: bool) {
         );
     }
 }
+
+/// How far a tenant is taken before it is measured.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+enum Taken {
+    /// Opened: three segments, each read from the store.
+    Opened,
+    /// A fourth flushed and all four merged: one segment, built here.
+    Merged,
+    /// That one segment, read back by another node.
+    MergedReadBack,
+    /// Rows written and flushed once more: the merged segment and a small
+    /// one, both built here.
+    Flushed,
+    /// Those two, read back by another node.
+    FlushedReadBack,
+}
+
+/// Rows of each write below.
+const LOT: u128 = 5_000;
+
+/// Straight to stderr, which the test harness does not capture: the figures
+/// of a run that passes are the point of it.
+fn figure(line: String) {
+    use std::io::Write as _;
+    writeln!(std::io::stderr(), "CHARGE {line}").unwrap();
+}
+
+/// Wait until no merge, flush or freeing is under way, and say what is left.
+async fn quiet(node: &Node, at: &str) {
+    let began = Instant::now();
+    loop {
+        let builds = node.merge_builds();
+        let waited_on = [
+            builds.under_way(),
+            builds.draining(),
+            builds.abandoned(),
+            builds.flush_build_bytes(),
+            node.freeing(),
+            node.merges().waiting_to_commit,
+        ];
+        if waited_on == [0; 6] {
+            break;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "{at}: not quiet after a minute: {waited_on:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    figure(format!(
+        "{at}: waited {:?} for merge builds, draining, abandoned, flush builds, freeing and \
+         commits all at 0; loading {:?}",
+        began.elapsed(),
+        node.loading()
+    ));
+}
+
+async fn written_lot(writer: &Tenant, from: u128) {
+    for start in (from..from + LOT).step_by(1_000) {
+        writer.write(rows(start, 1_000)).await.unwrap();
+    }
+}
+
+fn segment_rows(writer: &Tenant) -> Vec<u64> {
+    writer.read(|state| state.segments().map(|segment| segment.rows).collect())
+}
+
+/// What the node counts of one tenant taken to `taken`, beside what the
+/// process gives back when the node holding it goes. The store and the
+/// coordinator outlive the node, so what they hold is in neither.
+async fn measured(taken: Taken) {
+    let coordinator: Arc<dyn Coordinator> = Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+    let blobs = Watched::new();
+    let first = node(&coordinator, &blobs, None);
+    let tenant = TenantId::new(TENANTS[0]).unwrap();
+    let writer = logged(&first, TENANTS[0], LOT).await;
+    writer.flush().await.unwrap();
+    for from in [LOT, 2 * LOT] {
+        written_lot(&writer, from).await;
+        writer.flush().await.unwrap();
+    }
+    drop(writer);
+    first.shutdown().await;
+    drop(first);
+
+    let mut holding = node(&coordinator, &blobs, None);
+    let mut writer = holding.tenant(&tenant).await.unwrap();
+    let mut rows_written = 3 * LOT;
+    assert_eq!(segment_rows(&writer).len(), 3);
+
+    if taken >= Taken::Merged {
+        written_lot(&writer, rows_written).await;
+        rows_written += LOT;
+        writer.flush().await.unwrap();
+        quiet(&holding, "after the fourth flush").await;
+        // A merge the node began of itself leaves nothing for this one.
+        writer.writer().merge().await.unwrap();
+        quiet(&holding, "after the merge").await;
+        let out = segment_rows(&writer);
+        figure(format!("{taken:?}: merge took 4 segments to {out:?}"));
+        assert_eq!(out.len(), 1);
+    }
+    if taken == Taken::MergedReadBack {
+        drop(writer);
+        holding.shutdown().await;
+        drop(holding);
+        holding = node(&coordinator, &blobs, None);
+        writer = holding.tenant(&tenant).await.unwrap();
+        assert_eq!(segment_rows(&writer).len(), 1);
+    }
+    if taken >= Taken::Flushed {
+        written_lot(&writer, rows_written).await;
+        rows_written += LOT;
+        let unflushed = writer.writer().partition().read(|state| state.figures());
+        figure(format!(
+            "{taken:?}, before the last flush: reckoned {} of which memtable {}, charge {}",
+            unflushed.resident, unflushed.unflushed_bytes, unflushed.charge
+        ));
+        writer.flush().await.unwrap();
+        quiet(&holding, "after the last flush").await;
+        assert_eq!(segment_rows(&writer).len(), 2);
+    }
+    if taken == Taken::FlushedReadBack {
+        drop(writer);
+        holding.shutdown().await;
+        drop(holding);
+        holding = node(&coordinator, &blobs, None);
+        writer = holding.tenant(&tenant).await.unwrap();
+        assert_eq!(segment_rows(&writer).len(), 2);
+    }
+
+    let notes = CollectionName::new("notes").unwrap();
+    for n in 0..rows_written {
+        let id = ObjectId(uuid::Uuid::from_u128(n + 1));
+        assert!(
+            writer.read(|state| state.get(&notes, id).is_some()),
+            "{taken:?}: row {n} is not there"
+        );
+    }
+    quiet(&holding, "before measuring").await;
+    let figures = writer.writer().partition().read(|state| state.figures());
+    let segments = segment_rows(&writer);
+    holding.sweep_now().await;
+    let counted = holding.resident();
+    let with = settled(None).await;
+    drop(writer);
+    holding.shutdown().await;
+    drop(holding);
+    let held = with - settled(None).await;
+    figure(format!(
+        "{taken:?}: segments {segments:?}; held {held}; counted {counted}; reckoned {} of which \
+         memtable {}; charge {}",
+        figures.resident, figures.unflushed_bytes, figures.charge
+    ));
+}
+
+/// A measurement, not a rule (DW-1250): what the node counts of a tenant
+/// once it has flushed and merged, beside what it holds.
+#[test]
+fn measure_what_a_built_segment_holds_and_is_counted_at() {
+    // A node with no tenant, for what a node holds of itself.
+    alone(async {
+        let coordinator: Arc<dyn Coordinator> =
+            Arc::new(MemoryCoordinator::new(Arc::new(SystemClock)));
+        let empty = node(&coordinator, &Watched::new(), None);
+        let with = settled(None).await;
+        empty.shutdown().await;
+        drop(empty);
+        let held = with - settled(None).await;
+        figure(format!("a node with no tenant: held {held}"));
+    });
+    for taken in [
+        Taken::Opened,
+        Taken::Merged,
+        Taken::MergedReadBack,
+        Taken::Flushed,
+        Taken::FlushedReadBack,
+    ] {
+        alone(measured(taken));
+    }
+}
