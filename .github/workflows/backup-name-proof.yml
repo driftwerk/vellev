@@ -78,8 +78,8 @@ jobs:
           - change: window-not-applied
             pkg: vellev-storage
             bin: backups
-            test: a_backup_answers_to_its_name_for_a_day_from_when_it_was_taken
-            says: "the name is free again"
+            test: a_name_is_free_again_a_microsecond_past_the_day
+            says: "free again within the millisecond its key is read in"
           - change: old-records-read
             pkg: vellev-storage
             bin: backups
