@@ -3272,6 +3272,10 @@ pub struct Writer {
     /// many times in a row it has failed, and until when it is not tried
     /// again.
     index_failed: std::sync::Mutex<HashMap<String, (u32, Instant)>>,
+    /// For each segment whose index repair has been stopped: how many times
+    /// in a row, apart from failures, which it waits the longer for each
+    /// time. Gone once its repair is made.
+    index_stopped: std::sync::Mutex<HashMap<String, u32>>,
     /// Until when no index repair is tried, one having been refused for
     /// memory.
     index_held_off: std::sync::Mutex<Option<Instant>>,
@@ -3279,9 +3283,11 @@ pub struct Writer {
     index_short: AtomicU64,
     /// See [`Self::index_repairs_given_up`].
     index_given_up: AtomicU64,
-    /// The segments an index repair leaves as they are, each said once:
-    /// over the cap on a build, or their file written by a newer release.
-    index_left: std::sync::Mutex<HashSet<String>>,
+    /// The segments an index repair leaves as they are, each said once, by
+    /// the index file their entry names: over the cap on a build, or that
+    /// file written by a newer release. An entry that names another file
+    /// is looked at again.
+    index_left: std::sync::Mutex<HashSet<(String, Option<String>)>>,
     /// How many flushes have asked for the building lock: see
     /// [`Self::flushes_asked_for_building`].
     flushes_asked: AtomicUsize,
@@ -3450,8 +3456,15 @@ impl Drop for MergeStopped {
     }
 }
 
+/// What a segment is left as, for a repair to leave alone: the segment and the
+/// index file its entry names, so that an entry that names another is looked
+/// at again.
+fn left_as(unindexed: &crate::state::Unindexed) -> (String, Option<String>) {
+    (unindexed.key.clone(), unindexed.listed.clone())
+}
+
 /// How long an index file is left after `failures` in a row to build, write
-/// or read it.
+/// or read it, or after as many stops of its repair.
 fn index_wait(failures: u32) -> Duration {
     INDEX_REPAIR_AGAIN
         .saturating_mul(1 << failures.saturating_sub(1).min(16))
@@ -4045,6 +4058,7 @@ impl Writer {
             rows_pass_gate: std::sync::Mutex::new(None),
             index_gate: std::sync::Mutex::new(None),
             index_failed: std::sync::Mutex::default(),
+            index_stopped: std::sync::Mutex::default(),
             index_held_off: std::sync::Mutex::new(None),
             index_short: AtomicU64::new(0),
             index_given_up: AtomicU64::new(0),
@@ -6302,8 +6316,10 @@ impl Writer {
     /// do, a merge of this writer is under way, dead rows are being cleared,
     /// or the segment was replaced meanwhile. A segment whose repair fails
     /// waits, a minute after the first failure, twice as long after each in a
-    /// row, an hour at most, one whose repair is stopped waits a minute, and
-    /// those behind it are tried meanwhile.
+    /// row, an hour at most, one whose repair is stopped waits a minute after
+    /// the first stop, and twice as long after each in a row, an hour at
+    /// most, counted apart from failures, and those behind it are tried
+    /// meanwhile.
     pub async fn indexes_pass(
         &self,
         flush_due: &(dyn Fn() -> bool + Sync),
@@ -6318,6 +6334,7 @@ impl Writer {
             match &repaired {
                 Ok(Some(_)) => {
                     failed.remove(&key);
+                    lock(&self.index_stopped).remove(&key);
                 }
                 Ok(None) => {}
                 Err(_) => {
@@ -6382,9 +6399,17 @@ impl Writer {
 
     /// Try the segment `key` again only after a while, its repair having
     /// been stopped, and those behind it meanwhile: no failure of its, so
-    /// none is counted.
+    /// none is counted. The while doubles with each stop in a row, as a
+    /// failure's does, so that a repair the memory line keeps stopping is
+    /// not built again every minute.
     fn wait_after_stopped_repair(&self, key: &str) {
-        let until = Instant::now() + INDEX_REPAIR_AGAIN;
+        let stops = {
+            let mut stopped = lock(&self.index_stopped);
+            let stops = stopped.entry(key.to_string()).or_insert(0);
+            *stops = stops.saturating_add(1);
+            *stops
+        };
+        let until = Instant::now() + index_wait(stops);
         let mut failed = lock(&self.index_failed);
         failed.entry(key.to_string()).or_insert((0, until)).1 = until;
         self.index_given_up.fetch_add(1, Ordering::SeqCst);
@@ -6411,7 +6436,7 @@ impl Writer {
         let left = lock(&self.index_left);
         found
             .iter()
-            .filter(|unindexed| !left.contains(&unindexed.key) && unindexed.peak() <= cap)
+            .filter(|unindexed| !left.contains(&left_as(unindexed)) && unindexed.peak() <= cap)
             .map(|unindexed| {
                 let failed = failed.get(&unindexed.key).map(|(_, until)| *until);
                 failed
@@ -6454,7 +6479,7 @@ impl Writer {
         let failed = lock(&self.index_failed);
         let left = lock(&self.index_left);
         found.iter().any(|unindexed| {
-            !left.contains(&unindexed.key)
+            !left.contains(&left_as(unindexed))
                 && !failed.contains_key(&unindexed.key)
                 && unindexed.peak() <= most
         })
@@ -6522,6 +6547,8 @@ impl Writer {
         let found = self.partition.read(|state| state.unindexed(above));
         lock(&self.index_failed)
             .retain(|key, _| found.iter().any(|unindexed| unindexed.key == *key));
+        lock(&self.index_stopped)
+            .retain(|key, _| found.iter().any(|unindexed| unindexed.key == *key));
         if found.is_empty() {
             self.give_up_repair_place();
             return Ok(None);
@@ -6540,7 +6567,7 @@ impl Writer {
                 return false;
             }
             let mut left = lock(&self.index_left);
-            if left.contains(&unindexed.key) {
+            if left.contains(&left_as(unindexed)) {
                 return false;
             }
             let peak = unindexed.peak();
@@ -6551,7 +6578,7 @@ impl Writer {
                     cap,
                     "a segment is left with no index: building it is over the cap"
                 );
-                left.insert(unindexed.key.clone());
+                left.insert(left_as(unindexed));
             }
             short_of_room |= peak <= cap && peak > room;
             peak <= cap.min(room)
@@ -6662,7 +6689,12 @@ impl Writer {
                 Err(error) => {
                     let newer = matches!(error.root(), StorageError::UnsupportedVersion { .. });
                     if newer {
-                        lock(&self.index_left).insert(unindexed.key.clone());
+                        tracing::warn!(
+                            key = %unindexed.key,
+                            index = %index,
+                            "a segment is left with no index: its index file is a newer release's"
+                        );
+                        lock(&self.index_left).insert(left_as(&unindexed));
                         // Counted, so that those behind it get a round.
                         self.index_given_up.fetch_add(1, Ordering::SeqCst);
                         return Ok(None);
@@ -6747,6 +6779,7 @@ impl Writer {
                     self.partition
                         .changing(|state| state.reindexed(&key, index, &rebuilt.indexes, &[]));
                     lock(&self.index_failed).remove(&key);
+                    lock(&self.index_stopped).remove(&key);
                 }
             }
             return Ok(None);
