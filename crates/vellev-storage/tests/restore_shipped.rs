@@ -2846,3 +2846,122 @@ async fn a_moment_before_the_oldest_link_is_refused_saying_so() {
         "{reason}"
     );
 }
+
+/// Past `wait`, as the clock of the tests is moved on.
+async fn after(wait: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(wait + Duration::from_secs(1)).await;
+    tokio::time::resume();
+}
+
+/// A repair the memory line keeps stopping is not built again every minute:
+/// each stop in a row waits twice as long as the one before, as a failure does.
+#[tokio::test]
+async fn a_repair_stopped_again_and_again_waits_longer_each_time() {
+    let store = Flaky::new();
+    let (_lost, writer) = restored_without_index(store.clone(), false, clustered).await;
+    let writer = Arc::new(writer);
+    store.hang_index_puts.store(true, Ordering::SeqCst);
+    let mut waits = Vec::new();
+    for _ in 0..3 {
+        let repairing = writer.clone();
+        let repair = tokio::spawn(async move { repairing.rows_pass().await });
+        store.hung.notified().await;
+        assert!(writer.stop_merges());
+        let ended = tokio::time::timeout(Duration::from_secs(30), repair).await;
+        assert_eq!(ended.expect("not stopped").unwrap().unwrap(), None);
+        let wait = writer.index_repair_waits().expect("it waits");
+        waits.push(wait);
+        after(wait).await;
+    }
+    let within = |wait: Duration, most: u64| {
+        let most = Duration::from_secs(most);
+        wait <= most && wait > most - Duration::from_secs(10)
+    };
+    assert!(within(waits[0], 60), "{waits:?}");
+    assert!(within(waits[1], 120), "{waits:?}");
+    assert!(within(waits[2], 240), "{waits:?}");
+    // No failure was counted: the stops are counted apart.
+    assert_eq!(missing(&writer), 1);
+}
+
+/// A segment set aside for a newer release's file is looked at again once its
+/// entry names another file, as after a restore in place.
+#[tokio::test]
+async fn a_segment_set_aside_for_a_newer_file_is_looked_at_again_once_its_entry_names_another() {
+    let store = Flaky::new();
+    let cluster = Cluster {
+        blobs: store.clone(),
+        ..Cluster::new().await
+    };
+    drop(one_segment(&cluster).await);
+    let first = largest(&cluster).await.index.expect("an index");
+    store
+        .inner
+        .put(&first, Bytes::from_static(b"not an index"))
+        .await
+        .unwrap();
+    let before = cluster.committed().await;
+    let writer = clustered(cluster.writer().await);
+    assert!(writer.rows_pass().await.unwrap().is_some());
+    let second = largest(&cluster).await.index.expect("an index");
+    assert_ne!(second, first);
+    drop(writer);
+    let newer = format::encode_as(format::Kind::Index, format::FORMAT_VERSION + 1, &0u8).unwrap();
+    store.inner.put(&second, newer).await.unwrap();
+
+    let writer = clustered(cluster.writer().await);
+    assert_eq!(missing(&writer), 1);
+    assert_eq!(writer.rows_pass().await.unwrap(), None);
+    assert_eq!(writer.index_repairs_given_up(), 1);
+    assert_eq!(writer.index_repair_due_in(), None, "set aside");
+
+    let head = before.manifest.expect("a checkpoint");
+    writer
+        .restore(Some(&head), before.log_position)
+        .await
+        .unwrap();
+    assert_eq!(largest(&cluster).await.index, Some(first));
+    assert_eq!(missing(&writer), 1);
+    assert!(
+        writer.rows_pass().await.unwrap().is_some(),
+        "the segment is looked at again"
+    );
+    assert_eq!(missing(&writer), 0);
+}
+
+/// The index file a repair has uploaded and not yet committed is not named
+/// by any manifest, so a clean with no grace would delete it but for the
+/// repair's keeping it.
+#[tokio::test]
+async fn a_clean_leaves_the_index_file_a_repair_has_uploaded_and_not_yet_committed() {
+    let store = Flaky::new();
+    let (lost, writer) = restored_without_index(store.clone(), false, clustered).await;
+    let index_files = || async {
+        let listed = lost.blobs.list("").await.unwrap();
+        let keys: Vec<String> = listed.into_iter().map(|file| file.key).collect();
+        keys.into_iter()
+            .filter(|key| key.ends_with(".index"))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = index_files().await;
+    let writer = Arc::new(writer);
+    let gate = writer.hold_index_repairs();
+    let repairing = writer.clone();
+    let repair = tokio::spawn(async move { repairing.rows_pass().await });
+    gate.reached.notified().await;
+    let uploaded: Vec<String> = index_files().await.difference(&before).cloned().collect();
+    assert_eq!(uploaded.len(), 1, "{uploaded:?}");
+    let uploaded = &uploaded[0];
+
+    writer.clean(Duration::ZERO).await.unwrap();
+    assert!(
+        index_files().await.contains(uploaded),
+        "the clean deleted the file the repair uploaded"
+    );
+
+    gate.release.notify_one();
+    assert!(repair.await.unwrap().unwrap().is_some());
+    assert!(index_files().await.contains(uploaded));
+    assert_eq!(largest(&lost).await.index.as_ref(), Some(uploaded));
+}
