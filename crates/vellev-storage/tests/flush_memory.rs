@@ -931,10 +931,127 @@ const SPILLED_BUILDS: [Shape; 4] = [
 /// last piece, where each row starts.
 const SPILL_SAVES_AT_LEAST: f64 = 0.9;
 
-/// M8-R2. A merge gathered on disk holds, at its peak on the heap, less than
-/// the same merge gathered in memory by at least 0.9 of its vectors' bytes,
-/// by the counting allocator: whatever stage sets the peak, its vectors
-/// are held at none of them.
+/// How many stages of a merge can be kept.
+const MOST_STAGES: usize = 4_096;
+
+/// A stage's end, as [`weigh_stage`] heard it: the mark it ends at, and the
+/// most held since the one before.
+#[derive(Debug, Clone, Copy)]
+struct Stage {
+    name: &'static str,
+    ended: bool,
+    held: usize,
+}
+
+/// The stages heard of while [`Listening`], in room made beforehand, so that
+/// keeping them adds nothing to what is held.
+struct Stages {
+    at: [Stage; MOST_STAGES],
+    count: usize,
+}
+
+static STAGES: std::sync::Mutex<Stages> = std::sync::Mutex::new(Stages {
+    at: [Stage {
+        name: "",
+        ended: false,
+        held: 0,
+    }; MOST_STAGES],
+    count: 0,
+});
+
+fn weigh_stage(merge: Option<u64>, name: &'static str, ended: bool) {
+    if merge.is_none() {
+        return;
+    }
+    let mut stages = STAGES.lock().unwrap();
+    let (at, held) = (stages.count, COUNTING.peak());
+    if let Some(stage) = stages.at.get_mut(at) {
+        *stage = Stage { name, ended, held };
+    }
+    stages.count += 1;
+    COUNTING.reset_peak();
+}
+
+/// Each merge's stages are weighed while this lasts: the hook is the whole
+/// process's, and is turned off however this ends.
+struct Listening;
+
+impl Listening {
+    fn begin() -> Self {
+        STAGES.lock().unwrap().count = 0;
+        vellev_storage::tell_stages(Some(weigh_stage));
+        Self
+    }
+
+    /// The stages heard of, each with what it held past `before`.
+    fn heard(&self, before: usize) -> Vec<Stage> {
+        let stages = STAGES.lock().unwrap();
+        assert!(stages.count <= MOST_STAGES, "{} stages", stages.count);
+        stages.at[..stages.count]
+            .iter()
+            .map(|stage| Stage {
+                held: stage.held.saturating_sub(before),
+                ..*stage
+            })
+            .collect()
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        vellev_storage::tell_stages(None);
+    }
+}
+
+/// A merge of `shape`, weighed whole and stage by stage, from its gather's
+/// end to its load's, and what of a file its store holds as it goes up.
+async fn merge_staged(shape: Shape, gathered: Gathered) -> (Measured, Vec<Stage>, Option<usize>) {
+    let ready = ready_to_merge(shape, AT_ONCE, gathered).await;
+    let going_up = ready
+        ._kept
+        .3
+        .blobs
+        .spills()
+        .map(|spills| spills.held_going_up());
+    let (writer, builds) = (&ready.writer, &ready.builds);
+    count_settled().await;
+    let listening = Listening::begin();
+    COUNTING.reset_peak();
+    let before = COUNTING.now();
+    let merged = within(MERGED_WITHIN, "the merge ended", writer.merge()).await;
+    let last = COUNTING.peak() - before;
+    merged.unwrap().expect("the segments merge");
+    let mut stages = listening.heard(before);
+    let measured = Measured {
+        peak: stages
+            .iter()
+            .map(|stage| stage.held)
+            .max()
+            .unwrap_or(0)
+            .max(last),
+        reckoned: builds.last_reckoned(),
+        planned: builds.last_planned(),
+        tokenized_at_once: writer.last_tokenized_at_once(),
+        spilled: writer.last_spilled(),
+    };
+    let gathered_by = stages
+        .iter()
+        .rposition(|stage| stage.name == "gathering" && stage.ended)
+        .expect("the merge gathered");
+    let loaded_by = stages
+        .iter()
+        .position(|stage| stage.name == "load" && stage.ended)
+        .expect("the merge loaded");
+    stages.truncate(loaded_by + 1);
+    stages.drain(..=gathered_by);
+    (measured, stages, going_up)
+}
+
+/// M8-R2. A merge gathered on disk holds less on the heap than the same merge
+/// gathered in memory by at least 0.9 of its vectors' bytes, by the counting
+/// allocator, at every stage from its gather's end to its load's, and less
+/// over the whole of it. As its vectors' file goes up the store holds parts
+/// of it, which are given back at that stage alone.
 ///
 /// As the reckoning's rule: run optimised, in CI's Test job.
 #[tokio::test(flavor = "current_thread")]
@@ -943,31 +1060,66 @@ async fn a_merge_gathered_on_disk_holds_none_of_its_vectors_on_the_heap() {
     let _alone = ALONE.lock().await;
     let mut measured = Vec::new();
     for shape in SPILLED_BUILDS {
-        let in_memory = merge_measured(shape, AT_ONCE, Gathered::InMemory).await;
-        let on_disk = merge_measured(shape, AT_ONCE, Gathered::OnDisk).await;
+        let in_memory = merge_staged(shape, Gathered::InMemory).await;
+        let on_disk = merge_staged(shape, Gathered::OnDisk).await;
         let vectors = shape.rows * shape.dimensions * 4;
-        let saved = in_memory.peak as f64 - on_disk.peak as f64;
+        let going_up = on_disk.2.expect("the store spills");
+        assert_ne!(going_up, usize::MAX, "the store puts a file whole");
+        let going_up = going_up.min(on_disk.0.spilled);
         eprintln!(
-            "a merge of {shape:?} held {} bytes in memory and {} on disk, {:.3} of its {vectors} \
-             bytes of vectors less, {} bytes spilled",
-            in_memory.peak,
-            on_disk.peak,
-            saved / vectors as f64,
-            on_disk.spilled,
+            "a merge of {shape:?} held {} bytes in memory and {} on disk, of {vectors} bytes of \
+             vectors, {} bytes spilled",
+            in_memory.0.peak, on_disk.0.peak, on_disk.0.spilled,
         );
-        measured.push((shape, in_memory, on_disk));
+        let marks = |stages: &[Stage]| -> Vec<(&str, bool)> {
+            stages
+                .iter()
+                .map(|stage| (stage.name, stage.ended))
+                .collect()
+        };
+        assert_eq!(marks(&in_memory.1), marks(&on_disk.1), "{shape:?}");
+        let saved: Vec<(Stage, Stage, f64)> = in_memory
+            .1
+            .iter()
+            .zip(&on_disk.1)
+            .map(|(&memory, &disk)| {
+                let parts = match (disk.name, disk.ended) {
+                    ("upload", true) => going_up,
+                    _ => 0,
+                };
+                let saved = memory.held as f64 + parts as f64 - disk.held as f64;
+                (memory, disk, saved / vectors as f64)
+            })
+            .collect();
+        for (memory, disk, saved) in &saved {
+            eprintln!(
+                "  to {} {}: {} in memory, {} on disk, {saved:.3} of the vectors less",
+                disk.name,
+                if disk.ended { "ended" } else { "begun" },
+                memory.held,
+                disk.held,
+            );
+        }
+        measured.push((shape, in_memory.0, on_disk.0, saved));
     }
-    for (shape, in_memory, on_disk) in measured {
+    for (shape, in_memory, on_disk, saved) in measured {
         let vectors = shape.rows * shape.dimensions * 4;
         assert_eq!(in_memory.spilled, 0, "{shape:?}");
         assert_eq!(on_disk.spilled, vectors, "{shape:?} gathered in memory");
-        let saved = in_memory.peak as f64 - on_disk.peak as f64;
         assert!(
-            saved >= SPILL_SAVES_AT_LEAST * vectors as f64,
-            "{shape:?} saved {saved} of {vectors} bytes of vectors: {} in memory, {} on disk",
-            in_memory.peak,
-            on_disk.peak
+            on_disk.peak < in_memory.peak,
+            "{shape:?}: {} on disk, {} in memory",
+            on_disk.peak,
+            in_memory.peak
         );
+        for (_, disk, saved) in saved {
+            assert!(
+                saved >= SPILL_SAVES_AT_LEAST,
+                "{shape:?} to {} (ended: {}) saved {saved:.3} of {vectors} bytes of vectors",
+                disk.name,
+                disk.ended
+            );
+        }
     }
 }
 
