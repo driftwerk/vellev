@@ -128,7 +128,7 @@ jobs:
               cd "$tree"
               cargo test --release --locked -q -p vellev-storage --test encode_time -- \
                 --ignored --nocapture | tee "$log"
-              OBJECTS=50000 BATCH=1 CALLERS=1 PUT_MS=0 COMMIT_MS=0 \
+              OBJECTS=200000 BATCH=1 CALLERS=1 PUT_MS=0 COMMIT_MS=0 \
                 cargo run --release --locked -q -p vellev-storage --example write_throughput |
                 sed 's/^/ONEROW /' | tee -a "$log"
               OBJECTS=150000 BATCH=1000 CALLERS=1 PUT_MS=0 COMMIT_MS=0 \
