@@ -50,6 +50,36 @@ pub(crate) struct OnPool<'a> {
 static RECORDING: AtomicBool = AtomicBool::new(false);
 static RAN_ON: Mutex<Vec<SectionRan>> = Mutex::new(Vec::new());
 
+/// Whether a test is told of each stage: see [`tell_stages`].
+static TELLING: AtomicBool = AtomicBool::new(false);
+static TOLD: OnceLock<Told> = OnceLock::new();
+
+/// What hears of a stage: the merge, if it is a merge's, the stage's name,
+/// and whether it ends there. Not for use.
+#[doc(hidden)]
+pub type Told = fn(Option<u64>, &'static str, bool);
+
+/// Tell `told` where each section of a build starts and ends and where each
+/// timed phase of a merge ends, from now on, or with none no more. The first
+/// given is the one told for as long as the process lasts. For tests that
+/// weigh a merge stage by stage.
+#[doc(hidden)]
+pub fn tell_stages(told: Option<Told>) {
+    TELLING.store(told.is_some(), Ordering::SeqCst);
+    if let Some(told) = told {
+        TOLD.get_or_init(|| told);
+    }
+}
+
+/// See [`tell_stages`].
+pub(crate) fn tell(merge: Option<u64>, stage: &'static str, ended: bool) {
+    if TELLING.load(Ordering::SeqCst) {
+        if let Some(told) = TOLD.get() {
+            told(merge, stage, ended);
+        }
+    }
+}
+
 /// A section as [`sections_ran_on`] kept it.
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,7 +129,10 @@ impl<'a> OnPool<'a> {
                     name,
                 });
             }
-            section()
+            tell(merge, name, false);
+            let ran = section();
+            tell(merge, name, true);
+            ran
         };
         match self.build.and_then(MergeBuild::pool) {
             Some(pool) => {
@@ -1158,7 +1191,7 @@ impl MergeBuild {
     }
 
     /// This merge's number, as it took its turn.
-    fn number(&self) -> u64 {
+    pub(crate) fn number(&self) -> u64 {
         self.counted.number
     }
 

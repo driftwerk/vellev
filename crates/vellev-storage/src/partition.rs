@@ -41,7 +41,7 @@ use crate::format::{
 use crate::freed::{off_the_async_threads, FreedOff};
 use crate::group::Kept;
 use crate::merge_builds::{
-    FlushShare, HeldAt, MergeBuild, MergeBuilds, OnPool, Probe, Reservation, UnlessDeleted,
+    tell, FlushShare, HeldAt, MergeBuild, MergeBuilds, OnPool, Probe, Reservation, UnlessDeleted,
     Uploading, ASKS_EVERY, MERGE_BUILDS,
 };
 use crate::mutation::{Batch, Mutation, Receipt, Unembedded, Vectorize, Weight};
@@ -5972,7 +5972,12 @@ impl Writer {
         let turn = working().acquire_owned();
         let turn = stopping.unless_stopped(MergeStage::Turn, turn).await;
         if build.is_some() {
-            self.phase_ended(MergePhase::Working, turn.is_some(), waiting);
+            self.phase_ended(
+                build.as_ref().map(|build| build.number()),
+                MergePhase::Working,
+                turn.is_some(),
+                waiting,
+            );
         }
         let turn = match turn {
             Some(turn) => turn.map_err(|error| StorageError::Background(error.to_string()))?,
@@ -7044,7 +7049,8 @@ impl Writer {
     }
 
     /// Time a merge's `phase`, begun at `began`, as come through or not.
-    fn phase_ended(&self, phase: MergePhase, through: bool, began: Instant) {
+    fn phase_ended(&self, merge: Option<u64>, phase: MergePhase, through: bool, began: Instant) {
+        tell(merge, phase.name(), true);
         let timed = match through {
             true => Timed::Merge(phase),
             false => Timed::MergeGivenUp(phase),
@@ -7480,7 +7486,7 @@ impl Writer {
             .prepared(names.meta(shape), built, build_of, None, stopping)
             .await;
         let through = matches!(merged, Ok(Some(_)));
-        self.phase_ended(MergePhase::Encode, through, encoding);
+        self.phase_ended(Some(build.number()), MergePhase::Encode, through, encoding);
         let Some(merged) = merged? else {
             return Ok(self.given_up(planned));
         };
@@ -7500,14 +7506,15 @@ impl Writer {
         let uploaded = self
             .upload_stopping(&merged, &mut staged, stopping, Some(&uploading))
             .await;
-        self.phase_ended(MergePhase::Upload, matches!(uploaded, Ok(true)), upload);
+        let through = matches!(uploaded, Ok(true));
+        self.phase_ended(Some(build.number()), MergePhase::Upload, through, upload);
         if !uploaded? {
             return Ok(self.given_up(planned));
         }
         let loading = Instant::now();
         let fit = self.fit(merged, &catalog, Some(stopping));
         let Some(merged) = stopping.unless_stopped(MergeStage::Loading, fit).await else {
-            self.phase_ended(MergePhase::Load, false, loading);
+            self.phase_ended(Some(build.number()), MergePhase::Load, false, loading);
             return Ok(self.given_up(planned));
         };
         let merged = merged.map(|fit| FreedOff::new(fit).of(Some(build.clone())));
@@ -7526,7 +7533,8 @@ impl Writer {
         };
         // A stop heeded here wins over what loading back came to: a load
         // given up as it was stopped fails, and is no failure of the merge.
-        self.phase_ended(MergePhase::Load, !heeded && merged.is_ok(), loading);
+        let through = !heeded && merged.is_ok();
+        self.phase_ended(Some(build.number()), MergePhase::Load, through, loading);
         if heeded {
             return Ok(self.given_up(planned));
         }
