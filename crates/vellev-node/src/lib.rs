@@ -6160,7 +6160,8 @@ impl Inner {
                     .await
                     .map(set),
                 (true, _) if opens == HowOpened::Unreplayed => {
-                    Writer::open_unreplayed(blobs, coordinator, lease, &committed)
+                    let clock = self.settings.clock.clone();
+                    Writer::open_unreplayed(blobs, coordinator, lease, &committed, clock)
                         .await
                         .map(set)
                 }
