@@ -76,7 +76,7 @@ async fn a_copy_s_open_says_what_writer_s_entry_it_was_asked_beside() {
     let written = node.tenant(&acme()).await.unwrap();
     written.flush().await.unwrap();
     node.timings().drain_records();
-    drop(node.0.copy_of(&acme()).await.unwrap());
+    drop(node.copy_of(&acme()).await.unwrap());
     assert_eq!(
         beside(&node.timings().drain_records()),
         [Some(EntryState::Open)]
@@ -88,7 +88,7 @@ async fn a_copy_s_open_says_what_writer_s_entry_it_was_asked_beside() {
         node.0.opened().tenants.remove(&acme());
         let _closing = closing.then(|| node.0.closing(&acme()));
         node.timings().drain_records();
-        drop(node.0.copy_of(&acme()).await.unwrap());
+        drop(node.copy_of(&acme()).await.unwrap());
         assert_eq!(beside(&node.timings().drain_records()), [expected]);
     }
 }
@@ -103,7 +103,7 @@ async fn a_copy_asked_while_the_writer_opens_says_so() {
         async move { node.tenant(&acme()).await.map(drop) }
     });
     tokio::time::sleep(Duration::from_millis(10)).await;
-    let _ = node.0.copy_of(&acme()).await;
+    let _ = node.copy_of(&acme()).await;
     assert_eq!(
         beside(&node.timings().drain_records()),
         [Some(EntryState::Opening)]

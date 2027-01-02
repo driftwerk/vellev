@@ -25,7 +25,7 @@ use vellev_storage::coordinator::{
     MAX_RESTORE_WINDOW,
 };
 use vellev_storage::format::{DEFAULT_MAX_FORMAT, FORMAT_VERSION, LEFT_OUT_FORMAT};
-use vellev_storage::timings::{Event, KeptFor, Timed, Timings};
+use vellev_storage::timings::{Event, KeptFor, OpenKind, Record, Timed, Timings};
 use vellev_storage::{
     merge_builds_for, Batch, BuildingHeld, Embedded, FlushFirst, GroupCommitter, MergeBuilds,
     MergeOutcome, MergesEnded, Merging, Mutation, Receipt, State, Stop, StorageError, Transfers,
@@ -1319,12 +1319,17 @@ impl Hold {
     /// stopped it. Only the first call does anything, and says so by
     /// returning true.
     fn lose(&self, why: Lost) -> bool {
+        self.lose_saying(why).0
+    }
+
+    /// As [`Self::lose`], saying too whether it stopped a merge.
+    fn lose_saying(&self, why: Lost) -> (bool, bool) {
         let mut tasks = self.tasks.lock().expect("tasks lock");
         // Before the hold is lost, so that whoever finds it lost finds the
         // panic counted.
         self.count_commit_panic();
         if self.lost.swap(true, Ordering::SeqCst) {
-            return false;
+            return (false, false);
         }
         if matches!(why, Lost::Lease) {
             self.lease_lost.store(true, Ordering::SeqCst);
@@ -1334,14 +1339,16 @@ impl Hold {
             commits.stop();
         }
         let tasks = std::mem::take(&mut *tasks);
+        let mut stopped = false;
         if let Some(writer) = self.writer.get().and_then(Weak::upgrade) {
             let aborting = |merging| tasks.iter().any(|task| task.id() == merging);
             if writer.stop_merges_aborting(aborting) {
                 self.stops.count(why);
+                stopped = true;
             }
         }
         tasks.iter().for_each(AbortHandle::abort);
-        true
+        (true, stopped)
     }
 
     /// Count the panic of a commit that closed the writer, if one did.
@@ -3407,6 +3414,7 @@ struct Going {
     /// `None` for one taken at the end of its spare with its lock busy,
     /// which is not flushed.
     building: Option<BuildingHeld>,
+    closing: Closing,
 }
 
 /// What a sweep took out of what the node holds, and what it chose and
@@ -3463,7 +3471,12 @@ impl Taken {
     ) -> bool {
         open.tenants.remove(&held.id);
         let tenant = tenant.clone();
-        self.going.push(Going { tenant, building });
+        let closing = open.closing.enter(held.id.clone());
+        self.going.push(Going {
+            tenant,
+            building,
+            closing,
+        });
         self.freed += held.size;
         self.freed_reckoned += held.reckoned;
         true
@@ -3610,9 +3623,44 @@ pub enum OpeningHeld {
     Dies,
 }
 
+/// The tenants a sweep has taken out and not yet let go of, each with how
+/// many times: for what is recorded beside a copy's open, and nothing else.
+/// Its lock is held for no other.
+#[derive(Debug, Default, Clone)]
+struct Closings(Arc<Mutex<HashMap<TenantId, usize>>>);
+
+impl Closings {
+    fn enter(&self, tenant: TenantId) -> Closing {
+        let mut closing = self.0.lock().expect("closing lock");
+        *closing.entry(tenant.clone()).or_default() += 1;
+        Closing(self.clone(), tenant)
+    }
+
+    fn has(&self, tenant: &TenantId) -> bool {
+        self.0.lock().expect("closing lock").contains_key(tenant)
+    }
+}
+
+/// One such, until dropped.
+#[derive(Debug)]
+struct Closing(Closings, TenantId);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        let mut closing = self.0 .0.lock().expect("closing lock");
+        if let Some(count) = closing.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                closing.remove(&self.1);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Open {
     tenants: HashMap<TenantId, Opening>,
+    closing: Closings,
     followers: reading::Followers,
     /// The copies taken out of `followers` that are not yet freed.
     dropped: HashMap<TenantId, Vec<reading::Gone>>,
@@ -5702,6 +5750,13 @@ impl Inner {
         tracing::error!(tenant = %tenant, panics, ?wait, "a tenant's open panicked");
     }
 
+    /// Have `tenant` read as closing, for a test of what is recorded.
+    #[cfg(test)]
+    fn closing(&self, tenant: &TenantId) -> Closing {
+        let closing = self.opened().closing.clone();
+        closing.enter(tenant.clone())
+    }
+
     fn opened(&self) -> std::sync::MutexGuard<'_, Open> {
         self.open.lock().expect("tenants lock")
     }
@@ -5901,6 +5956,7 @@ impl Inner {
         let Going {
             tenant,
             mut building,
+            closing: _closing,
         } = going;
         let work = &tenant.work;
         match building.as_mut() {
@@ -5926,7 +5982,14 @@ impl Inner {
             None => {}
         }
         releases.flush_ended();
-        work.hold.lose(Lost::LetGo);
+        let merge = work.writer.merge_at();
+        let (_, stopped) = work.hold.lose_saying(Lost::LetGo);
+        self.timings.note(|| Record::LetGo {
+            partition: work.writer.lease().key.to_string(),
+            merge,
+            stopped,
+            at: std::time::Instant::now(),
+        });
         drop(building);
         tracing::info!(tenant = %tenant.id(), "let go of a tenant");
         // Only its lease is kept from here, not what the tenant holds.
@@ -6245,6 +6308,25 @@ impl Inner {
     /// and `replaying` is left holding the mark that keeps another from being
     /// opened, for the caller to drop once it has set the writer.
     async fn opening(
+        &self,
+        tenant: &TenantId,
+        opens: HowOpened,
+        replaying: &mut Option<reading::Replaying>,
+    ) -> Result<Arc<Tenant>> {
+        let span = self.timings.opening(&key(tenant), OpenKind::Writer, None);
+        let opened = self.opening_unrecorded(tenant, opens, replaying).await;
+        match &opened {
+            Ok(tenant) => {
+                let figures = tenant.figures();
+                let rows = figures.clustered_rows + figures.plain_rows;
+                span.opened(rows, figures.resident as u64);
+            }
+            Err(_) => span.failed(),
+        }
+        opened
+    }
+
+    async fn opening_unrecorded(
         &self,
         tenant: &TenantId,
         opens: HowOpened,
