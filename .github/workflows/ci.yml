@@ -169,9 +169,9 @@ jobs:
       # chunks, weighed against every row tokenized at once, up to 200,000
       # rows, what a merge gathered on disk holds, weighed against the same
       # merge in memory, and what a clustered index's file holds as it is
-      # encoded, against what a merge reckons it to (M8-R17): built for
-      # debugging they take far too long, so the rules are left out above
-      # and run here.
+      # encoded, against what a merge reckons it to (M8-R17), and that a file
+      # is held once as it is encoded: built for debugging they take far too
+      # long, so the rules are left out above and run here.
       # And what a merge waiting to commit is charged, against what it holds,
       # and what a flush reckons it holds, up to one at the backlog (M9-R1).
       - name: Merge reckoning and tokenizing, optimised
