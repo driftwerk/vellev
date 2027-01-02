@@ -63,6 +63,8 @@ TAKEN_OUT = [
      "(self.catalog.next_id() + if self.ids_from > 0 { 1 << 20 } else { 0 })\n"
      "                .max(target.catalog.next_id()),",
      NODE, UNREACHED),
+    ("whole-walk", CARRIED, " && !read_to_the_start", "",
+     NODE, "a_walk_back_to_the_first_commit_counts_as_whole_without_a_checkpoint"),
     ("marker-cleared", LIB,
      "            self.node.0.opened().lost.remove(tenant);\n",
      "            let _ = tenant;\n",
