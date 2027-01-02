@@ -248,9 +248,13 @@ async fn a_repair_stopped_at_the_line_is_made_later_and_its_tenant_keeps_every_r
 
     measure.says(0);
     put.release.notify_one();
-    // The node makes one repair at a time: once another tenant's repair is
-    // made, the stopped one has ended, and a repair that was stopped
-    // committed nothing.
+    // The node makes one repair at a time, in the process, and the other
+    // tenant's waits its turn: once it is made, the stopped one has ended,
+    // and a repair that was stopped committed nothing. (Were repairs ever
+    // made side by side, this would no longer show that. Nor would it where
+    // the file came by a merge, of which there is none here, or by the
+    // other tenant's own timed round, which is a minute after it is opened
+    // and later than this test takes.)
     written(&beta, 5_000..5_100).await;
     repaired("the other tenant's repair", || lacking(&beta) == 0).await;
     assert_eq!(lacking(&held), 1, "a repair stopped made its file");
