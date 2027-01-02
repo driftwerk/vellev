@@ -9,12 +9,12 @@
 
 mod line_support;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use line_support::{node_on, until, HeldPuts, Measure, OVER};
+use line_support::{node_on, until, HeldPuts, IndexHold, Measure, OVER};
 use vellev_core::{
     Bm25, Collection, CollectionName, Distance, Embedding, EmbeddingProvider, NodeId, ObjectId,
     TenantId,
@@ -177,14 +177,14 @@ fn rows(held: &Tenant) -> usize {
 /// Hold the next index file `acme` has put: a repair that has built one and
 /// comes to put it is planned, and a line can stop it and a drop end it.
 /// Returns what counts the put when it is held and lets it go on.
-fn uploading(cluster: &Cluster) -> (Arc<AtomicU64>, Arc<tokio::sync::Notify>) {
+fn uploading(cluster: &Cluster) -> IndexHold {
     cluster.store.hold_index("acme")
 }
 
 /// Wait for the put `held` waits on to have come.
-async fn put_reached(held: &(Arc<AtomicU64>, Arc<tokio::sync::Notify>)) {
+async fn put_reached(held: &IndexHold) {
     until(60, "a repair never came to put its index file", || {
-        held.0.load(Ordering::SeqCst) == 1
+        held.reached.load(Ordering::SeqCst) == 1
     })
     .await;
 }
@@ -226,7 +226,7 @@ async fn a_repair_stopped_at_the_line_is_made_later_and_its_tenant_keeps_every_r
     assert_eq!(node.let_go().for_hard_line, 0);
 
     measure.says(0);
-    put.1.notify_one();
+    put.release.notify_one();
     repaired("the stopped repair to end", || {
         held.writer().index_repairs_given_up() >= 1
     })
@@ -271,7 +271,7 @@ async fn a_repair_stopped_at_the_line_lets_go_a_tenant_that_is_given_its_file_wh
     );
 
     measure.says(0);
-    put.1.notify_one();
+    put.release.notify_one();
     // Its lease is given back on a task of its own: opened again once it is.
     let again = line_support::within(30, "the tenant to open again", async {
         loop {
@@ -308,7 +308,7 @@ async fn a_tenant_dropped_while_its_repair_builds_commits_nothing_and_gives_the_
     let before = cluster.files("acme").await;
 
     assert!(node.drop_tenant(&tenant("acme")).await.unwrap());
-    put.1.notify_one();
+    put.release.notify_one();
     // The node repairs one at a time: once another tenant's repair is made,
     // the dropped tenant's has ended.
     written(&beta, 5_000..5_100).await;
