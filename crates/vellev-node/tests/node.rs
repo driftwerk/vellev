@@ -82,6 +82,9 @@ struct Store {
     /// Set for every read to fail as one does whose work off the async
     /// threads panicked.
     reads_panicked: AtomicBool,
+    /// Set for every read of a log file to panic, as a replay does that
+    /// cannot get through one.
+    logs_panic: AtomicBool,
     /// Set for the next read to fail, and no other.
     failing_once: AtomicBool,
     /// How long each read takes, when reads are to be slow.
@@ -253,6 +256,10 @@ impl Blobs for Store {
             tokio::time::sleep(delay).await;
         }
         panics_for(&self.panicking_reads, key);
+        assert!(
+            !(key.ends_with(".log") && self.logs_panic.load(Ordering::SeqCst)),
+            "{key} panics, as a test asks"
+        );
         let under = *self.slow_under.lock().unwrap();
         if let Some((prefix, delay)) = under {
             if key.starts_with(prefix) {
@@ -349,6 +356,7 @@ impl Cluster {
                 panicking_flushes: std::sync::Mutex::default(),
                 panicking_reads: std::sync::Mutex::default(),
                 reads_panicked: AtomicBool::new(false),
+                logs_panic: AtomicBool::new(false),
                 segments_written: AtomicUsize::new(0),
                 logs_written: AtomicUsize::new(0),
                 failing_once_landed: AtomicBool::new(false),
@@ -6201,6 +6209,98 @@ async fn a_restore_from_shipped_of_what_was_not_shipped_is_refused_and_changes_n
     }
     let opened = node.tenant(&acme).await.unwrap();
     assert!(opened.read(|state| state.get(&notes(), id(2)).is_some()));
+}
+
+/// The position "acme" is committed to.
+async fn committed_at(cluster: &Cluster) -> LogPosition {
+    let committed = cluster.coordinator.committed(&key("acme")).await;
+    committed.unwrap().unwrap().log_position
+}
+
+/// Restore `name` from elsewhere without opening it, as `by` says, to the
+/// backup `kept` or to what was shipped up to `at`, accepting `accepting`
+/// set aside: what was.
+async fn restored_without_opening(
+    node: &Node,
+    name: &TenantId,
+    by: RestoreBy,
+    kept: &Backup,
+    at: LogPosition,
+    request: RequestId,
+    accepting: Option<(LogPosition, LogPosition)>,
+) -> Result<Option<(LogPosition, LogPosition)>, NodeError> {
+    match by {
+        RestoreBy::Point => unreachable!("restored from elsewhere only"),
+        RestoreBy::Backup => node
+            .restore_backup_without_opening(name, kept.id, request, accepting)
+            .await
+            .map(|(_, set_aside)| set_aside),
+        RestoreBy::Shipped => node
+            .restore_shipped_without_opening(name, ShippedPoint::Position(at), request, accepting)
+            .await
+            .map(|restored| restored.set_aside),
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_whose_replay_panics_is_restored_from_elsewhere_once_what_is_set_aside_is_named() {
+    for by in [RestoreBy::Backup, RestoreBy::Shipped] {
+        let (cluster, first, backup) = shipping_cluster();
+        let acme = tenant("acme");
+        created_with_notes(&first, &acme).await;
+        written(&first, &acme, vec![note(1, "fox", None)])
+            .await
+            .unwrap();
+        let kept = first.back_up(&acme).await.unwrap();
+        shipped_through(&cluster, &first, &backup, &acme).await;
+        let at = committed_at(&cluster).await;
+        for n in [2, 3] {
+            written(&first, &acme, vec![note(n, "hen", None)])
+                .await
+                .unwrap();
+        }
+        timely("the first node's shutdown", first.shutdown()).await;
+        let aside = (LogPosition(at.0 + 1), committed_at(&cluster).await);
+        cluster.store.logs_panic.store(true, Ordering::SeqCst);
+        let node = cluster.node_from(Settings {
+            backups: Some(backup),
+            backups_scheduled: false,
+            ..cluster.settings()
+        });
+        let opened = {
+            let (node, acme) = (node.clone(), acme.clone());
+            tokio::spawn(async move { node.tenant(&acme).await.map(drop) }).await
+        };
+        assert!(!matches!(opened, Ok(Ok(()))), "{by:?}: it opens");
+
+        let request = RequestId::generate();
+        let short = (aside.0, LogPosition(aside.1 .0 - 1));
+        for accepting in [None, Some(short)] {
+            let refused =
+                restored_without_opening(&node, &acme, by, &kept, at, request, accepting).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(NodeError::SetAsideUnnamed { first, last, .. }) if (first, last) == aside
+                ),
+                "{by:?}, accepting {accepting:?}: {refused:?}"
+            );
+        }
+        assert_eq!(
+            committed_at(&cluster).await,
+            aside.1,
+            "{by:?}: refused, yet committed"
+        );
+
+        let set_aside =
+            restored_without_opening(&node, &acme, by, &kept, at, request, Some(aside)).await;
+
+        assert_eq!(set_aside.unwrap(), Some(aside), "{by:?}");
+        // The logs still panic: what was restored replays none of them.
+        let opened = timely("the open after", node.tenant(&acme)).await.unwrap();
+        assert!(opened.read(|state| state.get(&notes(), id(1)).is_some()));
+        assert!(opened.read(|state| state.get(&notes(), id(2)).is_none()));
+    }
 }
 
 #[tokio::test]
