@@ -537,6 +537,10 @@ struct Flaky {
     slow_index_gets: AtomicBool,
     getting: AtomicUsize,
     most_getting: AtomicUsize,
+    /// The put, counted from the last time `puts_seen` was set to nothing,
+    /// that is never answered (0 for none): `hung` is told of it.
+    stall_nth: AtomicUsize,
+    puts_seen: AtomicUsize,
 }
 
 impl Flaky {
@@ -557,6 +561,8 @@ impl Flaky {
             slow_index_gets: AtomicBool::new(false),
             getting: AtomicUsize::new(0),
             most_getting: AtomicUsize::new(0),
+            stall_nth: AtomicUsize::new(0),
+            puts_seen: AtomicUsize::new(0),
         })
     }
 
@@ -578,6 +584,11 @@ impl Flaky {
 #[async_trait]
 impl Blobs for Flaky {
     async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        let nth = self.stall_nth.load(Ordering::SeqCst);
+        if nth != 0 && self.puts_seen.fetch_add(1, Ordering::SeqCst) + 1 == nth {
+            self.hung.notify_one();
+            std::future::pending::<()>().await;
+        }
         if key.ends_with(".index") {
             self.index_puts.fetch_add(1, Ordering::SeqCst);
             *self.last_index.lock().unwrap() = key.to_string();
@@ -942,6 +953,60 @@ async fn a_failed_index_upload_or_build_leaves_the_tenant_whole_and_backs_off() 
     assert!(writer.rows_pass().await.unwrap().is_some());
     assert_eq!(writer.index_repair_waits(), None);
     assert!(largest(&lost).await.index.is_some());
+}
+
+/// A repair whose task is aborted at any one of its puts, the index file's
+/// or its commit's, leaves the segment with an index file that is named by
+/// what is committed and is there, or with none named. Each put in turn is
+/// the one never answered, and never lands, until the repair ends with none
+/// left to stop at. A put that lands and is then aborted before it is
+/// answered is the case of the late puts above.
+#[tokio::test]
+async fn a_repair_aborted_at_any_put_leaves_its_index_named_and_there_or_not_named() {
+    let mut completed = false;
+    for nth in 1..=8 {
+        let store = Flaky::new();
+        let (lost, writer) = restored_without_index(store.clone(), false, clustered).await;
+        let damaged = largest(&lost).await.index;
+        let writer = Arc::new(writer);
+        store.puts_seen.store(0, Ordering::SeqCst);
+        store.stall_nth.store(nth, Ordering::SeqCst);
+        let repairing = writer.clone();
+        let mut repair = tokio::spawn(async move { repairing.rows_pass().await });
+        let stalled = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::select! {
+                () = store.hung.notified() => true,
+                done = &mut repair => {
+                    done.unwrap().unwrap();
+                    false
+                }
+            }
+        })
+        .await
+        .expect("the repair neither stalled nor ended");
+        if stalled {
+            repair.abort();
+            assert!(repair.await.unwrap_err().is_cancelled());
+        }
+        drop(writer);
+        let named = largest(&lost).await.index;
+        if let Some(name) = &named {
+            store
+                .inner
+                .get(name)
+                .await
+                .unwrap_or_else(|error| panic!("put {nth}: {name} is named, not there: {error}"));
+        }
+        if !stalled {
+            assert!(
+                named.is_some() && named != damaged,
+                "a repair that ended did not name a new index file"
+            );
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed, "a repair of more than eight puts");
 }
 
 #[tokio::test]
