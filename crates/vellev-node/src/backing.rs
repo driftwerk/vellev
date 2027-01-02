@@ -1503,6 +1503,17 @@ impl Blobs for Within {
     async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
         self.bounded(key, self.inner.delete(key)).await
     }
+    /// A batch is one request, and bounded as one.
+    async fn delete_many(
+        &self,
+        keys: &[String],
+        tenant: &TenantId,
+        held: &dyn Held,
+    ) -> vellev_storage::Result<()> {
+        let named = keys.first().map_or("", String::as_str);
+        self.bounded(named, self.inner.delete_many(keys, tenant, held))
+            .await
+    }
     /// As the store gives the file, each part given up once it has taken
     /// `part` to come, after which no more of it is asked for.
     fn parts<'a>(&'a self, key: &'a str) -> BoxStream<'a, vellev_storage::Result<Bytes>> {
@@ -1587,6 +1598,15 @@ impl Blobs for Deleting {
     async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
         self.sent.store(true, Ordering::SeqCst);
         self.inner.delete(key).await
+    }
+    async fn delete_many(
+        &self,
+        keys: &[String],
+        tenant: &TenantId,
+        held: &dyn Held,
+    ) -> vellev_storage::Result<()> {
+        self.sent.store(true, Ordering::SeqCst);
+        self.inner.delete_many(keys, tenant, held).await
     }
 }
 
@@ -2383,6 +2403,92 @@ mod tests {
             let keys: Vec<_> = listed.into_iter().map(|file| file.key).collect();
             assert_eq!(keys, ["t/links/2"], "{name}");
         }
+    }
+
+    /// A store that counts its batches, and answers none of them when told to.
+    #[derive(Debug, Default)]
+    struct Batched {
+        batches: Mutex<Vec<usize>>,
+        alone: AtomicU64,
+        hangs: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Blobs for Batched {
+        async fn put(&self, key: &str, _bytes: Bytes) -> vellev_storage::Result<()> {
+            Err(whole(key))
+        }
+        async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+            Err(whole(key))
+        }
+        async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+            Err(whole(prefix))
+        }
+        async fn delete(&self, _key: &str) -> vellev_storage::Result<()> {
+            self.alone.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn delete_many(
+            &self,
+            keys: &[String],
+            _tenant: &TenantId,
+            _held: &dyn Held,
+        ) -> vellev_storage::Result<()> {
+            self.batches.lock().unwrap().push(keys.len());
+            if self.hangs {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    }
+
+    /// A right that is never lost.
+    struct Kept;
+
+    #[async_trait::async_trait]
+    impl Held for Kept {
+        async fn held(&self) -> vellev_storage::Result<bool> {
+            Ok(true)
+        }
+        async fn confirmed(&self) -> vellev_storage::Result<bool> {
+            Ok(true)
+        }
+        fn still(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_stays_one_through_the_stores_over_a_store() {
+        let inner = Arc::new(Batched::default());
+        let within = Within::new(inner.clone(), WITHIN);
+        let sent = Arc::new(AtomicBool::new(false));
+        let deleting = Deleting {
+            inner: inner.clone(),
+            sent: sent.clone(),
+        };
+        let tenant = TenantId::new("a").unwrap();
+        let keys = ["a".to_string(), "b".to_string()];
+        within.delete_many(&keys, &tenant, &Kept).await.unwrap();
+        assert!(!sent.load(Ordering::SeqCst));
+        deleting.delete_many(&keys, &tenant, &Kept).await.unwrap();
+        assert!(sent.load(Ordering::SeqCst), "noted as sent");
+        assert_eq!(*inner.batches.lock().unwrap(), [2, 2]);
+        assert_eq!(inner.alone.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_through_a_bounded_store_is_given_up_within_the_bound() {
+        let inner = Arc::new(Batched {
+            hangs: true,
+            ..Batched::default()
+        });
+        let within = Within::new(inner, WITHIN);
+        let tenant = TenantId::new("a").unwrap();
+        let keys = ["file".to_string(), "other".to_string()];
+        let started = Instant::now();
+        unanswered_within(within.delete_many(&keys, &tenant, &Kept).await);
+        assert_eq!(started.elapsed(), WITHIN);
     }
 
     #[tokio::test]

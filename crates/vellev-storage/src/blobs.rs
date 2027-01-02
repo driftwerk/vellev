@@ -24,17 +24,21 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::stream::StreamExt as _;
+use futures::FutureExt as _;
 use object_store::{
     GetOptions, GetRange, GetResultPayload, MultipartUpload, ObjectStore, PutMode, PutOptions,
     PutPayload,
 };
+use vellev_core::TenantId;
 
+use crate::backups::{still, Held};
 use crate::budget::{Budget, CacheMax, CacheStats, EVICTING_MARK, EVICT_LOCK};
 use crate::cache_counts::CacheCounts;
 use crate::coordinator::{Generation, LogPosition, PartitionKey};
@@ -42,7 +46,33 @@ use crate::failures::{store_fault, Failures, StoreFault, StoreOp};
 use crate::format::verify;
 use crate::spill::{left_behind, SpillsCounted, SPILL_EXTENSION};
 pub use crate::spill::{Spill, SpillFigures, Spills, SpillsTold};
+use crate::store_http::under_right;
 use crate::{Result, StorageError};
+
+/// Delete `key` if `held` still is, asked as this delete starts.
+async fn delete_held<B: Blobs + ?Sized>(
+    store: &B,
+    tenant: &TenantId,
+    key: &str,
+    held: &dyn Held,
+) -> Result<()> {
+    still(held, tenant)?;
+    store.delete(key).await
+}
+
+/// One [`Blobs::delete`] a key of `keys`, together, each through
+/// [`delete_held`]. Run under [`under_right`], so that a request which then
+/// waits for a permit asks again once it has it.
+pub(crate) async fn each_deleted<B: Blobs + ?Sized>(
+    store: &B,
+    tenant: &TenantId,
+    keys: &[String],
+    held: &dyn Held,
+) -> Result<()> {
+    let deletes = keys.iter().map(|key| delete_held(store, tenant, key, held));
+    futures::future::try_join_all(deletes).await?;
+    Ok(())
+}
 
 /// Every call must end: whatever a store waits on, another machine or a
 /// local disk, it gives up after a while of its own, as [`ObjectBlobs`] and
@@ -139,6 +169,17 @@ pub trait Blobs: fmt::Debug + Send + Sync {
     }
     /// Remove a file; one that is not there is no error.
     async fn delete(&self, key: &str) -> Result<()>;
+    /// Remove `keys`, all of `tenant`, as one call, under `held`: by default
+    /// one [`Self::delete`] a key, together, each started only while `held`
+    /// still is. On a store built on [`crate::store_http::StoreConnector`]
+    /// each request, and each try of one, also asks once it has its permit
+    /// and its connection, and none is sent on a no; on any other store the
+    /// check as the delete starts is the last. A store over another that
+    /// bounds or notes a delete forwards this.
+    async fn delete_many(&self, keys: &[String], tenant: &TenantId, held: &dyn Held) -> Result<()> {
+        let deletes = each_deleted(self, tenant, keys, held);
+        under_right(tenant, held, Arc::default(), deletes).await
+    }
     /// How long after a put or delete has failed, or been given up, a
     /// request it sent may still land: the longest the store waits on any
     /// one. By default none, for a store whose calls land as they answer. A
@@ -1226,6 +1267,9 @@ pub struct ObjectBlobs {
     root: Option<PathBuf>,
     transfers: Transfers,
     aborts: Aborts,
+    /// Set for a store that deletes a batch in one request; cleared, for as
+    /// long as the process runs, once it answers that it cannot.
+    bulk: Option<Arc<AtomicBool>>,
 }
 
 impl ObjectBlobs {
@@ -1235,7 +1279,69 @@ impl ObjectBlobs {
             root: None,
             transfers: Transfers::default(),
             aborts: Aborts::process(),
+            bulk: None,
         }
+    }
+
+    /// Delete a batch in one `DeleteObjects` request, and ask what it is
+    /// asked to before each delete is sent. For a store built on
+    /// [`crate::store_http::StoreConnector`], which reads what goes with the
+    /// call.
+    pub fn deleting_in_bulk(self) -> Self {
+        Self {
+            bulk: Some(Arc::new(AtomicBool::new(true))),
+            ..self
+        }
+    }
+
+    /// As [`Self::deleting_in_bulk`] with bulk delete off: one request a
+    /// key, and what is asked to be asked still asked before each, which a
+    /// capped client needs whether or not it deletes in bulk.
+    pub fn deleting_singly(self) -> Self {
+        Self {
+            bulk: Some(Arc::new(AtomicBool::new(false))),
+            ..self
+        }
+    }
+
+    /// One request for all of `keys`. Any key refused fails the call.
+    async fn delete_in_one(&self, keys: &[String]) -> Result<()> {
+        let paths: Vec<_> = keys
+            .iter()
+            .map(|key| Ok(ObjectPath::from(key.as_str())))
+            .collect();
+        let named = &keys[0];
+        let within = self.transfers.request_within;
+        let answered = async {
+            let replies = self
+                .store
+                .delete_stream(futures::stream::iter(paths).boxed())
+                .collect::<Vec<_>>();
+            // The library panics on a reply naming a key it was not asked
+            // for: the batch's failure, not the task's end.
+            let replies = std::panic::AssertUnwindSafe(replies).catch_unwind().await;
+            let mut replies = replies.map_err(|_| object_store::Error::Generic {
+                store: "S3",
+                source: "the reply to a bulk delete could not be read".into(),
+            })?;
+            let mut refused: Vec<_> = replies
+                .drain(..)
+                .filter_map(|reply| match reply {
+                    Ok(_) | Err(object_store::Error::NotFound { .. }) => None,
+                    Err(error) => Some(error),
+                })
+                .collect();
+            for error in &refused {
+                tracing::warn!(
+                    refused = refused.len(),
+                    of = keys.len(),
+                    %error,
+                    "a bulk delete was refused for a key"
+                );
+            }
+            refused.pop().map_or(Ok(()), Err)
+        };
+        bounded(StoreOp::Delete, named, within, answered).await
     }
 
     /// A store that is the local directory `root`, which writes a file
@@ -1970,6 +2076,30 @@ impl Blobs for ObjectBlobs {
             Ok(()) | Err(StorageError::Missing { .. }) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    async fn delete_many(&self, keys: &[String], tenant: &TenantId, held: &dyn Held) -> Result<()> {
+        let status = Arc::new(AtomicU16::new(0));
+        let bulk = self.bulk.as_ref();
+        let bulk = bulk.filter(|bulk| keys.len() > 1 && bulk.load(Ordering::SeqCst));
+        let sent = under_right(tenant, held, status.clone(), async {
+            if bulk.is_none() {
+                return each_deleted(self, tenant, keys, held).await;
+            }
+            // One request for all of them, asked about here and again once
+            // it has its permit: a right lost after it has gone covers
+            // every key in it ([`under_right`]).
+            still(held, tenant)?;
+            self.delete_in_one(keys).await
+        });
+        let sent = sent.await;
+        if sent.is_err()
+            && matches!(status.load(Ordering::SeqCst), 501 | 405)
+            && bulk.is_some_and(|bulk| bulk.swap(false, Ordering::SeqCst))
+        {
+            tracing::warn!("the store cannot delete in bulk: deleting one file at a time from now");
+        }
+        sent
     }
 
     fn keeps_local(&self) -> bool {

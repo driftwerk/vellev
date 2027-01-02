@@ -66,7 +66,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 use vellev_core::{CollectionName, Partition as PartitionNumber, TenantId};
 
-use crate::blobs::{is_plain, Blobs, Layout, Listed, Local, Transfers};
+use crate::blobs::{each_deleted, is_plain, Blobs, Layout, Listed, Local, Transfers};
 use crate::coordinator::{
     Clock, ClusterId, Coordinator, Identity, Incarnation, Lineage, LogPosition, PartitionKey,
     SystemClock, TenantKey,
@@ -75,6 +75,7 @@ use crate::format::{CollectionId, Framed};
 use crate::lean::{self, Lean};
 use crate::partition::Partition;
 use crate::piecewise::Attempt;
+use crate::store_http::under_right;
 use crate::summaries::{HeldBack, Memory, Names, Summaries, Summary, Tag};
 use crate::{Result, StorageError};
 
@@ -118,10 +119,16 @@ pub trait Held: Send + Sync {
     /// by the clock, so that one that ran out while its holder stalled is
     /// not taken for held.
     fn still(&self) -> bool;
+    /// Whether [`Self::held`] is to be asked again right before each delete
+    /// is sent, however long it waited: for a right that [`Self::still`]
+    /// cannot tell the loss of.
+    fn asked_at_send(&self) -> bool {
+        false
+    }
 }
 
 /// `Unheld` for `tenant` unless `held` still is.
-fn still(held: &dyn Held, tenant: &TenantId) -> Result<()> {
+pub(crate) fn still(held: &dyn Held, tenant: &TenantId) -> Result<()> {
     if held.still() {
         return Ok(());
     }
@@ -1218,7 +1225,7 @@ impl Backups {
             tracing::warn!(tenant = %home.tenant, "the backup records changed while they were pruned; nothing is pruned this pass");
             return Ok(0);
         }
-        self.delete(&home.tenant, &forgotten, held).await?;
+        self.forget_each(&home.tenant, &forgotten, held).await?;
         for key in &forgotten {
             memory.records.remove(key);
         }
@@ -1280,9 +1287,24 @@ impl Backups {
         Ok(gone.filter_map(|(key, gone)| gone.then_some(key)).collect())
     }
 
-    /// Delete `keys` of `tenant`'s backups, [`DELETED_AT_ONCE`] at a time
-    /// and together, each batch once `held` is renewed, and each key while
-    /// it still is.
+    /// Delete the records a prune forgets: one request a key, never a bulk
+    /// delete, whose reply may leave out a key it did not delete, and the
+    /// files those records list are deleted next (DW-1113). A batch of
+    /// [`DELETED_AT_ONCE`] once `held` is renewed, each key while it still
+    /// is.
+    async fn forget_each(&self, tenant: &TenantId, keys: &[String], held: &dyn Held) -> Result<()> {
+        for batch in keys.chunks(DELETED_AT_ONCE) {
+            if !held.held().await? {
+                return Err(StorageError::Unheld(tenant.clone()));
+            }
+            let deletes = each_deleted(self.store.as_ref(), tenant, batch, held);
+            under_right(tenant, held, Arc::default(), deletes).await?;
+        }
+        Ok(())
+    }
+
+    /// Delete `keys` of `tenant`'s backups, [`DELETED_AT_ONCE`] at a time,
+    /// each batch as one call, once `held` is renewed and while it still is.
     async fn delete(&self, tenant: &TenantId, keys: &[String], held: &dyn Held) -> Result<()> {
         delete(self.store.as_ref(), tenant, keys, held).await
     }
@@ -1583,8 +1605,7 @@ pub(crate) fn local_parts<'a>(local: Local, key: &'a str) -> BoxStream<'a, Resul
 }
 
 /// Delete `keys` of `tenant` from `store`, [`DELETED_AT_ONCE`] at a time and
-/// together, each batch once `held` is renewed, and each key while it still
-/// is.
+/// as one call, each batch once `held` is renewed and while it still is.
 pub async fn delete(
     store: &dyn Blobs,
     tenant: &TenantId,
@@ -1595,16 +1616,10 @@ pub async fn delete(
         if !held.held().await? {
             return Err(StorageError::Unheld(tenant.clone()));
         }
-        let deletes = batch.iter().map(|key| deleted(store, tenant, key, held));
-        futures::future::try_join_all(deletes).await?;
+        still(held, tenant)?;
+        store.delete_many(batch, tenant, held).await?;
     }
     Ok(())
-}
-
-/// Delete `key` of `tenant` from `store`, if `held` still is.
-async fn deleted(store: &dyn Blobs, tenant: &TenantId, key: &str, held: &dyn Held) -> Result<()> {
-    still(held, tenant)?;
-    store.delete(key).await
 }
 
 /// One step of how backups are thinned as they age (DW-667): backups
