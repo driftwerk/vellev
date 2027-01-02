@@ -2878,9 +2878,18 @@ async fn a_repair_stopped_again_and_again_waits_longer_each_time() {
         let most = Duration::from_secs(most);
         wait <= most && wait > most - Duration::from_secs(10)
     };
-    assert!(within(waits[0], 60), "{waits:?}");
-    assert!(within(waits[1], 120), "{waits:?}");
-    assert!(within(waits[2], 240), "{waits:?}");
+    assert!(
+        within(waits[0], 60),
+        "the first stop waits a minute: {waits:?}"
+    );
+    assert!(
+        within(waits[1], 120),
+        "the second stop waits twice as long: {waits:?}"
+    );
+    assert!(
+        within(waits[2], 240),
+        "the third stop waits twice as long again: {waits:?}"
+    );
     // No failure was counted: the stops are counted apart.
     assert_eq!(missing(&writer), 1);
 }
@@ -2930,9 +2939,11 @@ async fn a_segment_set_aside_for_a_newer_file_is_looked_at_again_once_its_entry_
     assert_eq!(missing(&writer), 0);
 }
 
-/// The index file a repair has uploaded and not yet committed is not named
-/// by any manifest, so a clean with no grace would delete it but for the
-/// repair's keeping it.
+/// The index file a repair has uploaded and not yet committed is named by no
+/// manifest, and is of a position below a checkpoint made meanwhile, so a
+/// clean with no grace would delete it but for the repair's keeping it. (Were
+/// no checkpoint made, its position would not be below the one cleaned to, and
+/// the clean would leave it whether or not it was kept.)
 #[tokio::test]
 async fn a_clean_leaves_the_index_file_a_repair_has_uploaded_and_not_yet_committed() {
     let store = Flaky::new();
@@ -2954,6 +2965,10 @@ async fn a_clean_leaves_the_index_file_a_repair_has_uploaded_and_not_yet_committ
     assert_eq!(uploaded.len(), 1, "{uploaded:?}");
     let uploaded = &uploaded[0];
 
+    // A checkpoint past the file's position, made while the repair waits.
+    writer.commit(vec![upsert("notes", 2, 2)]).await.unwrap();
+    let flushed = tokio::time::timeout(Duration::from_secs(60), writer.flush()).await;
+    flushed.expect("a flush waits on the repair").unwrap();
     writer.clean(Duration::ZERO).await.unwrap();
     assert!(
         index_files().await.contains(uploaded),
