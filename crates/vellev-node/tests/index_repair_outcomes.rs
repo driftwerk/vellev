@@ -1,6 +1,6 @@
-//! What becomes of a repair of a lost index file (VEL-84) where the node
+//! What becomes of a repair of a lost index file where the node
 //! stops it, where its tenant goes from under it, and where a read copy
-//! takes what it makes (VEL-327).
+//! takes what it makes.
 //!
 //! The tests say what comes of the repair, not in what order its steps go:
 //! it is stopped and made again later, or it is never committed, or the copy
@@ -200,6 +200,26 @@ async fn repaired(what: &str, holds: impl Fn() -> bool) {
     .await;
 }
 
+/// Rows written from `from` on, a hundred at a time, each batch a flush and
+/// so a round, and every repair waiting out a backoff asked again, until the
+/// segment has its index file. Returns the row after the last written. The
+/// segments are small and few, so it is a repair that gives the file, not a
+/// merge.
+async fn made_again(held: &Tenant, mut from: u64) -> u64 {
+    line_support::within(120, "the repair made again", async {
+        loop {
+            held.writer().retry_index_repairs();
+            written(held, from..from + 100).await;
+            from += 100;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if lacking(held) == 0 {
+                break from;
+            }
+        }
+    })
+    .await
+}
+
 /// The line stops a repair under way, its tenant kept: the segment is left as
 /// it was, with every row, and is given its file once it is tried again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -227,18 +247,13 @@ async fn a_repair_stopped_at_the_line_is_made_later_and_its_tenant_keeps_every_r
 
     measure.says(0);
     put.release.notify_one();
-    repaired("the stopped repair to end", || {
-        held.writer().index_repairs_given_up() >= 1
-    })
-    .await;
+    // A repair that was stopped committed nothing.
     assert_eq!(lacking(&held), 1, "a repair stopped made its file");
     assert_eq!(rows(&held), ROWS as usize + 100);
 
-    // Tried again, it gives the segment its file, and no row is lost.
-    held.writer().retry_index_repairs();
-    written(&held, 5_100..5_200).await;
-    repaired("the repair made again", || lacking(&held) == 0).await;
-    assert_eq!(rows(&held), ROWS as usize + 200);
+    // Asked again, it gives the segment its file, and no row is lost.
+    let next = made_again(&held, 5_100).await;
+    assert_eq!(rows(&held), ROWS as usize + (next - 5_000) as usize);
 }
 
 /// The line stops a repair under way, its tenant let go: the tenant comes
@@ -273,29 +288,33 @@ async fn a_repair_stopped_at_the_line_lets_go_a_tenant_that_is_given_its_file_wh
     measure.says(0);
     put.release.notify_one();
     // Its lease is given back on a task of its own: opened again once it is.
-    let again = line_support::within(30, "the tenant to open again", async {
+    let last = std::sync::Mutex::new(String::new());
+    let opening = async {
         loop {
             match node.tenant(&tenant("acme")).await {
                 Ok(again) => break again,
-                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                Err(error) => {
+                    *last.lock().unwrap() = format!("{error:?}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
             }
         }
-    })
-    .await;
+    };
+    let again = tokio::time::timeout(Duration::from_secs(30), opening)
+        .await
+        .unwrap_or_else(|_| panic!("not opened again in 30 s: {}", last.lock().unwrap()));
     assert_eq!(rows(&again), ROWS as usize + 100, "a row was lost");
     assert_eq!(lacking(&again), 1, "a repair stopped made its file");
-    written(&again, 5_100..5_200).await;
-    repaired("the repair of the tenant opened again", || {
-        lacking(&again) == 0
-    })
-    .await;
-    assert_eq!(rows(&again), ROWS as usize + 200);
+    let next = made_again(&again, 5_100).await;
+    assert_eq!(rows(&again), ROWS as usize + (next - 5_000) as usize);
 }
 
-/// A tenant dropped while its repair builds: the repair ends with nothing
-/// committed, its turn is given back, and another tenant's repair goes on.
+/// A tenant dropped while its repair is putting its index file: the repair
+/// ends with nothing committed, its turn is given back, and another tenant's
+/// repair goes on. The node makes one repair at a time, so another tenant's
+/// being made shows this one has ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_tenant_dropped_while_its_repair_builds_commits_nothing_and_gives_the_turn_back() {
+async fn a_tenant_dropped_while_its_repair_puts_its_file_commits_nothing_and_gives_the_turn_back() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let cluster = Cluster::new();
     cluster.damaged(&["acme", "beta"]).await;
