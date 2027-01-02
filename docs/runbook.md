@@ -289,10 +289,11 @@ day after it was taken:
 - **Asked again after the first finished:** the same backup is answered
   (`201`, same id and position); nothing is copied or pruned, and the
   schedule's last backup time does not move.
-- **Asked again while the first is being made, or the tenant's backups are
-  pruned, or a scheduled pass has the claim:** `503`, code `unavailable`,
-  `Retry-After: 5`, saying to ask again under the same request. It is not a
-  `409`: a client takes a conflict as final and would ask under another name,
+- **Asked again while the first is still being made** (or its tenant's
+  backups are being pruned, or a scheduled pass has the claim, and no backup
+  carries the name yet): `503`, code `unavailable`, `Retry-After: 5`, saying
+  to ask again under the same request. A name whose backup is complete is
+  answered `201` even while another holds the claim. It is not a `409`: a client takes a conflict as final and would ask under another name,
   making a second backup. It counts in no backup metric (a claim not taken
   is not a failure), but it is a `5xx` of the route.
 - **The same name with other settings** (another `collections` choice):
@@ -315,7 +316,15 @@ the first, up to an hour, and a try sent again after its answer was lost
 returns the backup the first made. A caller that wants a backup to go on
 being asked for across calls, or a restart of its process, keeps a name of its
 own and uses `back_up_as` or `back_up_choosing_as`. One that wants the old
-answer sends the request itself with no name.
+answer sends the request itself with no name. `vellev backup take` prints
+nothing while it waits, and gives up after an hour or so with the last
+refusal; only a refusal that names the request's own name is waited out that
+way, so a node that is unavailable for another reason ends the command as
+it did, after a few tries.
+
+Looking for a name lists the tenant's backup records and reads those of the
+last day, each time it is asked, before the claim and again under it: a
+client waiting out a backup adds one such look every five seconds.
 
 During a rolling deploy a repeat that reaches a node of the release before
 makes another backup, as it did: that node ignores the name. Ask for no

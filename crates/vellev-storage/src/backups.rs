@@ -90,11 +90,11 @@ const AT_ONCE: usize = 8;
 pub const COPIES_AT_ONCE: usize = 4;
 /// How much of a file's copy on local disk is read at a time.
 const LOCAL_PIECE: usize = 4 * 1024 * 1024;
-/// How long a pending record is kept: longer than any backup takes.
 /// How long a backup answers a request asked for again under the name that
 /// made it, counted from when the backup was taken. As long as a restore's
 /// answer is kept.
 pub const REQUESTS_KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a pending record is kept: longer than any backup takes.
 const PENDING_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 const COMPLETE: &str = ".backup.json";
 const PENDING: &str = ".pending.json";
@@ -876,13 +876,19 @@ impl Backups {
     /// The complete backup this cluster took of `owner`'s tenant under the
     /// request name `id` within [`REQUESTS_KEPT_FOR`], if there is one: the
     /// oldest if two carry it. A backup another cluster of the lineage took
-    /// is not an answer to a request made of this one. Reads every record,
-    /// as [`Self::list`] does, and is not remembered.
+    /// is not an answer to a request made of this one. Lists the tenant's
+    /// records and reads those of the last day, and remembers nothing.
     pub async fn requested(&self, owner: &Owner, id: RequestId) -> Result<Option<Backup>> {
         let kept =
             chrono::Duration::from_std(REQUESTS_KEPT_FOR).unwrap_or(chrono::Duration::days(1));
         let since = self.clock.now().checked_sub_signed(kept);
-        Ok(self.list(owner).await?.into_iter().find(|backup| {
+        // Only the records of the last day are read: a record's key starts
+        // with when its backup was taken, and a tenant keeps weeks of them.
+        let under = of_lineage(&owner.tenant, owner.lineage);
+        let (found, _) = self
+            .complete_found_since(&under, &owner.tenant, since)
+            .await?;
+        Ok(found.into_iter().map(|(_, backup)| backup).find(|backup| {
             backup.cluster == owner.cluster
                 && backup.request.as_ref().is_some_and(|named| named.id == id)
                 && since.is_none_or(|since| backup.taken_at >= since)
@@ -925,10 +931,23 @@ impl Backups {
         prefix: &str,
         tenant: &TenantId,
     ) -> Result<(Vec<(String, Backup)>, Vec<String>)> {
+        self.complete_found_since(prefix, tenant, None).await
+    }
+
+    /// As [`Self::complete_found`], reading only the records whose keys say
+    /// they were written at or after `since`, if it is given; one whose key
+    /// says no time is read.
+    async fn complete_found_since(
+        &self,
+        prefix: &str,
+        tenant: &TenantId,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<(Vec<(String, Backup)>, Vec<String>)> {
         let listed = self.store.list(prefix).await?;
         let reads = listed
             .into_iter()
             .filter(|listed| listed.key.ends_with(COMPLETE))
+            .filter(|listed| since.is_none_or(|since| !written_before_at(&listed.key, since)))
             .map(|listed| read(self.store.as_ref(), listed.key));
         let read: Vec<Option<(String, std::result::Result<Backup, Unusable>)>> =
             stream::iter(reads)
@@ -1989,6 +2008,15 @@ fn by_age(
 /// Whether the record under `key` was written longer than `kept` before
 /// `now`, by the time its key starts with. One whose key says no time is
 /// taken for written now.
+fn written_before_at(key: &str, before: DateTime<Utc>) -> bool {
+    key.rsplit('/')
+        .next()
+        .and_then(|name| name.split('-').next())
+        .and_then(|millis| millis.parse::<i64>().ok())
+        .and_then(DateTime::from_timestamp_millis)
+        .is_some_and(|written| written < before)
+}
+
 fn written_before(key: &str, now: DateTime<Utc>, kept: Duration) -> bool {
     let written = key
         .rsplit('/')

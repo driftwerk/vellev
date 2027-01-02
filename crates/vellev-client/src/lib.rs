@@ -326,8 +326,11 @@ pub struct Options {
     /// request's [`Self::attempts`]; other failures keep their tries. The
     /// name makes it safe: a try that finds the backup made is answered
     /// with it, and one that does not makes it, so it is not made twice.
-    /// Once the time is up the request ends with the error of the last
-    /// answer, which says the name, to be asked again under it. A backup
+    /// Only an answer that says the request's own name counts: a node
+    /// that is unavailable for another reason keeps the request to its
+    /// tries. Once the time is up the request ends with the error of the
+    /// last answer, which says the name, for a caller that chose it with
+    /// [`Tenant::back_up_as`] to ask again under. A backup
     /// takes as long as the tenant is large: the default is an hour, and a
     /// backup claim lasts at most a day. Used by [`Tenant::back_up`],
     /// [`Tenant::back_up_choosing`] and the `_as` calls; no other request
@@ -585,10 +588,11 @@ impl Client {
     }
 
     /// How many tries have been turned away for asking too much, or have
-    /// failed while such a turning away was being waited out, of this
-    /// client and every other that shares its connections, as those made
-    /// by [`Self::patient`] do: a long wait that shows no other sign can
-    /// be told of by watching it.
+    /// failed while such a turning away was being waited out, or have been
+    /// answered that a backup is to be asked for again, of this client and
+    /// every other that shares its connections, as those made by
+    /// [`Self::patient`] do: a long wait that shows no other sign can be told
+    /// of by watching it.
     pub fn times_waited(&self) -> u64 {
         self.inner.waited.load(Ordering::Relaxed)
     }
@@ -764,6 +768,9 @@ impl Client {
                 Kind::Write(request) => (None, Some(request)),
             };
             let answer = asking.once(node, &method, path, body, after, request).await;
+            // Whether this try's failure gave its try back already, as a
+            // backup told to ask again does.
+            let mut spared = false;
             let tried = match answer {
                 Ok(answer) if whole(&answer) => {
                     self.learnt().entry(tenant.cloned()).or_default().node = node;
@@ -823,20 +830,24 @@ impl Client {
                         return settled(Err(failure), unsure);
                     };
                     // A named backup told to ask again spends no try while
-                    // it is within its time.
+                    // it is within its time. It is told so by the node saying
+                    // its own name, as no other refusal does: a node that is
+                    // unavailable for some other reason keeps the tries.
                     if let (
-                        Kind::Write(_),
+                        Kind::Write(name),
                         Error::Api {
                             code: Code::Unavailable,
                             wait: Some(_),
+                            message,
                             ..
                         },
                     ) = (kind, &failure)
                     {
-                        if !self.backup_wait.is_zero() {
+                        if !self.backup_wait.is_zero() && message.contains(&name.to_string()) {
                             let since = *told_again.get_or_insert_with(Instant::now);
                             if since.elapsed() < self.backup_wait {
                                 schedule.spare();
+                                spared = true;
                                 self.inner.waited.fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -872,7 +883,7 @@ impl Client {
             // Turned away and still waiting, however else a try fails.
             let waiting =
                 turned_away.is_some_and(|since: Instant| since.elapsed() < self.turned_away_for);
-            if waiting && matches!(tried, Tried::MayPass | Tried::Busy(_)) {
+            if waiting && !spared && matches!(tried, Tried::MayPass | Tried::Busy(_)) {
                 schedule.spare();
                 self.inner.waited.fetch_add(1, Ordering::Relaxed);
             }
@@ -1096,7 +1107,8 @@ impl Tenant {
     /// one that meets the first still being made asks again for up to
     /// [`Options::backup_wait`]. A call of yours that fails, or whose
     /// process ends, and is made again names a backup afresh: to go on
-    /// asking for the one, name it yourself with [`Self::back_up_as`].
+    /// asking for the one, and to ask under the name an error says, name it
+    /// yourself with [`Self::back_up_as`].
     ///
     /// Before this name was sent, a try sent again made another backup, or
     /// was refused as a conflict while the first ran. A node of a release

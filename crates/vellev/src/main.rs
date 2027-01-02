@@ -103,7 +103,8 @@ struct Backup {
 
 #[derive(Subcommand)]
 enum BackupAction {
-    /// Back the tenant up now.
+    /// Back the tenant up now. If another backup of the tenant is under way,
+    /// waits for it, up to an hour, printing nothing.
     Take,
     /// List the tenant's backups.
     List,

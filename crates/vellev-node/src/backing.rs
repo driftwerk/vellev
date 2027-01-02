@@ -1217,12 +1217,10 @@ impl Inner {
         }
     }
 
-    /// Back up the tenant `claim` is on, under it, prune its backups, and
-    /// let the claim go.
     /// The backup this cluster made for the request `named` stands for, if
-    /// it made one within [`vellev_storage::backups::REQUESTS_KEPT_FOR`]; refused, for the same name
-    /// asked for with other settings. None of a tenant that has not been
-    /// written to, or whose backup then says so.
+    /// it made one within [`vellev_storage::backups::REQUESTS_KEPT_FOR`];
+    /// refused, for the same name asked for with other settings. None of a
+    /// tenant that has not been written to.
     async fn made_as(
         &self,
         backups: &Backups,
@@ -1242,6 +1240,8 @@ impl Inner {
         }
     }
 
+    /// Back up the tenant `claim` is on, under it, prune its backups, and
+    /// let the claim go.
     async fn backed_up(
         &self,
         backups: &Backups,

@@ -4003,3 +4003,65 @@ async fn a_backup_answers_to_its_name_for_a_day_from_when_it_was_taken() {
         "the name is free again"
     );
 }
+
+/// A store that counts the files read from it.
+#[derive(Debug)]
+struct Reads {
+    inner: Arc<dyn Blobs>,
+    gets: AtomicUsize,
+}
+
+#[async_trait]
+impl Blobs for Reads {
+    async fn put(&self, key: &str, bytes: Bytes) -> vellev_storage::Result<()> {
+        self.inner.put(key, bytes).await
+    }
+    async fn get(&self, key: &str) -> vellev_storage::Result<Bytes> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(key).await
+    }
+    async fn list(&self, prefix: &str) -> vellev_storage::Result<Vec<Listed>> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> vellev_storage::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// A tenant keeps weeks of records and a client waiting out a backup asks
+/// every few seconds: only the records of the day a name answers for are read.
+#[tokio::test]
+async fn looking_for_a_name_reads_only_the_records_of_the_last_day() {
+    let cluster = Cluster::new().await;
+    let reads = Arc::new(Reads {
+        inner: memory(),
+        gets: AtomicUsize::new(0),
+    });
+    let store: Arc<dyn Blobs> = reads.clone();
+    written(&cluster).await;
+    let backups = Backups::new(store.clone());
+    let like = take(&backups, &cluster).await;
+    let owner = owner(&cluster).await;
+    let id = vellev_core::RequestId::generate();
+    let now = like.taken_at;
+    for days in 2..7 {
+        let at = now - chrono::Duration::days(days);
+        recorded_named(
+            &store,
+            &owner,
+            &like,
+            vellev_core::RequestId::generate(),
+            at,
+        )
+        .await;
+    }
+    let fresh = recorded_named(&store, &owner, &like, id, now - chrono::Duration::hours(1)).await;
+
+    let clock = Arc::new(vellev_storage::coordinator::ManualClock::starting_at(now));
+    let backups = Backups::new(store).timed_by(clock);
+    let before = reads.gets.load(Ordering::SeqCst);
+    let answered = backups.requested(&owner, id).await.unwrap();
+    assert_eq!(answered.map(|backup| backup.id), Some(fresh.id));
+    let read = reads.gets.load(Ordering::SeqCst) - before;
+    assert_eq!(read, 2, "the backup just taken and the one an hour ago");
+}

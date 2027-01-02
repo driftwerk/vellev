@@ -46,7 +46,8 @@ while another is made, or tried again after its answer was lost, no longer
 fails at once with a conflict or makes a second one: the call waits for the
 first, for up to `Options::backup_wait` (an hour by default; it does not use up
 the request's tries), and is answered with the backup it made. This reaches
-`vellev backup take`. New: `Tenant::back_up_as` and `back_up_choosing_as`,
+`vellev backup take`, which waits without printing. A name asked for lists the
+tenant's backup records and reads those of the last day. New: `Tenant::back_up_as` and `back_up_choosing_as`,
 which take the caller's own name, to be kept across calls or a restart, and
 `Options::backup_wait`. A node of the release before ignores the name, so during
 a rolling deploy a repeat that lands on one makes another backup. The record

@@ -3532,7 +3532,7 @@ async fn a_change_an_earlier_try_may_have_made_is_not_told_as_without_effect() {
         assert_eq!(failed.code(), code, "{name}: the last answer is still told");
     }
 
-    // A change that is not named is no different.
+    // A backup is named too, and ended by the same last answer.
     let failed = client
         .tenant(&tenant("clash-backup"))
         .back_up()
@@ -3792,10 +3792,20 @@ async fn a_write_whose_writer_is_given_up_as_it_opens_gives_its_permit_back() {
 }
 
 /// A node that answers the first `unavailable` tries of anything `503`,
-/// unavailable and with a `Retry-After` of nothing, as a node does a backup
-/// asked for under a name while another is made, and then a backup. The
-/// names of the tries are what it notes.
+/// unavailable and with a `Retry-After` of nothing, saying to ask again
+/// under the request the try named, as a node does a backup asked for under
+/// a name while another is made, and then a backup. The names of the tries
+/// are what it notes.
 async fn busy_then_a_backup(unavailable: usize) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    busy_then_a_backup_saying(unavailable, true).await
+}
+
+/// As [`busy_then_a_backup`]; with `says_the_request` false, what it says
+/// of why is no word of the request's name.
+async fn busy_then_a_backup_saying(
+    unavailable: usize,
+    says_the_request: bool,
+) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
     let sent = Arc::new(AtomicUsize::new(0));
     let names = Arc::new(Mutex::new(Vec::new()));
     let noted = names.clone();
@@ -3811,14 +3821,21 @@ async fn busy_then_a_backup(unavailable: usize) -> (String, Arc<Mutex<Vec<Option
         let name = headers
             .get(REQUEST)
             .map(|value| value.to_str().unwrap().to_string());
-        noted.lock().unwrap().push(name);
+        noted.lock().unwrap().push(name.clone());
         let backup = backup.clone();
         async move {
+            let said = match (says_the_request, name) {
+                (true, Some(name)) => json!({ "error": {
+                    "code": "unavailable",
+                    "message": format!("being backed up already; ask again under request {name}"),
+                } }),
+                _ => failure("unavailable"),
+            };
             match nth < unavailable {
                 true => (
                     Answered::SERVICE_UNAVAILABLE,
                     [("retry-after", "0")],
-                    axum::Json(failure("unavailable")),
+                    axum::Json(said),
                 )
                     .into_response(),
                 false => (Answered::CREATED, axum::Json(backup)).into_response(),
@@ -3913,6 +3930,18 @@ async fn no_other_request_waits_as_a_backup_does() {
         .apply(increment())
         .await
         .unwrap_err();
+    assert_eq!(failed.code(), Some(Code::Unavailable), "{failed}");
+    assert_eq!(names.lock().unwrap().len(), 3);
+}
+
+/// A node that is unavailable for another reason, and says to ask again, is
+/// not a backup to wait out: the backup keeps the tries of any request.
+#[tokio::test]
+async fn a_backup_told_to_ask_again_for_another_reason_keeps_its_tries() {
+    let (url, names) = busy_then_a_backup_saying(usize::MAX, false).await;
+    let options = quick(3).backup_wait(Duration::from_secs(30));
+    let client = Client::connect(&[&url], KEY, options).unwrap();
+    let failed = client.tenant(&tenant("acme")).back_up().await.unwrap_err();
     assert_eq!(failed.code(), Some(Code::Unavailable), "{failed}");
     assert_eq!(names.lock().unwrap().len(), 3);
 }
