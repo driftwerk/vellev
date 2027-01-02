@@ -3018,7 +3018,7 @@ async fn blocking_held<T: Send + 'static>(
 async fn at_once<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
     let done = tokio::task::spawn_blocking(account::carried(work))
         .await
-        .map_err(|error| StorageError::Background(error.to_string()));
+        .map_err(StorageError::unjoined);
     account::stepped();
     done
 }
@@ -10469,6 +10469,67 @@ mod tests {
         let on = on.lock().unwrap().clone();
         assert_eq!(on.len(), 3, "two flushes and a merge: {on:?}");
         assert!(!on.contains(&std::thread::current().id()), "{on:?}");
+    }
+
+    /// A load whose replay panics off the async threads ends as an
+    /// error that says it panicked, for a node to count.
+    #[tokio::test]
+    async fn a_load_whose_replay_panics_says_that_it_panicked() {
+        let writer = writer().await;
+        writer.commit(vec![create()]).await.unwrap();
+        let key = writer.lease.key.clone();
+        let committed = writer.coordinator.committed(&key).await.unwrap().unwrap();
+        let blobs = writer.partition.blobs.clone();
+        let mut partition = Partition::empty(key, blobs, committed.incarnation);
+        partition.commits = Some(writer.coordinator.clone());
+        *partition.replaying.lock().unwrap() =
+            Some(Hook(Arc::new(|| panic!("a replay panics, as a test asks"))));
+
+        let failed = Arc::new(partition).load_in_parts(&committed, 1).await;
+
+        assert!(matches!(
+            failed,
+            Err(error) if matches!(error.root(), StorageError::Panicked(_))
+        ));
+    }
+
+    /// Counting it changes nothing else: a flush whose work off the
+    /// async threads panics fails, and is made by the next.
+    #[tokio::test]
+    async fn a_flush_whose_work_panics_fails_and_the_next_makes_it() {
+        let writer = indexing(&MergeBuilds::new(1)).await;
+        let panicking = AtomicBool::new(true);
+        at_encoding(&writer, move || {
+            let panics = panicking.swap(false, Ordering::SeqCst);
+            assert!(!panics, "an encode panics, as a test asks");
+        });
+
+        let failed = writer.flush().await;
+
+        assert!(
+            matches!(&failed, Err(error) if matches!(error.root(), StorageError::Panicked(_))),
+            "{failed:?}"
+        );
+        assert!(!writer.is_closed());
+        writer.flush().await.unwrap();
+        assert_eq!(writer.partition().read(State::unflushed), 0);
+    }
+
+    /// A commit whose work panics fails and closes its writer, as
+    /// any commit that does not finish does.
+    #[tokio::test]
+    async fn a_commit_whose_work_panics_fails_and_closes_the_writer() {
+        let writer = writer().await;
+        *writer.changing_hook.lock().unwrap() =
+            Some(Hook(Arc::new(|| panic!("a commit panics, as a test asks"))));
+
+        let failed = writer.commit(vec![create()]).await;
+
+        assert!(
+            matches!(&failed, Err(error) if matches!(error.root(), StorageError::Panicked(_))),
+            "{failed:?}"
+        );
+        assert!(writer.is_closed());
     }
 
     /// Have `follower` run `then` as it replays logs.
