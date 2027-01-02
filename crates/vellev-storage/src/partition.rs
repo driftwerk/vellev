@@ -7470,6 +7470,7 @@ impl Writer {
         let Some((built, shape)) = built else {
             return Ok(self.given_up(planned));
         };
+        let written = MergeRows::built(&self.timings, built.file.rows.len());
         // Both segments, however large, are uploaded without the writer,
         // under names of their own at the position each was built from;
         // `clean` leaves the merge's while it is under way.
@@ -7624,6 +7625,7 @@ impl Writer {
             flushed.and(replaced)
         })
         .await?;
+        written.committed();
         self.epoch.fetch_add(1, Ordering::SeqCst);
         Ok(Ended::Committed(position))
     }

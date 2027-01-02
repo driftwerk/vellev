@@ -148,6 +148,39 @@ impl MergePhase {
     }
 }
 
+/// The rows a merge built into its segment: counted as lost when this is
+/// dropped, unless the merge committed them, however it came not to.
+#[must_use]
+pub(crate) struct MergeRows {
+    timings: Arc<Timings>,
+    rows: u64,
+    written: bool,
+}
+
+impl MergeRows {
+    pub(crate) fn built(timings: &Arc<Timings>, rows: usize) -> Self {
+        Self {
+            timings: timings.clone(),
+            rows: rows as u64,
+            written: false,
+        }
+    }
+
+    pub(crate) fn committed(mut self) {
+        self.written = true;
+    }
+}
+
+impl Drop for MergeRows {
+    fn drop(&mut self) {
+        let counted = match self.written {
+            true => &self.timings.rows_written,
+            false => &self.timings.rows_lost,
+        };
+        counted.fetch_add(self.rows, Ordering::Relaxed);
+    }
+}
+
 /// How a merge that took a turn among the node's merge builds ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MergeEnd {
@@ -416,6 +449,9 @@ pub struct Event {
 pub struct Timings {
     histograms: [Histogram; SLOTS],
     ended: [AtomicU64; MergeEnd::ALL.len()],
+    /// See [`Self::merge_rows_written`] and [`Self::merge_rows_lost`].
+    rows_written: AtomicU64,
+    rows_lost: AtomicU64,
     /// What checkpoints of the node's writers took out of memory and has
     /// yet to be freed: here, not on a writer, as a tenant let go goes on
     /// freeing.
@@ -433,6 +469,8 @@ impl Default for Timings {
         Self {
             histograms: std::array::from_fn(|_| Histogram::default()),
             ended: std::array::from_fn(|_| AtomicU64::new(0)),
+            rows_written: AtomicU64::new(0),
+            rows_lost: AtomicU64::new(0),
             freeing: Arc::default(),
             keeping: AtomicBool::new(false),
             events: Mutex::new(None),
@@ -477,6 +515,16 @@ impl Timings {
     pub fn ended(&self, end: MergeEnd) {
         let at = MergeEnd::ALL.iter().position(|e| *e == end).unwrap();
         self.ended[at].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The rows of the segments merges committed.
+    pub fn merge_rows_written(&self) -> u64 {
+        self.rows_written.load(Ordering::Relaxed)
+    }
+
+    /// The rows merges built into segments and then did not commit.
+    pub fn merge_rows_lost(&self) -> u64 {
+        self.rows_lost.load(Ordering::Relaxed)
     }
 
     /// The histogram of `timed` as it stands.
