@@ -15,7 +15,9 @@ use crate::{Result, StorageError};
 /// More collections than are made in a millisecond. Where a commit could not
 /// be read, ids are given out from this many times the time in milliseconds:
 /// past every one made before, those an earlier such restore passed over to
-/// among them, whatever can still be read.
+/// among them, whatever can still be read. It relies on the clock of the node
+/// that restores not being behind that of the one that gave out the last ids
+/// by more than the time between them.
 const IDS_A_MILLISECOND: u64 = 1 << 20;
 
 /// What a restore keeps of the state it replaces.
