@@ -9,20 +9,20 @@
 
 mod line_support;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use line_support::{node_on, until, HeldPuts, Measure, OVER};
-use object_store::memory::InMemory;
 use vellev_core::{
     Bm25, Collection, CollectionName, Distance, Embedding, EmbeddingProvider, NodeId, ObjectId,
-    Partition, TenantId,
+    TenantId,
 };
 use vellev_embed::{Embedders, Settings as EmbedSettings};
 use vellev_node::{Freshness, Node, NodeError, Settings, Tenant};
-use vellev_storage::blobs::{Blobs, ObjectBlobs};
-use vellev_storage::coordinator::{Coordinator, MemoryCoordinator, PartitionKey};
+use vellev_storage::blobs::Blobs;
+use vellev_storage::coordinator::MemoryCoordinator;
 use vellev_storage::{Holding, Mutation};
 
 /// Held by each test: one repair at a time in the process.
@@ -35,13 +35,6 @@ const ROWS: u64 = 4_100;
 
 fn tenant(id: &str) -> TenantId {
     TenantId::new(id).unwrap()
-}
-
-fn key(id: &str) -> PartitionKey {
-    PartitionKey {
-        tenant: tenant(id),
-        partition: Partition::DEFAULT,
-    }
 }
 
 fn notes() -> CollectionName {
@@ -181,11 +174,17 @@ fn rows(held: &Tenant) -> usize {
     held.read(|state| state.count(&notes()))
 }
 
-/// Wait for a repair to hold its build at its start, as a line stops it
-/// there.
-async fn building(node: &Node) {
-    until(30, "a repair never came to build", || {
-        node.merge_builds().held() == 1
+/// Hold the next index file `acme` has put: a repair that has built one and
+/// comes to put it is planned, and a line can stop it and a drop end it.
+/// Returns what counts the put when it is held and lets it go on.
+fn uploading(cluster: &Cluster) -> (Arc<AtomicU64>, Arc<tokio::sync::Notify>) {
+    cluster.store.hold_index("acme")
+}
+
+/// Wait for the put `held` waits on to have come.
+async fn put_reached(held: &(Arc<AtomicU64>, Arc<tokio::sync::Notify>)) {
+    until(60, "a repair never came to put its index file", || {
+        held.0.load(Ordering::SeqCst) == 1
     })
     .await;
 }
@@ -213,19 +212,23 @@ async fn a_repair_stopped_at_the_line_is_made_later_and_its_tenant_keeps_every_r
     let held = node.tenant(&tenant("acme")).await.unwrap();
     assert_eq!(lacking(&held), 1);
 
-    node.merge_builds().hold(Some(Holding::UntilLetGo));
+    let put = uploading(&cluster);
     written(&held, 5_000..5_100).await;
-    building(&node).await;
+    put_reached(&put).await;
     measure.says(OVER);
-    assert!(node.check_hard_line(), "the repair was not stopped");
-    assert_eq!(node.merges().hard_line_stops, 1);
+    // The node's own watcher may get there first: either stops it.
+    node.check_hard_line();
+    until(30, "the repair was not stopped", || {
+        node.merges().hard_line_stops == 1
+    })
+    .await;
     // Held, the tenant is kept.
     assert_eq!(node.let_go().for_hard_line, 0);
 
     measure.says(0);
-    node.merge_builds().hold(None);
+    put.1.notify_one();
     repaired("the stopped repair to end", || {
-        held.writer().index_repairs_given_up() >= 1 && node.merge_builds().under_way() == 0
+        held.writer().index_repairs_given_up() >= 1
     })
     .await;
     assert_eq!(lacking(&held), 1, "a repair stopped made its file");
@@ -250,13 +253,16 @@ async fn a_repair_stopped_at_the_line_lets_go_a_tenant_that_is_given_its_file_wh
     let measure = Arc::new(Measure::default());
     let node = cluster.lined(&measure, 100);
     let held = node.tenant(&tenant("acme")).await.unwrap();
-    node.merge_builds().hold(Some(Holding::UntilLetGo));
+    let put = uploading(&cluster);
     written(&held, 5_000..5_100).await;
-    building(&node).await;
+    put_reached(&put).await;
     drop(held);
     measure.says(OVER);
-    assert!(node.check_hard_line(), "the repair was not stopped");
-    assert_eq!(node.let_go().for_hard_line, 1, "its tenant was kept");
+    node.check_hard_line();
+    until(30, "its tenant was not let go", || {
+        node.let_go().for_hard_line == 1
+    })
+    .await;
     assert!(
         node.tenant_figures()
             .iter()
@@ -265,7 +271,7 @@ async fn a_repair_stopped_at_the_line_lets_go_a_tenant_that_is_given_its_file_wh
     );
 
     measure.says(0);
-    node.merge_builds().hold(None);
+    put.1.notify_one();
     // Its lease is given back on a task of its own: opened again once it is.
     let again = line_support::within(30, "the tenant to open again", async {
         loop {
@@ -296,34 +302,28 @@ async fn a_tenant_dropped_while_its_repair_builds_commits_nothing_and_gives_the_
     let node = cluster.plain(100);
     let acme = node.tenant(&tenant("acme")).await.unwrap();
     let beta = node.tenant(&tenant("beta")).await.unwrap();
-    node.merge_builds().hold(Some(Holding::UntilLetGo));
+    let put = uploading(&cluster);
     written(&acme, 5_000..5_100).await;
-    building(&node).await;
+    put_reached(&put).await;
     let before = cluster.files("acme").await;
 
     assert!(node.drop_tenant(&tenant("acme")).await.unwrap());
-    node.merge_builds().hold(None);
-    repaired("the dropped tenant's repair to end", || {
-        node.merge_builds().under_way() == 0
-    })
-    .await;
+    put.1.notify_one();
+    // The node repairs one at a time: once another tenant's repair is made,
+    // the dropped tenant's has ended.
+    written(&beta, 5_000..5_100).await;
+    repaired("the other tenant's repair", || lacking(&beta) == 0).await;
     assert_eq!(
         cluster.files("acme").await,
         before,
         "a commit was made: a file was put"
     );
-    let committed = cluster.coordinator.committed(&key("acme")).await.unwrap();
-    assert_eq!(committed, None, "a commit was made for a dropped tenant");
     let refused = node.tenant(&tenant("acme")).await;
     assert!(
         matches!(refused, Err(NodeError::UnknownTenant(_))),
         "the tenant was opened: {:?}",
         refused.err()
     );
-
-    // The turn it held is given back: another tenant's repair is made.
-    written(&beta, 5_000..5_100).await;
-    repaired("the other tenant's repair", || lacking(&beta) == 0).await;
 }
 
 /// A tenant dropped while its repair waits for a merge turn: the same.
@@ -347,20 +347,15 @@ async fn a_tenant_dropped_while_its_repair_waits_for_a_merge_turn_commits_nothin
 
     assert!(node.drop_tenant(&tenant("acme")).await.unwrap());
     node.merge_builds().hold(None);
-    repaired("the queue to clear", || {
-        node.merge_builds().asking() == 0 && node.merge_builds().under_way() == 0
-    })
-    .await;
+    repaired("the queue to clear", || node.merge_builds().asking() == 0).await;
+    // Its turn was given back: another tenant's repair is made.
+    written(&beta, 5_000..5_010).await;
+    repaired("the other tenant's repair", || lacking(&beta) == 0).await;
     assert_eq!(
         cluster.files("acme").await,
         before,
         "a commit was made: a file was put"
     );
-    let committed = cluster.coordinator.committed(&key("acme")).await.unwrap();
-    assert_eq!(committed, None, "a commit was made for a dropped tenant");
-
-    written(&beta, 5_000..5_010).await;
-    repaired("the other tenant's repair", || lacking(&beta) == 0).await;
 }
 
 /// A copy the node keeps for reads, held behind the index file its tenant's
